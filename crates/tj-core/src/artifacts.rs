@@ -3,11 +3,10 @@
 //! entry into a real ledger of what shipped: commit hashes, PR URLs,
 //! ticket IDs, branch names, file paths.
 //!
-//! Intentionally regex-only and side-effect free: the classifier may
-//! still emit a richer JSON payload in the future, but those will be
-//! merged into the same shape via `Artifacts::merge`. Keeping the
-//! extractor pure means `reclassify` can run it offline over historic
-//! events without spawning the model.
+//! Intentionally regex-only and side-effect free: the structured
+//! artifacts an event carries in its meta (harvested at close) are
+//! merged into the same shape via `Artifacts::merge`, and a replay can
+//! run the extractor over historic events again.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -32,8 +31,7 @@ pub struct Artifacts {
     /// token vectors above (which still power artifact search / relatedness):
     /// `links` carries a ready-to-click `{kind,url,label}` so a consumer
     /// doesn't reconstruct URLs. Harvested at close (PR/commit/
-    /// branch); older journals also hold links attached by the removed
-    /// `artifact_add`.
+    /// branch); a journal kept before 0.33 may hold links of other kinds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ArtifactLink>,
 }
