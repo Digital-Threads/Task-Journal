@@ -32,7 +32,8 @@ pub struct Artifacts {
     /// token vectors above (which still power artifact search / relatedness):
     /// `links` carries a ready-to-click `{kind,url,label}` so a consumer
     /// doesn't reconstruct URLs. Harvested at close (PR/commit/
-    /// branch) or attached by the agent via `artifact_add` (doc/deploy/…).
+    /// branch); older journals also hold links attached by the removed
+    /// `artifact_add`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ArtifactLink>,
 }
@@ -81,17 +82,6 @@ impl Artifacts {
             }
         }
     }
-}
-
-/// Build the `event.meta` payload that attaches one [`ArtifactLink`] to an
-/// event. `db::index_event` merges `meta["artifacts"]` into the event's
-/// artifacts, so a `Finding` (or any) event carrying this meta surfaces the
-/// link in the task's pack. Shared by the CLI `artifact-add` command and the
-/// MCP `artifact_add` tool so they store identical shapes.
-pub fn link_event_meta(kind: &str, url: &str, label: &str) -> serde_json::Value {
-    serde_json::json!({
-        "artifacts": { "links": [ { "kind": kind, "url": url, "label": label } ] }
-    })
 }
 
 /// Extract artifacts from a single piece of text (event body, prompt,

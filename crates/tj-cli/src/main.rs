@@ -485,8 +485,7 @@ enum Commands {
         #[arg(long)]
         context: Option<String>,
         /// Optional one-line goal: what is this task trying to achieve?
-        /// Renders prominently in `pack`; can be filled in later
-        /// with `task-journal goal <id> "<text>"`.
+        /// Renders prominently in `pack`.
         #[arg(long)]
         goal: Option<String>,
         /// Parent task id — makes this a subtask of the given id.
@@ -562,21 +561,6 @@ enum Commands {
         #[arg(long)]
         outcome_tag: Option<String>,
     },
-    /// Attach a clickable, typed link to a task (doc, deploy, dashboard,
-    /// design, …). Renders under the pack's Artifacts as `[label](url)`.
-    /// Writes a `finding` event carrying the link in `meta.artifacts`.
-    ArtifactAdd {
-        task_id: String,
-        /// Short tag: `doc`, `deploy`, `dashboard`, `design`, `pr`, …
-        #[arg(long)]
-        kind: String,
-        /// The link target (URL or path).
-        #[arg(long)]
-        url: String,
-        /// Human label shown on the card.
-        #[arg(long)]
-        label: String,
-    },
     /// Reopen a previously closed task (writes a `reopen` event and
     /// flips status back to `open`). Use when the same scope comes
     /// back, e.g. a regression on a shipped fix or a follow-up bug
@@ -587,25 +571,6 @@ enum Commands {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// List open tasks with no activity for N+ days. Use to clean up
-    /// tasks that auto-opened, got a few events, then went silent —
-    /// candidates for `task-journal close --outcome-tag abandoned`.
-    Stale {
-        /// Inactivity threshold in days. Default 7.
-        #[arg(long, default_value_t = 7)]
-        days: i64,
-    },
-    /// Set or update the goal of an existing task.
-    Goal {
-        task_id: String,
-        /// New goal text (one line). Pass an empty string to clear.
-        text: String,
-    },
-    /// Re-run artifact extraction over every event of a task and
-    /// refresh the pack cache. Use after upgrading from v0.4.x — older
-    /// events were ingested before the artifact column was populated,
-    /// so they have empty `artifacts` JSON until reclassify backfills.
-    Reclassify { task_id: String },
     /// Full-text search across events (FTS5).
     Search {
         /// Query string. Empty lists the tasks instead, newest first.
@@ -669,33 +634,6 @@ enum Commands {
     IngestHook {
         #[arg(allow_hyphen_values = true, num_args = 0..)]
         _args: Vec<String>,
-    },
-    /// Cross-task search for `rejection` events matching a topic. Helpful
-    /// when the agent is about to repeat a path that was already turned
-    /// down — query the topic, see the prior rejection.
-    Rejected {
-        /// Search topic (FTS5 when possible, LIKE fallback for tokens
-        /// containing FTS-unfriendly chars like `-`).
-        topic: String,
-        /// Search across all projects on this machine.
-        #[arg(long)]
-        all_projects: bool,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
-        /// Restrict to events newer than N days.
-        #[arg(long)]
-        since: Option<i64>,
-    },
-    /// Render a task as PR-description Markdown (Summary, Changes,
-    /// Why-this-approach, Verification, Affected). Reuses event log +
-    /// artifacts; introduces no new tables.
-    ExportPr { task_id: String },
-    /// Print a task's honesty score (0–100) and completeness gaps —
-    /// deterministic, zero-LLM (like `mex check`). `--json` for machines.
-    Check {
-        task_id: String,
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -936,33 +874,6 @@ fn real_main() -> Result<()> {
 
             println!("{}", serde_json::to_string(&state)?);
         }
-        Commands::ArtifactAdd {
-            task_id,
-            kind,
-            url,
-            label,
-        } => {
-            let cwd = std::env::current_dir()?;
-            let project_hash = tj_core::project_hash::from_path(&cwd)?;
-            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-            std::fs::create_dir_all(events_path.parent().unwrap())?;
-
-            // A `finding` event carries the link in meta.artifacts; index_event
-            // merges it so it renders under the pack's Artifacts.
-            let mut event = tj_core::event::Event::new(
-                &task_id,
-                tj_core::event::EventType::Finding,
-                tj_core::event::Author::User,
-                tj_core::event::Source::Cli,
-                format!("📎 {kind}: {label} — {url}"),
-            );
-            event.meta = tj_core::artifacts::link_event_meta(&kind, &url, &label);
-
-            let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
-            writer.append(&event)?;
-            writer.flush_durable()?;
-            println!("{}", event.event_id);
-        }
         Commands::Close {
             task_id,
             reason,
@@ -1039,55 +950,7 @@ fn real_main() -> Result<()> {
                 eprintln!("note: {open_kids} open subtask(s) under {task_id}");
             }
 
-            // Non-blocking completeness warning. The close above already
-            // succeeded; re-open, apply the close event to the index, then
-            // assess. Any error here must NOT fail the close — handle
-            // locally, never `?`-propagate.
-            if let Ok(conn) = tj_core::db::open(&state_path) {
-                let _ = tj_core::db::ingest_new_events(&conn, &events_path, &project_hash);
-                if let Ok(report) = tj_core::completeness::assess(
-                    &conn,
-                    &task_id,
-                    tj_core::completeness::pending_count(),
-                ) {
-                    if !report.is_complete() {
-                        eprintln!(
-                            "note: task {task_id} closed with {} completeness gap(s):",
-                            report.gaps.len()
-                        );
-                        for g in &report.gaps {
-                            eprintln!("  ⚠ {}", g.detail);
-                        }
-                    }
-                }
-            }
-
             println!("{}", event.event_id);
-        }
-        Commands::Stale { days } => {
-            let cwd = std::env::current_dir()?;
-            let project_hash = tj_core::project_hash::from_path(&cwd)?;
-            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-            let conn = tj_core::db::open(&state_path)?;
-            if events_path.exists() {
-                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            }
-            let stale = tj_core::db::stale_tasks(&conn, days)?;
-            if stale.is_empty() {
-                println!("(no stale tasks — all open tasks active within {days} days)");
-            } else {
-                println!("# Stale tasks (idle ≥ {days} days)\n");
-                for t in stale {
-                    println!(
-                        "{}  {} days idle  {}  {}",
-                        t.task_id, t.days_idle, t.last_event_at, t.title
-                    );
-                }
-                println!(
-                    "\nClose abandoned ones with: task-journal close <id> --outcome-tag abandoned --reason <why>"
-                );
-            }
         }
         Commands::Reopen { task_id, reason } => {
             // The Reopen event itself flips tasks.status back to open
@@ -1120,58 +983,6 @@ fn real_main() -> Result<()> {
             writer.append(&event)?;
             writer.flush_durable()?;
             println!("{}", event.event_id);
-        }
-        Commands::Goal { task_id, text } => {
-            let cwd = std::env::current_dir()?;
-            let project_hash = tj_core::project_hash::from_path(&cwd)?;
-            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-
-            let conn = tj_core::db::open(&state_path)?;
-            if events_path.exists() {
-                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            }
-            if !tj_core::db::task_exists(&conn, &task_id)? {
-                anyhow::bail!("task not found: {task_id}");
-            }
-
-            // An amend event carries the change, so a rebuild from the
-            // JSONL restores it; ingest applies it to the task row.
-            let mut event = tj_core::event::Event::new(
-                &task_id,
-                tj_core::event::EventType::Amend,
-                tj_core::event::Author::User,
-                tj_core::event::Source::Cli,
-                format!("goal: {text}"),
-            );
-            event.meta = serde_json::json!({ "goal": text });
-            let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
-            writer.append(&event)?;
-            writer.flush_durable()?;
-
-            tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            println!("ok");
-        }
-        Commands::Reclassify { task_id } => {
-            // Walk events_index for this task, re-run artifact extraction
-            // over each event's text (looked up via search_fts), and
-            // overwrite the artifacts column. Pack cache is wiped after
-            // so the next render picks up the new artifacts block. Used
-            // primarily to backfill v0.4.x events that were ingested
-            // before extraction existed.
-            let cwd = std::env::current_dir()?;
-            let project_hash = tj_core::project_hash::from_path(&cwd)?;
-            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-            let conn = tj_core::db::open(&state_path)?;
-            if events_path.exists() {
-                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            }
-            if !tj_core::db::task_exists(&conn, &task_id)? {
-                anyhow::bail!("task not found: {task_id}");
-            }
-            let count = tj_core::db::reclassify_task_artifacts(&conn, &task_id)?;
-            println!("reclassified {} events", count);
         }
         Commands::EventCorrect {
             corrects,
@@ -1388,30 +1199,8 @@ fn real_main() -> Result<()> {
                 }
             }
         }
-        Commands::Rejected {
-            topic,
-            all_projects,
-            limit,
-            since,
-        } => {
-            run_rejected(&topic, all_projects, limit, since)?;
-        }
-        Commands::ExportPr { task_id } => {
-            run_export_pr(&task_id)?;
-        }
-        Commands::Check { task_id, json } => {
-            run_check(&task_id, json)?;
-        }
     }
     Ok(())
-}
-
-/// Tokens FTS5 considers special — fall back to LIKE when the topic
-/// contains one of these. Mirrors the heuristic in `task_search`.
-fn topic_is_fts_safe(topic: &str) -> bool {
-    !topic
-        .chars()
-        .any(|c| matches!(c, '-' | '"' | '*' | ':' | '(' | ')'))
 }
 
 /// v0.10.3: shared search helper used by `Commands::Search` for both
@@ -1506,345 +1295,6 @@ fn run_search(
 /// so on stderr instead of dropping it silently.
 fn warn_skipped_project(hash: &str, err: impl std::fmt::Display) {
     eprintln!("warning: skipping project {hash}: {err}");
-}
-
-fn run_rejected(topic: &str, all_projects: bool, limit: usize, since: Option<i64>) -> Result<()> {
-    let cutoff: Option<String> = since.map(|d| {
-        (chrono::Utc::now() - chrono::Duration::days(d))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    });
-
-    let state_dir = tj_core::paths::state_dir()?;
-    let project_filter: Option<String> = if all_projects {
-        None
-    } else {
-        let cwd = std::env::current_dir()?;
-        Some(tj_core::project_hash::from_path(&cwd)?)
-    };
-
-    let hashes: Vec<String> = if let Some(h) = &project_filter {
-        // Lazy-create the SQLite for the current project so the cwd
-        // case still works on a fresh clone (no events_dir yet).
-        let events_path = tj_core::paths::events_dir()?.join(format!("{h}.jsonl"));
-        if events_path.exists() {
-            let state_path = state_dir.join(format!("{h}.sqlite"));
-            let conn = tj_core::db::open(&state_path)?;
-            tj_core::db::ingest_new_events(&conn, &events_path, h)?;
-        }
-        vec![h.clone()]
-    } else {
-        tj_core::db::list_all_projects(&state_dir)?
-    };
-
-    // Collect → sort by ts desc → take limit. A single UNION ALL across
-    // attached DBs would be faster but rusqlite's bundled build doesn't
-    // ship ATTACH-friendly ergonomics; per-project loop is fine here.
-    let mut hits: Vec<(String, String, String, String, String)> = Vec::new();
-    // Only the --all-projects sweep reports a skipped project: the current
-    // project of a fresh clone legitimately has no tables yet.
-    let skip = |hash: &str, e: rusqlite::Error| {
-        if all_projects {
-            warn_skipped_project(hash, e);
-        }
-    };
-    for hash in hashes {
-        let path = state_dir.join(format!("{hash}.sqlite"));
-        let conn = match rusqlite::Connection::open(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                skip(&hash, e);
-                continue;
-            }
-        };
-
-        let use_fts = topic_is_fts_safe(topic);
-        let sql = if use_fts {
-            "SELECT ei.event_id, ei.task_id, ei.timestamp, sf.text, t.title
-             FROM events_index ei
-             JOIN search_fts sf ON sf.event_id = ei.event_id
-             JOIN tasks t ON t.task_id = ei.task_id
-             WHERE ei.type = 'rejection'
-               AND search_fts MATCH ?1
-               AND (?2 IS NULL OR ei.timestamp >= ?2)
-             ORDER BY ei.timestamp DESC LIMIT ?3"
-        } else {
-            "SELECT ei.event_id, ei.task_id, ei.timestamp, sf.text, t.title
-             FROM events_index ei
-             JOIN search_fts sf ON sf.event_id = ei.event_id
-             JOIN tasks t ON t.task_id = ei.task_id
-             WHERE ei.type = 'rejection'
-               AND sf.text LIKE ?1
-               AND (?2 IS NULL OR ei.timestamp >= ?2)
-             ORDER BY ei.timestamp DESC LIMIT ?3"
-        };
-
-        let mut stmt = match conn.prepare(sql) {
-            Ok(s) => s,
-            Err(e) => {
-                skip(&hash, e);
-                continue;
-            }
-        };
-        let bind_q = if use_fts {
-            topic.to_string()
-        } else {
-            format!("%{topic}%")
-        };
-        let rows = match stmt.query_map(rusqlite::params![bind_q, cutoff, limit as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                r.get::<_, String>(4)?,
-            ))
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                skip(&hash, e);
-                continue;
-            }
-        };
-        // Keep going past a row that fails to map, but say so once.
-        let mut first_err = None;
-        for row in rows {
-            match row {
-                Ok(row) => hits.push(row),
-                Err(e) => {
-                    first_err.get_or_insert(e);
-                }
-            }
-        }
-        if let Some(e) = first_err {
-            eprintln!("warning: skipped unreadable rejection row(s) in project {hash}: {e}");
-        }
-    }
-
-    // Cross-project re-sort. Within one project the SQL ORDER BY
-    // already did this, but UNION-ALL semantics need a second pass.
-    hits.sort_by(|a, b| b.2.cmp(&a.2));
-    hits.truncate(limit);
-
-    for (_eid, task_id, ts, text, title) in hits {
-        // YYYY-MM-DD slice of an RFC3339 timestamp; cheap and stable.
-        let date = ts.get(..10).unwrap_or(&ts);
-        // Squash newlines so multi-line rejections still render as
-        // one block per hit.
-        let one_line: String = text
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect();
-        println!("{task_id}\t{date}\t\"{one_line}\"");
-        println!("\t\t(in task: {title})");
-    }
-    Ok(())
-}
-
-fn run_export_pr(task_id: &str) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-    let project_hash = tj_core::project_hash::from_path(&cwd)?;
-    let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-    let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-    let conn = tj_core::db::open(&state_path)?;
-    if events_path.exists() {
-        tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-    }
-
-    // Fetch task title up-front; bail with a typed exit code so callers
-    // can distinguish "not found" from a generic IO error.
-    let title: String = match conn.query_row(
-        "SELECT title FROM tasks WHERE task_id = ?1",
-        rusqlite::params![task_id],
-        |r| r.get::<_, String>(0),
-    ) {
-        Ok(t) => t,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            eprintln!("Error: task not found: {task_id}");
-            std::process::exit(1);
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    let meta = tj_core::db::task_metadata(&conn, task_id)?.unwrap_or_default();
-    let summary = meta.goal.unwrap_or_else(|| title.clone());
-
-    // Changes / Why list exactly the pack's Active decisions / Rejected,
-    // reversed so the PR description reads like a narrative (oldest first).
-    let one_lines = |choices: Vec<tj_core::pack::Choice>| -> Vec<String> {
-        choices
-            .iter()
-            .rev()
-            .filter_map(|c| {
-                let one_line = c.text.lines().next().unwrap_or("").trim();
-                (!one_line.is_empty()).then(|| format!("{one_line}{}", c.marker()))
-            })
-            .collect()
-    };
-    let decisions = one_lines(tj_core::pack::active_decisions(&conn, task_id)?);
-    let rejections = one_lines(tj_core::pack::rejections(&conn, task_id)?);
-
-    let mut stmt = conn.prepare(
-        "SELECT sf.text FROM events_index ei
-         LEFT JOIN search_fts sf ON sf.event_id = ei.event_id
-         WHERE ei.task_id = ?1 AND ei.type = 'evidence' AND ei.corrected_by IS NULL
-         ORDER BY ei.timestamp ASC",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![task_id], |r| {
-        let txt: Option<String> = r.get(0)?;
-        Ok(txt.unwrap_or_default())
-    })?;
-    let mut evidence: Vec<String> = Vec::new();
-    for row in rows {
-        let text = row?;
-        let one_line: String = text.lines().next().unwrap_or("").trim().to_string();
-        if !one_line.is_empty() {
-            evidence.push(one_line);
-        }
-    }
-
-    let arts = tj_core::db::task_artifacts(&conn, task_id)?;
-
-    let mut out = String::new();
-    out.push_str("## Summary\n");
-    out.push_str(&summary);
-    out.push_str("\n\n");
-
-    out.push_str("## Changes\n");
-    if decisions.is_empty() {
-        out.push_str("- (no decision events recorded)\n");
-    } else {
-        for d in &decisions {
-            out.push_str(&format!("- {d}\n"));
-        }
-    }
-    out.push('\n');
-
-    if !rejections.is_empty() {
-        out.push_str("## Why this approach (vs alternatives)\n");
-        for r in &rejections {
-            out.push_str(&format!("- {r}\n"));
-        }
-        out.push('\n');
-    }
-
-    if !evidence.is_empty() {
-        out.push_str("## Verification\n");
-        for e in &evidence {
-            out.push_str(&format!("- {e}\n"));
-        }
-        out.push('\n');
-    }
-
-    let any_arts = !arts.files.is_empty()
-        || !arts.commit_hashes.is_empty()
-        || !arts.linked_issues.is_empty()
-        || !arts.branch_names.is_empty()
-        || !arts.pr_urls.is_empty();
-    if any_arts {
-        out.push_str("## Affected\n");
-        if !arts.files.is_empty() {
-            out.push_str(&format!("- Files: {}\n", arts.files.join(", ")));
-        }
-        if !arts.commit_hashes.is_empty() {
-            out.push_str(&format!("- Commits: {}\n", arts.commit_hashes.join(", ")));
-        }
-        if !arts.linked_issues.is_empty() {
-            out.push_str(&format!("- Issues: {}\n", arts.linked_issues.join(", ")));
-        }
-        if !arts.branch_names.is_empty() {
-            out.push_str(&format!("- Branches: {}\n", arts.branch_names.join(", ")));
-        }
-        if !arts.pr_urls.is_empty() {
-            out.push_str(&format!("- PRs: {}\n", arts.pr_urls.join(", ")));
-        }
-        out.push('\n');
-    }
-
-    print!("{}", out);
-    Ok(())
-}
-
-/// Severity label for a gap weight (10/3/1 → error/warn/info).
-fn severity_for(weight: u32) -> &'static str {
-    match weight {
-        10 => "error",
-        3 => "warn",
-        _ => "info",
-    }
-}
-
-/// Open the project DB, ingest new events, and build the full completeness
-/// report — structural gaps plus artifact honesty drift — for `task_id`.
-/// Exits(1) when the task is unknown.
-fn assess_task(
-    task_id: &str,
-) -> Result<(
-    rusqlite::Connection,
-    tj_core::completeness::CompletenessReport,
-)> {
-    let cwd = std::env::current_dir()?;
-    let project_hash = tj_core::project_hash::from_path(&cwd)?;
-    let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-    let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-    let conn = tj_core::db::open(&state_path)?;
-    if events_path.exists() {
-        tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-    }
-
-    // Typed not-found exit, mirroring run_export_pr.
-    if let Err(rusqlite::Error::QueryReturnedNoRows) = conn.query_row(
-        "SELECT 1 FROM tasks WHERE task_id = ?1",
-        rusqlite::params![task_id],
-        |r| r.get::<_, i64>(0),
-    ) {
-        eprintln!("Error: task not found: {task_id}");
-        std::process::exit(1);
-    }
-
-    let mut report =
-        tj_core::completeness::assess(&conn, task_id, tj_core::completeness::pending_count())?;
-    let arts = tj_core::db::task_artifacts(&conn, task_id)?;
-    report
-        .gaps
-        .extend(tj_core::completeness::artifact_gaps_for_cwd(&arts));
-    Ok((conn, report))
-}
-
-/// `task-journal check <id> [--json]` — print honesty score + gaps.
-fn run_check(task_id: &str, json: bool) -> Result<()> {
-    let (_conn, report) = assess_task(task_id)?;
-    if json {
-        let gaps: Vec<_> = report
-            .gaps
-            .iter()
-            .map(|g| {
-                serde_json::json!({
-                    "kind": format!("{:?}", g.kind),
-                    "severity": severity_for(g.kind.weight()),
-                    "detail": g.detail,
-                })
-            })
-            .collect();
-        let out = serde_json::json!({
-            "task_id": task_id,
-            "score": report.score(),
-            "gaps": gaps,
-        });
-        println!("{}", serde_json::to_string_pretty(&out)?);
-    } else {
-        println!(
-            "honesty score: {}/100 ({} gap(s))",
-            report.score(),
-            report.gaps.len()
-        );
-        for g in &report.gaps {
-            println!("- [{}] {}", severity_for(g.kind.weight()), g.detail);
-        }
-    }
-    Ok(())
 }
 
 /// Takes task-journal's hooks (`ingest-hook`, `nudge`, `recall-hook`) and its
@@ -1955,13 +1405,5 @@ mod inline_tests {
         assert!(!commands.contains("task-journal"), "{commands}");
         assert!(commands.contains("other-tool start"), "{commands}");
         assert!(settings["hooks"].get("Stop").is_none(), "{commands}");
-    }
-    #[test]
-    fn topic_is_fts_safe_basic() {
-        assert!(topic_is_fts_safe("oauth"));
-        assert!(topic_is_fts_safe("foo bar"));
-        assert!(!topic_is_fts_safe("foo-bar"));
-        assert!(!topic_is_fts_safe("\"quote\""));
-        assert!(!topic_is_fts_safe("col:name"));
     }
 }

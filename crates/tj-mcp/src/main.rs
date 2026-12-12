@@ -252,25 +252,6 @@ pub struct EventAddResult {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ArtifactAddParams {
-    pub task_id: String,
-    /// Short tag: `doc`, `deploy`, `dashboard`, `design`, `pr`, …
-    pub kind: String,
-    /// The link target (URL or path).
-    pub url: String,
-    /// Human label shown on the card.
-    pub label: String,
-    /// The session this call belongs to: pass it when your prompt names one.
-    /// Left out, the server takes it from the client or its environment.
-    pub session_id: Option<String>,
-}
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ArtifactAddResult {
-    pub event_id: String,
-    pub task_id: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskCloseParams {
     pub task_id: String,
     pub reason: String,
@@ -292,11 +273,6 @@ pub struct TaskCloseResult {
     /// to flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Completeness gaps surfaced at close time (from `completeness::assess`).
-    /// Non-blocking advisory — the close always succeeds. Empty when the task
-    /// has no detected gaps; omitted from the wire shape in that case.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub completeness_gaps: Vec<String>,
 }
 
 fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
@@ -370,25 +346,6 @@ fn require_task(
     Ok(())
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct TaskCheckParams {
-    pub task_id: String,
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct TaskCheckGap {
-    pub kind: String,
-    pub severity: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct TaskCheckResult {
-    pub task_id: String,
-    pub score: u8,
-    pub gaps: Vec<TaskCheckGap>,
-}
-
 #[tool_router]
 impl TaskJournalServer {
     #[tool(
@@ -428,60 +385,6 @@ impl TaskJournalServer {
                         generated_at: Some(pack.metadata.generated_at),
                         truncated: Some(pack.metadata.truncated),
                     },
-                })
-            })
-            .await
-            .map(Json)
-        })
-        .await
-    }
-
-    #[tool(
-        name = "task_check",
-        description = "Deterministic honesty check for a task: 0–100 score plus completeness and artifact-drift gaps. Zero-LLM. Use to self-assess a task's pack (e.g. before closing)."
-    )]
-    async fn task_check(
-        &self,
-        Parameters(p): Parameters<TaskCheckParams>,
-    ) -> Result<Json<TaskCheckResult>, McpError> {
-        traced_tool("task_check", async move {
-            run_blocking(move || {
-                let (project_hash, events_path, state_path) = project_paths()?;
-                let conn_arc = cached_open(&state_path)?;
-                let conn = conn_arc
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
-                if events_path.exists() {
-                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                }
-                let mut report = tj_core::completeness::assess(
-                    &conn,
-                    &p.task_id,
-                    tj_core::completeness::pending_count(),
-                )?;
-                let dir = project_dir()?;
-                let arts = tj_core::db::task_artifacts(&conn, &p.task_id)?;
-                report
-                    .gaps
-                    .extend(tj_core::completeness::artifact_gaps_in(&arts, &dir));
-                let gaps = report
-                    .gaps
-                    .iter()
-                    .map(|g| TaskCheckGap {
-                        kind: format!("{:?}", g.kind),
-                        severity: match g.kind.weight() {
-                            10 => "error",
-                            3 => "warn",
-                            _ => "info",
-                        }
-                        .to_string(),
-                        detail: g.detail.clone(),
-                    })
-                    .collect();
-                Ok(TaskCheckResult {
-                    task_id: p.task_id.clone(),
-                    score: report.score(),
-                    gaps,
                 })
             })
             .await
@@ -728,48 +631,6 @@ impl TaskJournalServer {
     }
 
     #[tool(
-        name = "artifact_add",
-        description = "Attach a clickable, typed link to a task — a doc, deploy, dashboard, design, spec, etc. Renders on the task card / resume pack under Artifacts as [label](url). Use it when the work produces a reference a human would want to click later. Writes a `finding` event carrying the link; PR/commit/branch are harvested automatically at close, so use this for the things git can't give you."
-    )]
-    async fn artifact_add(
-        &self,
-        Parameters(p): Parameters<ArtifactAddParams>,
-    ) -> Result<Json<ArtifactAddResult>, McpError> {
-        traced_tool("artifact_add", async move {
-            run_blocking(move || {
-                let (project_hash, events_path, state_path) = project_paths()?;
-                std::fs::create_dir_all(events_path.parent().unwrap())?;
-                require_task(&project_hash, &events_path, &state_path, &p.task_id)?;
-
-                let mut event = tj_core::event::Event::new(
-                    &p.task_id,
-                    tj_core::event::EventType::Finding,
-                    tj_core::event::Author::Agent,
-                    tj_core::event::Source::Chat,
-                    format!("📎 {}: {} — {}", p.kind, p.label, p.url),
-                );
-                event.meta = tj_core::artifacts::link_event_meta(&p.kind, &p.url, &p.label);
-                tj_core::session_id::stamp_session_id(
-                    &mut event.meta,
-                    session_id_or_env(p.session_id.as_deref()).as_deref(),
-                );
-
-                let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
-                writer.append(&event)?;
-                writer.flush_durable()?;
-
-                Ok(ArtifactAddResult {
-                    event_id: event.event_id,
-                    task_id: p.task_id.clone(),
-                })
-            })
-            .await
-            .map(Json)
-        })
-        .await
-    }
-
-    #[tool(
         name = "task_close",
         description = "Close a task with reason and outcome."
     )]
@@ -779,7 +640,7 @@ impl TaskJournalServer {
     ) -> Result<Json<TaskCloseResult>, McpError> {
         traced_tool("task_close", async move {
             let task_id = p.task_id.clone();
-            let (open_kids, gaps) = run_blocking(move || {
+            let open_kids = run_blocking(move || {
                 let (project_hash, events_path, state_path) = project_paths()?;
 
                 let conn_arc = cached_open(&state_path)?;
@@ -848,22 +709,7 @@ impl TaskJournalServer {
                 writer.append(&event)?;
                 writer.flush_durable()?;
 
-                // Non-blocking completeness check. The close above already
-                // succeeded; re-open, apply the close event to the index, then
-                // assess. Any error here must NOT fail the close — handle
-                // locally, never `?`-propagate.
-                let mut gaps: Vec<String> = Vec::new();
-                if let Ok(conn) = tj_core::db::open(&state_path) {
-                    let _ = tj_core::db::ingest_new_events(&conn, &events_path, &project_hash);
-                    if let Ok(report) = tj_core::completeness::assess(
-                        &conn,
-                        &p.task_id,
-                        tj_core::completeness::pending_count(),
-                    ) {
-                        gaps = report.gaps.into_iter().map(|g| g.detail).collect();
-                    }
-                }
-                Ok((open_kids, gaps))
+                Ok(open_kids)
             })
             .await?;
             let note = if open_kids > 0 {
@@ -875,7 +721,6 @@ impl TaskJournalServer {
                 task_id,
                 closed: true,
                 note,
-                completeness_gaps: gaps,
             }))
         })
         .await
@@ -914,7 +759,7 @@ fn stamp_client_session(
     request: &mut CallToolRequestParams,
     meta: &rmcp::model::RequestMetaObject,
 ) {
-    const STAMPING: [&str; 4] = ["task_create", "event_add", "artifact_add", "task_close"];
+    const STAMPING: [&str; 3] = ["task_create", "event_add", "task_close"];
     if !STAMPING.contains(&request.name.as_ref()) {
         return;
     }
@@ -1070,6 +915,27 @@ mod tests {
     /// The ritual only works if the agent reads all of it, so the instructions
     /// must stay under the cap — with room to breathe before the next edit.
     #[test]
+    fn the_server_exposes_exactly_the_five_journal_tools() {
+        let mut names: Vec<String> = TaskJournalServer::tool_router()
+            .list_all()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        names.sort();
+
+        assert_eq!(
+            names,
+            [
+                "event_add",
+                "task_close",
+                "task_create",
+                "task_pack",
+                "task_search"
+            ]
+        );
+    }
+
+    #[test]
     fn mcp_instructions_fit_the_client_cap() {
         const CAP: usize = 2048;
         let len = MCP_INSTRUCTIONS.chars().count();
@@ -1127,7 +993,6 @@ mod tests {
             task_id: "tj-x".into(),
             closed: true,
             note: None,
-            completeness_gaps: Vec::new(),
         };
         assert_eq!(
             keys_of(&serde_json::to_value(&close).unwrap()),
@@ -1488,16 +1353,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_close_reports_completeness_gaps() {
+    async fn task_close_reply_carries_no_completeness_report() {
         let _env = handler_env();
         let server = TaskJournalServer;
-
-        // Create a task WITH a goal so NoGoal won't fire.
         let task = server
             .task_create(Parameters(TaskCreateParams {
-                title: "Gap me".into(),
+                title: "Close bare".into(),
                 initial_context: None,
-                goal: Some("ship it".into()),
+                goal: None,
                 parent: None,
                 session_id: None,
             }))
@@ -1506,10 +1369,10 @@ mod tests {
             .0
             .task_id;
 
-        // Close WITHOUT an outcome → ClosedNoOutcome gap.
+        // No goal, no outcome: the old reply listed completeness gaps here.
         let res = server
             .task_close(Parameters(TaskCloseParams {
-                task_id: task.clone(),
+                task_id: task,
                 reason: "done".into(),
                 outcome: None,
                 outcome_tag: None,
@@ -1520,62 +1383,9 @@ mod tests {
             .0;
 
         assert!(res.closed);
-        assert!(
-            res.completeness_gaps
-                .iter()
-                .any(|g| g.contains("closed without a recorded outcome")),
-            "gaps: {:?}",
-            res.completeness_gaps
-        );
-    }
-
-    #[tokio::test]
-    async fn task_check_returns_score_and_gaps() {
-        let _env = handler_env();
-        let server = TaskJournalServer;
-
-        let task = server
-            .task_create(Parameters(TaskCreateParams {
-                title: "Check me".into(),
-                initial_context: None,
-                goal: Some("ship it".into()),
-                parent: None,
-                session_id: None,
-            }))
-            .await
-            .unwrap()
-            .0
-            .task_id;
-
-        // A decision with no evidence → DecisionNoEvidence (warn, −3) → 97.
-        server
-            .event_add(Parameters(EventAddParams {
-                task_id: task.clone(),
-                event_type: "decision".into(),
-                text: "Adopt X".into(),
-                corrects: None,
-                supersedes: None,
-                alternatives: None,
-                session_id: None,
-            }))
-            .await
-            .unwrap();
-
-        let res = server
-            .task_check(Parameters(TaskCheckParams {
-                task_id: task.clone(),
-            }))
-            .await
-            .unwrap()
-            .0;
-
-        assert_eq!(res.score, 97);
-        assert!(
-            res.gaps
-                .iter()
-                .any(|g| g.severity == "warn" && g.detail.contains("decisions unverified")),
-            "gaps: {:?}",
-            res.gaps
+        assert_eq!(
+            keys_of(&serde_json::to_value(&res).unwrap()),
+            vec!["closed".to_string(), "task_id".to_string()]
         );
     }
 
@@ -1829,13 +1639,16 @@ mod tests {
             .await
             .unwrap();
         let conn = conn_arc.lock().unwrap();
+        // The outcome reaches the row when the close event is ingested.
+        let (project_hash, events_path, _) = project_paths().unwrap();
+        tj_core::db::ingest_new_events(&conn, &events_path, &project_hash).unwrap();
         let meta = tj_core::db::task_metadata(&conn, &task).unwrap().unwrap();
         assert_eq!(meta.outcome.as_deref(), Some("shipped"));
         assert_eq!(meta.outcome_tag.as_deref(), Some("done"));
     }
 
     #[tokio::test]
-    async fn event_add_and_artifact_add_reject_an_unknown_task() {
+    async fn event_add_rejects_an_unknown_task() {
         let _env = handler_env();
         let server = TaskJournalServer;
 
@@ -1856,25 +1669,6 @@ mod tests {
             .await;
         let err = match res {
             Ok(_) => panic!("event_add on an unknown task must fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.message.contains("task not found: tj-typo000000"),
-            "{}",
-            err.message
-        );
-
-        let res = server
-            .artifact_add(Parameters(ArtifactAddParams {
-                task_id: "tj-typo000000".into(),
-                kind: "doc".into(),
-                url: "https://example.com/spec".into(),
-                label: "Spec".into(),
-                session_id: None,
-            }))
-            .await;
-        let err = match res {
-            Ok(_) => panic!("artifact_add on an unknown task must fail"),
             Err(e) => e,
         };
         assert!(
@@ -1917,15 +1711,6 @@ mod tests {
         };
         let explicit = server.event_add(Parameters(event(Some("s-event")))).await;
         let from_env = server.event_add(Parameters(event(None))).await;
-        let artifact = server
-            .artifact_add(Parameters(ArtifactAddParams {
-                task_id: task.clone(),
-                kind: "doc".into(),
-                url: "https://example.com/doc".into(),
-                label: "Doc".into(),
-                session_id: Some("s-artifact".into()),
-            }))
-            .await;
         let closed = server
             .task_close(Parameters(TaskCloseParams {
                 task_id: task.clone(),
@@ -1939,11 +1724,7 @@ mod tests {
             Some(v) => std::env::set_var("CLAUDE_CODE_SESSION_ID", v),
             None => std::env::remove_var("CLAUDE_CODE_SESSION_ID"),
         }
-        let (explicit, from_env, artifact) = (
-            explicit.unwrap().0.event_id,
-            from_env.unwrap().0.event_id,
-            artifact.unwrap().0.event_id,
-        );
+        let (explicit, from_env) = (explicit.unwrap().0.event_id, from_env.unwrap().0.event_id);
         closed.unwrap();
 
         let (_, events_path, _) = project_paths().unwrap();
@@ -1960,7 +1741,6 @@ mod tests {
         assert_eq!(by_type("open").as_deref(), Some("s-create"));
         assert_eq!(by_id(&explicit).as_deref(), Some("s-event"));
         assert_eq!(by_id(&from_env).as_deref(), Some("from-env"));
-        assert_eq!(by_id(&artifact).as_deref(), Some("s-artifact"));
         assert_eq!(by_type("close").as_deref(), Some("s-close"));
     }
 

@@ -153,9 +153,8 @@ fn close_command_marks_task_closed_in_pack() {
 }
 
 #[test]
-fn close_warns_on_completeness_gap() {
+fn close_prints_no_completeness_warning() {
     let dir = assert_fs::TempDir::new().unwrap();
-    // Create a task WITH a goal so the NoGoal gap won't fire.
     let task_id = String::from_utf8(
         Command::cargo_bin("task-journal")
             .unwrap()
@@ -171,15 +170,15 @@ fn close_warns_on_completeness_gap() {
     .trim()
     .to_string();
 
-    // Close WITHOUT an outcome → ClosedNoOutcome gap. The close still succeeds
-    // and prints the gap to stderr.
+    // Close WITHOUT an outcome: the old close printed a completeness gap to
+    // stderr here. Now it says nothing about completeness.
     Command::cargo_bin("task-journal")
         .unwrap()
         .env("XDG_DATA_HOME", dir.path())
         .args(["close", &task_id, "--reason", "done"])
         .assert()
         .success()
-        .stderr(contains("closed without a recorded outcome"));
+        .stderr(contains("completeness").not());
 
     // And the task is actually closed.
     Command::cargo_bin("task-journal")
@@ -189,51 +188,6 @@ fn close_warns_on_completeness_gap() {
         .assert()
         .success()
         .stdout(contains("status: closed"));
-}
-
-#[test]
-fn check_reports_honesty_score_and_gaps() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .args(["create", "Check me", "--goal", "ship it"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    // A decision with no evidence → DecisionNoEvidence (warn, −3) → 97/100.
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["event", &task_id, "--type", "decision", "--text", "Adopt X"])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["check", &task_id])
-        .assert()
-        .success()
-        .stdout(contains("honesty score: 97/100"))
-        .stdout(contains("decisions unverified"));
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["check", &task_id, "--json"])
-        .assert()
-        .success()
-        .stdout(contains("\"score\": 97"))
-        .stdout(contains("\"severity\": \"warn\""));
 }
 
 #[test]
@@ -939,7 +893,7 @@ fn search_all_projects_finds_match_in_other_project_hash() {
 }
 
 #[test]
-fn all_projects_search_and_rejected_warn_about_unreadable_projects() {
+fn all_projects_search_warns_about_unreadable_projects() {
     let dir = assert_fs::TempDir::new().unwrap();
     let state = dir.path().join("task-journal").join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -967,62 +921,6 @@ fn all_projects_search_and_rejected_warn_about_unreadable_projects() {
         .success()
         .stdout(contains(good))
         .stderr(contains("warning: skipping project cccc3333cccc3333"));
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["rejected", "Marker", "--all-projects"])
-        .assert()
-        .success()
-        .stderr(contains("warning: skipping project cccc3333cccc3333"));
-}
-
-#[test]
-fn rejected_warns_about_a_row_it_cannot_read_and_keeps_the_rest() {
-    use tj_core::event::{Author, Event, EventType, Source};
-    let dir = assert_fs::TempDir::new().unwrap();
-    let state = dir.path().join("task-journal").join("state");
-    std::fs::create_dir_all(&state).unwrap();
-    let hash = "aaaa1111aaaa1111";
-    let conn = tj_core::db::open(state.join(format!("{hash}.sqlite"))).unwrap();
-
-    for task_id in ["tj-good1", "tj-bad1"] {
-        let mut open = Event::new(
-            task_id,
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "t".into(),
-        );
-        open.meta = serde_json::json!({"title": task_id});
-        let rejection = Event::new(
-            task_id,
-            EventType::Rejection,
-            Author::User,
-            Source::Cli,
-            format!("Marker rejected in {task_id}"),
-        );
-        for e in [&open, &rejection] {
-            tj_core::db::upsert_task_from_event(&conn, e, hash).unwrap();
-            tj_core::db::index_event(&conn, e).unwrap();
-        }
-    }
-    // A BLOB title cannot be read as text, so this task's row fails to map.
-    conn.execute(
-        "UPDATE tasks SET title = x'00' WHERE task_id = 'tj-bad1'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["rejected", "Marker", "--all-projects"])
-        .assert()
-        .success()
-        .stdout(contains("tj-good1"))
-        .stderr(contains("warning:").and(contains(hash)));
 }
 
 #[test]
@@ -1399,49 +1297,12 @@ fn close_rejects_invalid_outcome_tag() {
 }
 
 #[test]
-fn goal_command_updates_existing_task() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .args(["create", "Initial title"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["goal", &task_id, "Set after the fact"])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &task_id, "--mode", "compact"])
-        .assert()
-        .success()
-        .stdout(contains("**Goal**: Set after the fact"));
-}
-
-#[test]
-fn goal_survives_deleting_the_state_db() {
+fn create_goal_survives_deleting_the_state_db() {
     let dir = assert_fs::TempDir::new().unwrap();
     let tj = || {
         let mut cmd = Command::cargo_bin("task-journal").unwrap();
         cmd.env("XDG_DATA_HOME", dir.path());
         cmd
-    };
-    let wipe_state = || {
-        let _ = std::fs::remove_dir_all(dir.path().join("task-journal").join("state"));
     };
     let out = tj()
         .args(["create", "Rebuildable", "--goal", "first goal"])
@@ -1452,26 +1313,11 @@ fn goal_survives_deleting_the_state_db() {
         .clone();
     let task_id = String::from_utf8(out).unwrap().trim().to_string();
 
-    wipe_state();
+    let _ = std::fs::remove_dir_all(dir.path().join("task-journal").join("state"));
     tj().args(["pack", &task_id])
         .assert()
         .success()
         .stdout(contains("**Goal**: first goal"));
-
-    tj().args(["goal", &task_id, "second goal"])
-        .assert()
-        .success();
-    wipe_state();
-
-    tj().args(["pack", &task_id, "--mode", "full"])
-        .assert()
-        .success()
-        .stdout(contains("**Goal**: second goal"))
-        .stdout(contains("amend").not());
-    tj().args(["events", "list"])
-        .assert()
-        .success()
-        .stdout(contains("goal: second goal"));
 }
 
 #[test]
@@ -1742,405 +1588,6 @@ fn pack_renders_artifacts_block_from_event_text() {
             "PRs: https://github.com/Digital-Threads/Task-Journal/pull/42",
         ))
         .stdout(contains("issues: FIN-868"));
-}
-
-#[test]
-fn reclassify_backfills_artifacts_for_existing_events() {
-    // After upgrade from v0.4.x, old events have NULL artifacts. The
-    // `reclassify` command must walk the event_index and re-extract.
-    let dir = assert_fs::TempDir::new().unwrap();
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .args(["create", "Backfill host"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "evidence",
-            "--text",
-            "verified at commit deadbeef99",
-        ])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["reclassify", &task_id])
-        .assert()
-        .success()
-        .stdout(contains("reclassified"));
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &task_id, "--mode", "full"])
-        .assert()
-        .success()
-        .stdout(contains("commits: deadbeef99"));
-}
-
-#[test]
-fn rejected_command_finds_rejection_events_by_topic() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let workdir = dir.path().join("proj");
-    std::fs::create_dir_all(&workdir).unwrap();
-
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .current_dir(&workdir)
-            .args(["create", "Add OAuth login"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    // Two rejections + one decision → topic search must surface only
-    // the matching rejection.
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "rejection",
-            "--text",
-            "Implicit grant deprecated by RFC 9700",
-        ])
-        .assert()
-        .success();
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "rejection",
-            "--text",
-            "Symmetric session keys leak across browser tabs",
-        ])
-        .assert()
-        .success();
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "decision",
-            "--text",
-            "Use authorization code with PKCE per RFC 9700",
-        ])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args(["rejected", "implicit"])
-        .assert()
-        .success()
-        .stdout(
-            contains(&task_id)
-                .and(contains("Implicit grant"))
-                .and(contains("Add OAuth login"))
-                .and(contains("Symmetric session keys").not()),
-        );
-}
-
-#[test]
-fn export_pr_renders_summary_changes_rejections_verification_affected() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let workdir = dir.path().join("proj");
-    std::fs::create_dir_all(&workdir).unwrap();
-
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .current_dir(&workdir)
-            .args(["create", "Export PR test", "--goal", "Wire OAuth via PKCE"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "decision",
-            "--text",
-            "Adopt PKCE flow in src/auth/oauth.rs",
-        ])
-        .assert()
-        .success();
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "rejection",
-            "--text",
-            "Implicit grant deprecated",
-        ])
-        .assert()
-        .success();
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "evidence",
-            "--text",
-            "Test suite green: 142 passed",
-        ])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args(["export-pr", &task_id])
-        .assert()
-        .success()
-        .stdout(
-            contains("## Summary")
-                .and(contains("Wire OAuth via PKCE"))
-                .and(contains("## Changes"))
-                .and(contains("Adopt PKCE flow"))
-                .and(contains("## Why this approach (vs alternatives)"))
-                .and(contains("Implicit grant deprecated"))
-                .and(contains("## Verification"))
-                .and(contains("Test suite green"))
-                .and(contains("## Affected"))
-                .and(contains("src/auth/oauth.rs")),
-        );
-}
-
-#[test]
-fn export_pr_omits_optional_sections_when_no_data() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let workdir = dir.path().join("proj");
-    std::fs::create_dir_all(&workdir).unwrap();
-
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .current_dir(&workdir)
-            .args(["create", "Bare task"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args(["export-pr", &task_id])
-        .assert()
-        .success()
-        .stdout(
-            contains("## Summary")
-                .and(contains("## Changes"))
-                .and(contains("## Why this approach").not())
-                .and(contains("## Verification").not())
-                .and(contains("## Affected").not()),
-        );
-}
-
-/// Run `task-journal <args>` in `workdir` under `xdg` and return trimmed stdout.
-fn tj_stdout(xdg: &std::path::Path, workdir: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", xdg)
-        .current_dir(workdir)
-        .args(args)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    String::from_utf8(out).unwrap().trim().to_string()
-}
-
-#[test]
-fn export_pr_leaves_out_corrected_events() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let workdir = dir.path().join("proj");
-    std::fs::create_dir_all(&workdir).unwrap();
-    let xdg = dir.path();
-
-    let task = tj_stdout(xdg, &workdir, &["create", "Corrected PR", "--goal", "g"]);
-    for (ty, text) in [
-        ("decision", "Wrong decision: use Mongo"),
-        ("rejection", "Wrong rejection: SQLite too slow"),
-        ("evidence", "Wrong evidence: bench 5ms"),
-    ] {
-        let id = tj_stdout(
-            xdg,
-            &workdir,
-            &["event", &task, "--type", ty, "--text", text],
-        );
-        tj_stdout(
-            xdg,
-            &workdir,
-            &[
-                "event-correct",
-                "--corrects",
-                &id,
-                "--task",
-                &task,
-                "--text",
-                "That was a mistake",
-            ],
-        );
-    }
-    tj_stdout(
-        xdg,
-        &workdir,
-        &["event", &task, "--type", "decision", "--text", "Use SQLite"],
-    );
-
-    let pr = tj_stdout(xdg, &workdir, &["export-pr", &task]);
-    assert!(!pr.contains("Wrong "), "{pr}");
-    assert!(pr.contains("- Use SQLite"), "{pr}");
-}
-
-#[test]
-fn export_pr_lists_the_same_decisions_and_rejections_as_the_pack() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let workdir = dir.path().join("proj");
-    std::fs::create_dir_all(&workdir).unwrap();
-    let xdg = dir.path();
-
-    let task = tj_stdout(xdg, &workdir, &["create", "Same selection", "--goal", "g"]);
-    let event = |ty: &str, text: &str| {
-        tj_stdout(
-            xdg,
-            &workdir,
-            &["event", &task, "--type", ty, "--text", text],
-        )
-    };
-    let ts = event("decision", "Adopt TypeScript");
-    tj_stdout(
-        xdg,
-        &workdir,
-        &[
-            "event",
-            &task,
-            "--type",
-            "supersede",
-            "--text",
-            "TS replaced",
-            "--supersedes",
-            &ts,
-        ],
-    );
-    event("decision", "Adopt Rust");
-    event("decision", "Adopt Rust");
-    // Classifier guesses, not yet confirmed.
-    for (ty, text) in [
-        (tj_core::event::EventType::Decision, "Maybe cache packs"),
-        (tj_core::event::EventType::Rejection, "Maybe drop Postgres"),
-    ] {
-        let mut e = tj_core::event::Event::new(
-            task.clone(),
-            ty,
-            tj_core::event::Author::Classifier,
-            tj_core::event::Source::Hook,
-            text.to_string(),
-        );
-        e.status = tj_core::event::EventStatus::Suggested;
-        append_jsonl_line(xdg, &serde_json::to_string(&e).unwrap());
-    }
-
-    let pr = tj_stdout(xdg, &workdir, &["export-pr", &task]);
-    let changes = pr.split("## ").find(|s| s.starts_with("Changes")).unwrap();
-    assert!(!changes.contains("Adopt TypeScript"), "{pr}");
-    assert_eq!(changes.matches("Adopt Rust").count(), 1, "{pr}");
-    assert!(
-        changes.contains("- Maybe cache packs _(unconfirmed)_\n"),
-        "{pr}"
-    );
-    assert!(pr.contains("- Maybe drop Postgres _(unconfirmed)_"), "{pr}");
-}
-
-#[test]
-fn export_pr_unknown_task_id_exits_one_with_stderr_message() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let workdir = dir.path().join("proj");
-    std::fs::create_dir_all(&workdir).unwrap();
-    // Pre-create a task so the project state exists at all (otherwise
-    // task_artifacts can't even open the DB).
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args(["create", "Sentinel"])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args(["export-pr", "tj-zzzz"])
-        .assert()
-        .failure()
-        .stderr(contains("task not found: tj-zzzz"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2681,49 +2128,6 @@ fn close_harvests_git_commit_and_branch_into_pack() {
         .assert()
         .success()
         .stdout(contains("feat/harvest-me"));
-}
-
-#[test]
-fn artifact_add_renders_clickable_link_in_pack() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .args(["create", "Card test"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args([
-            "artifact-add",
-            &task_id,
-            "--kind",
-            "doc",
-            "--url",
-            "https://example.com/spec.md",
-            "--label",
-            "Design spec",
-        ])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &task_id, "--mode", "full"])
-        .assert()
-        .success()
-        .stdout(contains("[Design spec](https://example.com/spec.md) (doc)"));
 }
 
 #[test]

@@ -35,8 +35,6 @@
   },
   "files": [
     ".claude-plugin/",
-    "agents/",
-    "commands/",
     "hooks/",
     "skills/",
     "scripts/"

@@ -289,29 +289,6 @@ fn render_subtasks(conn: &Connection, task_id: &str) -> anyhow::Result<Option<St
     Ok(Some(s))
 }
 
-/// Compact-mode Completeness: the heading plus ONE line with the score and
-/// every gap, capped so it always fits the 2 KB budget beside the reasoning.
-fn render_gap_line(report: &crate::completeness::CompletenessReport) -> Option<String> {
-    const GAP_LINE_MAX: usize = 400;
-
-    if report.gaps.is_empty() {
-        return None;
-    }
-    let details = report
-        .gaps
-        .iter()
-        .map(|g| g.detail.as_str())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let mut line = format!("- ⚠ honesty score: {}/100 — {details}", report.score());
-    truncate_to_budget(&mut line, GAP_LINE_MAX, "…");
-
-    Some(format!(
-        "\n## Completeness ({})\n{line}\n",
-        report.gaps.len()
-    ))
-}
-
 fn truncate_to_budget(text: &mut String, budget: usize, marker: &str) {
     if text.len() <= budget {
         return;
@@ -397,9 +374,7 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     text.push('\n');
 
     // Read-through cache of the body. It changes only with this task's own
-    // events (or a child's), and index_event clears it then. The gaps below
-    // (pending queue, cwd git state) change without such an event, so they are
-    // rendered every call.
+    // events (or a child's), and index_event clears it then.
     let cached: Option<(String, i64)> = conn
         .query_row(
             "SELECT text, source_event_count FROM task_pack_cache WHERE task_id=?1 AND mode=?2",
@@ -427,21 +402,6 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     };
     text.push_str(&body);
 
-    let mut report =
-        crate::completeness::assess(conn, task_id, crate::completeness::pending_count())?;
-    // Honesty drift: flag artifacts (files/commits/local links) that no longer
-    // exist. Best-effort — silent unless cwd is the project's git repo.
-    report
-        .gaps
-        .extend(crate::completeness::artifact_gaps_for_cwd(&arts));
-    // The gaps tell the next agent what is missing, so they go last with
-    // their room reserved: truncation cuts the reasoning above, never them.
-    let gaps = match mode {
-        PackMode::Full => crate::completeness::render_section(&report),
-        PackMode::Compact => render_gap_line(&report),
-    }
-    .unwrap_or_default();
-
     // Token-budget truncation: cap pack size so it always fits an LLM context window.
     // v0.10.3: full bumped 10K → 24K → 32K. Real tasks accumulate 50-100 events
     // and the prior cap clipped final-summary decisions even after the
@@ -454,11 +414,10 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
         PackMode::Full => FULL_BUDGET,
         PackMode::Compact => COMPACT_BUDGET,
     };
-    let truncated = text.len() + gaps.len() > budget;
+    let truncated = text.len() > budget;
     if truncated {
-        truncate_to_budget(&mut text, budget.saturating_sub(gaps.len()), TRUNC_MARKER);
+        truncate_to_budget(&mut text, budget, TRUNC_MARKER);
     }
-    text.push_str(&gaps);
 
     Ok(TaskPack {
         task_id: task_id.to_string(),
@@ -550,51 +509,48 @@ mod tests {
     }
 
     #[test]
-    fn pack_shows_completeness_section_when_gaps() {
+    fn pack_has_no_completeness_tail() {
+        use crate::event::*;
+
         let d = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        // Task with no goal → NoGoal gap.
-        let e = crate::event::Event::new(
-            "g1",
-            crate::event::EventType::Open,
-            crate::event::Author::User,
-            crate::event::Source::Cli,
+
+        // No goal and a decision without confirming evidence: the old pack
+        // would have appended a Completeness section with an honesty score.
+        let mut open = Event::new(
+            "tj-nc",
+            EventType::Open,
+            Author::User,
+            Source::Cli,
             "T".into(),
         );
-        crate::db::upsert_task_from_event(&conn, &e, "ph").unwrap();
-        crate::db::index_event(&conn, &e).unwrap();
+        open.meta = serde_json::json!({"title": "T"});
+        crate::db::upsert_task_from_event(&conn, &open, "ph").unwrap();
+        crate::db::index_event(&conn, &open).unwrap();
 
-        let pack = assemble(&conn, "g1", PackMode::Compact).unwrap();
-        assert!(pack.text.contains("Completeness"));
-        assert!(pack.text.contains("no goal recorded"));
-    }
-
-    #[test]
-    fn pack_no_completeness_section_when_complete() {
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        let mut e = crate::event::Event::new(
-            "g2",
-            crate::event::EventType::Open,
-            crate::event::Author::User,
-            crate::event::Source::Cli,
-            "T".into(),
+        let dec = Event::new(
+            "tj-nc",
+            EventType::Decision,
+            Author::Agent,
+            Source::Chat,
+            "use sqlite".into(),
         );
-        e.meta = serde_json::json!({"title": "T"});
-        crate::db::upsert_task_from_event(&conn, &e, "ph").unwrap();
-        crate::db::index_event(&conn, &e).unwrap();
-        // Give it a goal so NoGoal doesn't fire; open + no decisions → complete.
-        conn.execute("UPDATE tasks SET goal='g' WHERE task_id='g2'", [])
-            .unwrap();
-        // pending_count() resolves `<data_dir>/pending`. Point the data dir at
-        // the isolated tempdir (no pending/ child) so the PendingLeak rule
-        // stays silent regardless of the real dev environment.
-        let _env = crate::test_env_lock();
-        std::env::set_var("TASK_JOURNAL_DATA_DIR", d.path());
+        crate::db::index_event(&conn, &dec).unwrap();
 
-        let pack = assemble(&conn, "g2", PackMode::Compact).unwrap();
-        std::env::remove_var("TASK_JOURNAL_DATA_DIR");
-        assert!(!pack.text.contains("## Completeness"));
+        for mode in [PackMode::Compact, PackMode::Full] {
+            let pack = assemble(&conn, "tj-nc", mode).unwrap();
+            assert!(pack.text.contains("use sqlite"), "{mode:?}");
+            assert!(
+                !pack.text.contains("Completeness"),
+                "{mode:?}: {}",
+                pack.text
+            );
+            assert!(
+                !pack.text.contains("honesty score"),
+                "{mode:?}: {}",
+                pack.text
+            );
+        }
     }
 
     #[test]
@@ -1334,54 +1290,30 @@ mod tests {
     }
 
     #[test]
-    fn truncated_packs_keep_the_gap_summary() {
+    fn long_packs_are_truncated_to_the_budget() {
         use crate::event::EventType;
 
         let d = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        open_task(&conn, "tj-gap", "Gaps"); // no goal → a gap
+        open_task(&conn, "tj-long", "Long");
         for i in 0..60 {
             let long = format!("Decision #{i}: {}", "lorem ipsum ".repeat(60));
-            put(&conn, &ev("tj-gap", EventType::Decision, &long));
+            put(&conn, &ev("tj-long", EventType::Decision, &long));
         }
 
-        for mode in [PackMode::Compact, PackMode::Full] {
-            let pack = assemble(&conn, "tj-gap", mode).unwrap();
+        for (mode, budget) in [(PackMode::Compact, 2 * 1024), (PackMode::Full, 32 * 1024)] {
+            let pack = assemble(&conn, "tj-long", mode).unwrap();
             assert!(pack.metadata.truncated, "{mode:?}");
-            let gaps = section(&pack.text, "Completeness");
-            assert!(gaps.contains("no goal recorded"), "{mode:?}: {gaps}");
+            assert!(
+                pack.text.len() <= budget + 64,
+                "{mode:?}: {} bytes",
+                pack.text.len()
+            );
+            assert!(
+                pack.text.ends_with("_(truncated to fit pack budget)_\n"),
+                "{mode:?}"
+            );
         }
-
-        let compact = assemble(&conn, "tj-gap", PackMode::Compact).unwrap();
-        assert!(
-            compact.text.len() <= 2 * 1024 + 64,
-            "{}",
-            compact.text.len()
-        );
-        let gaps = section(&compact.text, "Completeness");
-        assert_eq!(
-            gaps.trim_end().lines().count(),
-            2,
-            "one summary line: {gaps}"
-        );
-    }
-
-    #[test]
-    fn compact_gap_line_stays_short_with_many_gaps() {
-        use crate::completeness::{CompletenessReport, Gap, GapKind};
-
-        let report = CompletenessReport {
-            gaps: (0..50)
-                .map(|i| Gap {
-                    kind: GapKind::MissingFile,
-                    detail: format!("referenced file no longer exists: src/deep/path/file_{i}.rs"),
-                })
-                .collect(),
-        };
-        let line = render_gap_line(&report).unwrap();
-        assert!(line.len() <= 512, "{} bytes: {line}", line.len());
-        assert!(line.contains("## Completeness (50)"), "{line}");
-        assert!(line.contains("honesty score: 0/100"), "{line}");
     }
 
     #[test]

@@ -608,8 +608,8 @@ pub fn active_task_for_session(
     Ok(id)
 }
 
-/// Read-only metadata bundle used by pack rendering (and TUI list
-/// teasers in v0.4.0+). Returns `None` for unknown tasks.
+/// Read-only metadata bundle used by pack rendering. Returns `None` for
+/// unknown tasks.
 #[derive(Debug, Clone, Default)]
 pub struct TaskMetadata {
     pub goal: Option<String>,
@@ -629,51 +629,6 @@ pub fn task_metadata(conn: &Connection, task_id: &str) -> anyhow::Result<Option<
         }),
         None => None,
     })
-}
-
-/// One row of the stale-task report: an open task whose last event
-/// crossed the inactivity threshold.
-#[derive(Debug, Clone)]
-pub struct StaleTask {
-    pub task_id: String,
-    pub title: String,
-    pub last_event_at: String,
-    pub days_idle: i64,
-}
-
-/// Find open tasks with no event in the last `days` days. Sorted by
-/// idle time descending so the user sees the most ancient first.
-pub fn stale_tasks(conn: &Connection, days: i64) -> anyhow::Result<Vec<StaleTask>> {
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
-    let cutoff_str = cutoff.to_rfc3339();
-    let mut stmt = conn.prepare(
-        "SELECT task_id, title, last_event_at FROM tasks
-         WHERE status = 'open' AND last_event_at < ?1
-         ORDER BY last_event_at ASC",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![cutoff_str], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let now = chrono::Utc::now();
-    let mut out = Vec::new();
-    for row in rows {
-        let (task_id, title, last_at) = row?;
-        let dt = chrono::DateTime::parse_from_rfc3339(&last_at)
-            .map(|d| d.with_timezone(&chrono::Utc))
-            .unwrap_or(now);
-        let days_idle = (now - dt).num_days();
-        out.push(StaleTask {
-            task_id,
-            title,
-            last_event_at: last_at,
-            days_idle,
-        });
-    }
-    Ok(out)
 }
 
 /// Score-weighted relationship between a fresh prompt's artifacts and
@@ -815,45 +770,12 @@ pub fn find_tasks_by_linked_issues(
     Ok(out)
 }
 
-/// Re-run artifact extraction over every event of a task and write the
-/// result back to `events_index.artifacts`. Used to backfill events
-/// that were ingested before Phase B landed. Returns the number of
-/// events touched. Wipes the pack cache for the task so the next
-/// render reflects the freshly extracted artifacts.
-pub fn reclassify_task_artifacts(conn: &Connection, task_id: &str) -> anyhow::Result<usize> {
-    let mut stmt = conn.prepare(
-        "SELECT ei.event_id, COALESCE(sf.text, '') FROM events_index ei
-         LEFT JOIN search_fts sf ON sf.event_id = ei.event_id
-         WHERE ei.task_id = ?1",
-    )?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map(rusqlite::params![task_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    let count = rows.len();
-    for (event_id, text) in rows {
-        let arts = crate::artifacts::extract(&text);
-        let json = if arts.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&arts)?)
-        };
-        conn.execute(
-            "UPDATE events_index SET artifacts = ?1 WHERE event_id = ?2",
-            rusqlite::params![json, event_id],
-        )?;
-    }
-    invalidate_pack_cascade(conn, task_id)?;
-    Ok(count)
-}
-
 /// Aggregate artifacts (commit hashes, PR URLs, ticket IDs, files,
 /// branches) across every event of a task, deduplicated. Reads the
 /// per-event JSON payload that `ingest_new_events` populated. Skips
 /// events whose `artifacts` column is NULL or unparseable rather than
 /// failing the pack render, and corrected events, so a wrong hash or path
-/// stops raising a gap once a correction retires it.
+/// drops out once a correction retires it.
 pub fn task_artifacts(
     conn: &Connection,
     task_id: &str,
@@ -1098,7 +1020,7 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
         .to_string();
     // v0.5.0 Phase B: scrape artifacts (commit hashes, PR URLs, ticket
     // IDs, file paths, branch names) out of the event text. Storing
-    // per-event so reclassify can recompute without touching foreign
+    // per-event so it can be recomputed without touching foreign
     // events; pack aggregates and dedupes across events at render time.
     let mut artifacts = crate::artifacts::extract(&event.text);
     // v0.26.5: structured artifacts harvested deterministically at close
@@ -1247,8 +1169,8 @@ pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
-/// One row of the task list rendered by the TUI: enough to render the
-/// list view without round-tripping for each task. `event_count` joins
+/// One row of the task list printed by `task-journal list`: enough to render
+/// it without round-tripping for each task. `event_count` joins
 /// `events_index` so we don't need a second query per row.
 #[derive(Debug, Clone)]
 pub struct TaskRow {
@@ -1260,8 +1182,7 @@ pub struct TaskRow {
 }
 
 /// All tasks for a project, ordered with open ones first (by recency)
-/// then closed ones. The TUI list view binds directly to this — there
-/// is no other consumer, so the shape is tuned for that callsite.
+/// then closed ones. Used by the CLI `list` command.
 pub fn list_tasks_by_project(
     conn: &Connection,
     project_hash: &str,

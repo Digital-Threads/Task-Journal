@@ -34,7 +34,7 @@ fn fixture_a_compact_pack_for_simple_task() {
     );
     assert_eq!(
         section_order(&pack.text),
-        ["Active decisions", "Recent events", "Completeness"],
+        ["Active decisions", "Recent events"],
         "{}",
         pack.text
     );
@@ -135,8 +135,7 @@ fn fixture_b_full_pack_with_supersede_and_correction() {
             "Active decisions",
             "Rejected",
             "Evidence",
-            "Recent events",
-            "Completeness"
+            "Recent events"
         ],
         "{}",
         pack.text

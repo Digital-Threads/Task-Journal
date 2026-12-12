@@ -22,7 +22,7 @@ export const STATE_SCHEMA = 'tj-state/1'
 // with the plugin, `mcp__task-journal__event_add` when it was wired by hand.
 const JOURNAL_TOOL = /^mcp__(?:plugin_task-journal_)?task-journal__([a-z_]+)$/
 
-export const WRITE_TOOLS = new Set(['task_create', 'event_add', 'artifact_add', 'task_close'])
+export const WRITE_TOOLS = new Set(['task_create', 'event_add', 'task_close'])
 
 export function journalTool(tool: string): string | undefined {
   return JOURNAL_TOOL.exec(tool)?.[1]
@@ -86,7 +86,7 @@ export function statusText(state: JournalState): string | null {
  * changed after the check, and the MCP server's own id goes stale on /clear.
  */
 export function sectionText(state: JournalState, session: string): string {
-  const pass = `Pass session_id="${session}" to task_create, event_add, artifact_add and task_close.`
+  const pass = `Pass session_id="${session}" to task_create, event_add and task_close.`
   const a = state.active
   if (a === null) {
     return [
