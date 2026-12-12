@@ -3695,6 +3695,82 @@ fn brief_of_an_old_id_prints_its_archive_history() {
         .stderr(contains("task not found: tj-never-existed"));
 }
 
+/// A git repo `repo` with one commit and a linked worktree `wt` beside it.
+fn repo_with_worktree(base: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let main = base.join("repo");
+    let wt = base.join("wt");
+    std::fs::create_dir_all(&main).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&main)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    git(&["worktree", "add", "-q", wt.to_str().unwrap()]);
+
+    (main, wt)
+}
+
+#[test]
+fn an_old_worktree_journal_is_read_from_the_main_checkout() {
+    let data = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let (main, wt) = repo_with_worktree(base.path());
+    // Before 0.33 a worktree had a journal of its own, named by its own path.
+    let wt_hash = tj_core::project_hash::hash_of(&std::fs::canonicalize(&wt).unwrap());
+    let other = data.path().join("events/0123456789abcdef.jsonl");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    let line = |task: &str, text: &str| {
+        serde_json::json!({"task_id": task, "timestamp": "2026-01-01T10:00:00Z",
+                           "type": "open", "text": text})
+        .to_string()
+    };
+    std::fs::write(
+        data.path().join(format!("events/{wt_hash}.jsonl")),
+        line("tj-oldlace", "Shoe lace template"),
+    )
+    .unwrap();
+    std::fs::write(&other, line("tj-elsewhere", "Lace of another project")).unwrap();
+    let tj = || {
+        let mut cmd = Command::cargo_bin("task-journal").unwrap();
+        cmd.env("TASK_JOURNAL_DATA_DIR", data.path())
+            .current_dir(&main);
+        cmd
+    };
+
+    tj().args(["search", "--archive", "lace"])
+        .assert()
+        .success()
+        .stdout(contains("tj-oldlace").and(contains("tj-elsewhere").not()));
+    tj().args(["search", "--archive", "--all-projects", "lace"])
+        .assert()
+        .success()
+        .stdout(contains("tj-oldlace").and(contains("tj-elsewhere")));
+    tj().args(["brief", "tj-oldlace"])
+        .assert()
+        .success()
+        .stdout(contains("# tj-oldlace (archive, read-only)"));
+
+    // Packed into the archive and deleted, the old lines still read.
+    tj().args(["archive", "--delete"]).assert().success();
+    assert!(!data.path().join("events").exists());
+    tj().args(["brief", "tj-elsewhere"])
+        .assert()
+        .success()
+        .stdout(contains("Lace of another project"));
+    tj().args(["search", "--archive", "lace"])
+        .assert()
+        .success()
+        .stdout(contains("tj-oldlace"));
+}
+
 #[test]
 fn archive_refuses_a_data_dir_that_is_not_an_old_journal() {
     let data = assert_fs::TempDir::new().unwrap();

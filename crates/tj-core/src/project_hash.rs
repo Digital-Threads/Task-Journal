@@ -84,7 +84,10 @@ pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn from_path(p: impl AsRef<Path>) -> anyhow::Result<String> {
-    let p = p.as_ref();
+    Ok(hash_of(&project_root(&canonical(p.as_ref())?)))
+}
+
+fn canonical(p: &Path) -> anyhow::Result<PathBuf> {
     // `canonicalize` requires the path to EXIST — it returns ENOENT ("No such
     // file or directory") otherwise. A session can resolve its project
     // dir before the worktree is checked out, which made `task_create`
@@ -92,17 +95,44 @@ pub fn from_path(p: impl AsRef<Path>) -> anyhow::Result<String> {
     // absent (not a permission/other error), fall back to a lexical
     // absolutisation that touches no filesystem, so journal resolution still
     // works instead of erroring.
-    let canonical = match dunce::canonicalize(p) {
-        Ok(c) => c,
+    match dunce::canonicalize(p) {
+        Ok(c) => Ok(c),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+            Ok(std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()))
         }
-        Err(e) => return Err(e).with_context(|| format!("canonicalize {p:?}")),
-    };
-    Ok(hash_of(&project_root(&canonical)))
+        Err(e) => Err(e).with_context(|| format!("canonicalize {p:?}")),
+    }
 }
 
-fn hash_of(root: &Path) -> String {
+/// The hashes versions before 0.33 gave this project: its own, and one per
+/// linked worktree of its repository, which had a journal of its own then.
+/// The worktrees come from `git worktree list`, so one already removed is
+/// not among them.
+pub fn legacy_hashes(dir: &Path) -> anyhow::Result<Vec<String>> {
+    let root = project_root(&canonical(dir)?);
+    let mut hashes = vec![hash_of(&root)];
+
+    // A `.task-journal/` sub-project is not a checkout: the repository's
+    // worktrees are not its own.
+    if !root.join(".git").exists() {
+        return Ok(hashes);
+    }
+    let listed =
+        crate::harvest::git(&root, &["worktree", "list", "--porcelain"]).unwrap_or_default();
+    for path in listed.lines().filter_map(|l| l.strip_prefix("worktree ")) {
+        let path = dunce::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        let hash = hash_of(&path);
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+
+    Ok(hashes)
+}
+
+/// The hash of a project root, the same in every version: the first 8 bytes
+/// of the SHA-256 of the path, in hex.
+pub fn hash_of(root: &Path) -> String {
     let bytes = root.as_os_str().as_encoded_bytes();
     let mut h = Sha256::new();
     h.update(bytes);
@@ -258,6 +288,31 @@ mod tests {
         let main_hash = from_path(&main).unwrap();
         assert_eq!(from_path(&wt).unwrap(), main_hash);
         assert_eq!(from_path(wt.join("deep/dir")).unwrap(), main_hash);
+    }
+
+    #[test]
+    fn legacy_hashes_name_the_project_and_each_worktree_the_old_way() {
+        let d = TempDir::new().unwrap();
+        let (main, wt) = repo_with_worktree(d.path());
+        // Before 0.33 a worktree's hash was that of its own root.
+        let old_hash = |p: &Path| -> String {
+            let digest = Sha256::digest(
+                dunce::canonicalize(p)
+                    .unwrap()
+                    .as_os_str()
+                    .as_encoded_bytes(),
+            );
+            digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+        };
+        let expected = vec![old_hash(&main), old_hash(&wt)];
+
+        assert_eq!(legacy_hashes(&main).unwrap(), expected);
+        assert_eq!(legacy_hashes(&wt.join(".")).unwrap(), expected);
+
+        // A directory outside git has only its own hash.
+        let plain = d.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(legacy_hashes(&plain).unwrap(), vec![old_hash(&plain)]);
     }
 
     #[test]

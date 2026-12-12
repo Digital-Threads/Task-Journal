@@ -152,7 +152,7 @@ pub fn stamp(event: &mut crate::event::Event, arts: &Artifacts) {
 
 /// Run `git -C <dir> <args>` and return trimmed stdout, or `None` on any
 /// failure (missing git, not a repo, non-zero exit).
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)

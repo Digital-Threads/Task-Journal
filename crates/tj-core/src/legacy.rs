@@ -106,18 +106,78 @@ pub struct ArchiveOutcome {
 
 // ---------------------------------------------------------------- reading
 
-/// Case-insensitive substring search over the `text` of this project's old
-/// `events/<hash>.jsonl`, newest first, at most `limit` hits. It reads the
-/// live file and every archive that holds the file, and counts a line once
-/// (by its event id). No file and no archive is an empty result; an empty
-/// query is an error.
-pub fn search(project_hash: &str, query: &str, limit: usize) -> anyhow::Result<Vec<LegacyHit>> {
-    search_in(&crate::paths::legacy_dir()?, project_hash, query, limit)
+/// Which old `events/*.jsonl` logs a lookup reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Logs {
+    /// `events/<hash>.jsonl` for each of these project hashes.
+    Of(Vec<String>),
+    /// Every old log, of every project.
+    All,
+}
+
+impl Logs {
+    /// Whether `rel`, a path relative to the old root, is one of these logs.
+    fn holds(&self, rel: &Path) -> bool {
+        let mut parts = rel.components();
+        let (Some(Component::Normal(dir)), Some(Component::Normal(file)), None) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        let file = file.to_string_lossy();
+        if dir != "events" || !file.ends_with(".jsonl") {
+            return false;
+        }
+
+        match self {
+            Logs::Of(hashes) => hashes.iter().any(|h| file == format!("{h}.jsonl")),
+            Logs::All => true,
+        }
+    }
+
+    /// The live logs among these, in name order.
+    fn live(&self, root: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        let events = root.join("events");
+        let mut paths = match self {
+            Logs::Of(hashes) => hashes
+                .iter()
+                .map(|h| events.join(format!("{h}.jsonl")))
+                .collect(),
+            Logs::All => match fs::read_dir(&events) {
+                Ok(entries) => {
+                    let mut files = Vec::new();
+                    for entry in entries {
+                        let entry = entry.with_context(|| format!("read {events:?}"))?;
+                        if entry.file_type()?.is_file() {
+                            files.push(entry.path());
+                        }
+                    }
+                    files
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e).with_context(|| format!("read {events:?}")),
+            },
+        };
+        paths.retain(|p| p.strip_prefix(root).is_ok_and(|rel| self.holds(rel)));
+        paths.sort();
+        paths.dedup();
+
+        Ok(paths)
+    }
+}
+
+/// Case-insensitive substring search over the `text` of the old logs in
+/// `logs`, newest first, at most `limit` hits. It reads the live files and
+/// every archive that holds one of them, and counts a line once (by its
+/// event id). No file and no archive is an empty result; an empty query is
+/// an error.
+pub fn search(logs: Logs, query: &str, limit: usize) -> anyhow::Result<Vec<LegacyHit>> {
+    search_in(&crate::paths::legacy_dir()?, &logs, query, limit)
 }
 
 fn search_in(
     root: &Path,
-    project_hash: &str,
+    logs: &Logs,
     query: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<LegacyHit>> {
@@ -128,7 +188,7 @@ fn search_in(
 
     let mut seen = HashSet::new();
     let mut hits = Vec::new();
-    for_each_source(root, project_hash, |reader| {
+    for_each_source(root, logs, |reader| {
         for_each_hit(reader, |key, hit| {
             if hit.text.to_lowercase().contains(&needle) && seen.insert(key) {
                 hits.push(hit);
@@ -150,17 +210,27 @@ fn search_in(
 /// Every old line of one task, oldest first, from the first source that holds
 /// the task: the live log, else the newest archive with it. `None` when no
 /// source has a line of it.
+///
+/// The project's own log is read first. On a miss every old log is read:
+/// task ids are unique across projects, and before 0.33 each git worktree
+/// kept a log of its own.
 pub fn task_history(project_hash: &str, task_id: &str) -> anyhow::Result<Option<Vec<LegacyHit>>> {
-    task_history_in(&crate::paths::legacy_dir()?, project_hash, task_id)
+    let root = crate::paths::legacy_dir()?;
+    let own = Logs::Of(vec![project_hash.to_string()]);
+
+    match task_history_in(&root, &own, task_id)? {
+        Some(hits) => Ok(Some(hits)),
+        None => task_history_in(&root, &Logs::All, task_id),
+    }
 }
 
 fn task_history_in(
     root: &Path,
-    project_hash: &str,
+    logs: &Logs,
     task_id: &str,
 ) -> anyhow::Result<Option<Vec<LegacyHit>>> {
     let mut found = None;
-    for_each_source(root, project_hash, |reader| {
+    for_each_source(root, logs, |reader| {
         let mut hits = Vec::new();
         for_each_hit(reader, |_, hit| {
             if hit.task_id == task_id {
@@ -267,27 +337,27 @@ fn for_each_hit(
     Ok(())
 }
 
-/// Run `f` over each source of the project's old log, in this order: the
-/// live `events/<hash>.jsonl`, then every `archive-*.tar.gz` that holds that
-/// file, newest first, streamed out without extracting. `f` returns `true`
-/// to stop. A live file never hides the archives: an old process may have
-/// recreated it after an earlier delete, and after a partial delete the
-/// newest archive may lack it.
+/// Run `f` over each source of the old logs in `logs`, in this order: the
+/// live `events/<hash>.jsonl` files, then each of them inside every
+/// `archive-*.tar.gz`, newest archive first, streamed out without
+/// extracting. `f` returns `true` to stop. A live file never hides the
+/// archives: an old process may have recreated it after an earlier delete,
+/// and after a partial delete the newest archive may lack it.
 fn for_each_source(
     root: &Path,
-    project_hash: &str,
+    logs: &Logs,
     mut f: impl FnMut(&mut dyn BufRead) -> anyhow::Result<bool>,
 ) -> anyhow::Result<()> {
-    let rel = Path::new("events").join(format!("{project_hash}.jsonl"));
-
-    match File::open(root.join(&rel)) {
-        Ok(file) => {
-            if f(&mut BufReader::new(file))? {
-                return Ok(());
+    for path in logs.live(root)? {
+        match File::open(&path) {
+            Ok(file) => {
+                if f(&mut BufReader::new(file))? {
+                    return Ok(());
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("open {path:?}")),
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("open {rel:?}")),
     }
 
     for archive in archives_newest_first(root)? {
@@ -297,11 +367,11 @@ fn for_each_source(
         for entry in tar.entries().with_context(|| format!("read {archive:?}"))? {
             let entry = entry.with_context(|| format!("read {archive:?}"))?;
             let path = entry.path()?.into_owned();
-            if path == rel {
+            if logs.holds(&path) {
                 if f(&mut BufReader::new(entry))? {
                     return Ok(());
                 }
-                break;
+                continue;
             }
 
             // `create_archive` writes entries in name order, so once a path
@@ -799,6 +869,11 @@ mod tests {
         .to_string()
     }
 
+    /// The old log of one project hash.
+    fn of(hash: &str) -> Logs {
+        Logs::Of(vec![hash.to_string()])
+    }
+
     /// An old data dir: every kind of top-level entry the real one has, plus
     /// a `v2/` that must never be touched.
     fn old_root() -> tempfile::TempDir {
@@ -854,7 +929,7 @@ mod tests {
     fn legacy_search_finds_russian_text() {
         let dir = old_root();
 
-        let hits = search_in(dir.path(), "h1", "фабрика", 10).unwrap();
+        let hits = search_in(dir.path(), &of("h1"), "фабрика", 10).unwrap();
 
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].task_id, "tj-a");
@@ -867,7 +942,7 @@ mod tests {
     fn legacy_search_is_case_insensitive_newest_first_and_limited() {
         let dir = old_root();
 
-        let hits = search_in(dir.path(), "h1", "FACTORY", 10).unwrap();
+        let hits = search_in(dir.path(), &of("h1"), "FACTORY", 10).unwrap();
         assert_eq!(hits.len(), 1);
 
         write(
@@ -881,7 +956,7 @@ mod tests {
             .join("\n")
             .as_bytes(),
         );
-        let hits = search_in(dir.path(), "h2", "needle", 2).unwrap();
+        let hits = search_in(dir.path(), &of("h2"), "needle", 2).unwrap();
         let ids: Vec<_> = hits.iter().map(|h| h.task_id.as_str()).collect();
         assert_eq!(ids, ["tj-y", "tj-x"]);
     }
@@ -890,13 +965,15 @@ mod tests {
     fn legacy_search_rejects_an_empty_query_and_tolerates_no_source() {
         let dir = old_root();
 
-        assert!(search_in(dir.path(), "h1", "", 5).is_err());
-        assert!(search_in(dir.path(), "h1", "   ", 5).is_err());
-        assert!(search_in(dir.path(), "no-such-hash", "x", 5)
+        assert!(search_in(dir.path(), &of("h1"), "", 5).is_err());
+        assert!(search_in(dir.path(), &of("h1"), "   ", 5).is_err());
+        assert!(search_in(dir.path(), &of("no-such-hash"), "x", 5)
             .unwrap()
             .is_empty());
         let empty = tempfile::tempdir().unwrap();
-        assert!(search_in(empty.path(), "h1", "x", 5).unwrap().is_empty());
+        assert!(search_in(empty.path(), &of("h1"), "x", 5)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -908,12 +985,45 @@ mod tests {
         delete_sources(root, &report).unwrap();
         assert!(!root.join("events").exists());
 
-        let hits = search_in(root, "h1", "фабрика", 10).unwrap();
+        let hits = search_in(root, &of("h1"), "фабрика", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "Фабрика шаблонов");
 
-        let history = task_history_in(root, "h1", "tj-a").unwrap().unwrap();
+        let history = task_history_in(root, &of("h1"), "tj-a").unwrap().unwrap();
         assert_eq!(history.len(), 2);
+    }
+
+    #[test]
+    fn several_logs_or_all_of_them_are_read_live_and_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (hash, task) in [("h1", "tj-a"), ("h2", "tj-b"), ("h3", "tj-c")] {
+            let text = format!("needle of {task}");
+            let log = line(task, "2026-01-01T00:00:00Z", "finding", &text);
+            write(root, &format!("events/{hash}.jsonl"), log.as_bytes());
+        }
+        write(root, "events/notes.txt", b"needle, not a log");
+        archive_in(root);
+        // Only the archive still holds h2's log.
+        fs::remove_file(root.join("events/h2.jsonl")).unwrap();
+        let tasks = |logs: Logs| {
+            let mut ids: Vec<_> = search_in(root, &logs, "needle", 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.task_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        assert_eq!(
+            tasks(Logs::Of(vec!["h1".into(), "h2".into()])),
+            ["tj-a", "tj-b"]
+        );
+        assert_eq!(tasks(Logs::All), ["tj-a", "tj-b", "tj-c"]);
+        assert!(task_history_in(root, &of("h1"), "tj-b").unwrap().is_none());
+        let history = task_history_in(root, &Logs::All, "tj-b").unwrap().unwrap();
+        assert_eq!(history[0].text, "needle of tj-b");
     }
 
     /// An archive of a root that holds one `events/h.jsonl` with the given lines.
@@ -939,13 +1049,13 @@ mod tests {
             );
         }
 
-        let history = task_history_in(root, "h", "tj-a").unwrap().unwrap();
+        let history = task_history_in(root, &of("h"), "tj-a").unwrap().unwrap();
         assert_eq!(
             history[0].text, "newer",
             "-HHMMSS sorts after the plain day"
         );
 
-        let hits = search_in(root, "h", "old", 10).unwrap();
+        let hits = search_in(root, &of("h"), "old", 10).unwrap();
         let mut texts: Vec<_> = hits.iter().map(|h| h.text.as_str()).collect();
         texts.sort();
         assert_eq!(texts, ["older", "oldest"]);
@@ -964,9 +1074,9 @@ mod tests {
         assert!(names(&again).iter().all(|f| !f.starts_with("events")));
         assert!(!report.files.is_empty());
 
-        let hits = search_in(root, "h1", "фабрика", 10).unwrap();
+        let hits = search_in(root, &of("h1"), "фабрика", 10).unwrap();
         assert_eq!(hits.len(), 1, "found in the older archive");
-        assert!(task_history_in(root, "h1", "tj-a").unwrap().is_some());
+        assert!(task_history_in(root, &of("h1"), "tj-a").unwrap().is_some());
     }
 
     #[test]
@@ -985,9 +1095,9 @@ mod tests {
             )
             .as_bytes(),
         );
-        let history = task_history_in(root, "h1", "tj-b").unwrap().unwrap();
+        let history = task_history_in(root, &of("h1"), "tj-b").unwrap().unwrap();
         assert_eq!(history[0].text, "Cache is stale");
-        let hits = search_in(root, "h1", "recreated", 10).unwrap();
+        let hits = search_in(root, &of("h1"), "recreated", 10).unwrap();
         assert_eq!(hits.len(), 1);
     }
 
@@ -997,7 +1107,7 @@ mod tests {
         let root = dir.path();
         archive_in(root);
 
-        let hits = search_in(root, "h1", "factory", 10).unwrap();
+        let hits = search_in(root, &of("h1"), "factory", 10).unwrap();
 
         assert_eq!(hits.len(), 1);
     }
@@ -1022,21 +1132,23 @@ mod tests {
             with_id("2026-01-01T00:00:01Z").as_bytes(),
         );
 
-        assert_eq!(search_in(root, "h", "same", 10).unwrap().len(), 1);
+        assert_eq!(search_in(root, &of("h"), "same", 10).unwrap().len(), 1);
     }
 
     #[test]
     fn task_history_is_oldest_first_and_none_for_an_unknown_task() {
         let dir = old_root();
 
-        let hits = task_history_in(dir.path(), "h1", "tj-a").unwrap().unwrap();
+        let hits = task_history_in(dir.path(), &of("h1"), "tj-a")
+            .unwrap()
+            .unwrap();
         let kinds: Vec<_> = hits.iter().map(|h| h.kind.as_str()).collect();
         assert_eq!(kinds, ["open", "decision"]);
 
-        assert!(task_history_in(dir.path(), "h1", "tj-nope")
+        assert!(task_history_in(dir.path(), &of("h1"), "tj-nope")
             .unwrap()
             .is_none());
-        assert!(task_history_in(dir.path(), "no-hash", "tj-a")
+        assert!(task_history_in(dir.path(), &of("no-hash"), "tj-a")
             .unwrap()
             .is_none());
     }

@@ -213,7 +213,8 @@ pub struct TaskSearchParams {
     /// (`decision`, `evidence`, `finding`, `rejection`, ...).
     /// Accepts any value in [`tj_core::event::EventType::ALL`].
     pub event_type: Option<String>,
-    /// Search the journal kept by versions before 0.33 (read-only).
+    /// Search the journal kept by versions before 0.33 (read-only): the old
+    /// logs of the project and of its git worktrees.
     pub archive: Option<bool>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -508,18 +509,22 @@ impl TaskJournalServer {
                         anyhow::bail!("invalid status `{other}` (expected: open | closed | any)")
                     }
                 };
-                let (project_hash, events_path, state_path) = match p.project.as_deref() {
+                let dir = match p.project.as_deref() {
                     Some(dir) if !Path::new(dir).is_absolute() => {
                         anyhow::bail!("project must be an absolute path, got `{dir}`")
                     }
-                    Some(dir) => resolve_project_paths(Path::new(dir))?,
-                    None => project_paths()?,
+                    Some(dir) => PathBuf::from(dir),
+                    None => project_dir()?,
                 };
+                let (project_hash, events_path, state_path) = resolve_project_paths(&dir)?;
                 if p.archive == Some(true) {
                     if p.status.is_some() || p.event_type.is_some() {
                         anyhow::bail!("`status` and `event_type` do not apply to `archive`");
                     }
-                    let hits = tj_core::legacy::search(&project_hash, &raw_query, 50)?;
+                    // Before 0.33 each worktree of a repository had a log of its own.
+                    let logs =
+                        tj_core::legacy::Logs::Of(tj_core::project_hash::legacy_hashes(&dir)?);
+                    let hits = tj_core::legacy::search(logs, &raw_query, 50)?;
 
                     return Ok(hits.into_iter().map(archive_search_hit).collect());
                 }
@@ -1862,6 +1867,60 @@ mod tests {
         assert!(plain.results.is_empty());
 
         assert!(search("", Some(true)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_old_worktree_journal_is_read_by_id_and_by_archive_search() {
+        let _env = handler_env();
+        let base = tempfile::TempDir::new().unwrap();
+        let main = base.path().join("repo");
+        let wt = base.path().join("wt");
+        std::fs::create_dir_all(&main).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+            &["worktree", "add", "-q", wt.to_str().unwrap()],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&main)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        // Before 0.33 a worktree had a journal of its own, named by its own path.
+        let wt_hash = tj_core::project_hash::hash_of(&std::fs::canonicalize(&wt).unwrap());
+        let events = tj_core::paths::legacy_dir().unwrap().join("events");
+        std::fs::create_dir_all(&events).unwrap();
+        let line = old_line("tj-oldlace", "2026-01-01T10:00:00Z", "open", "Shoe lace");
+        std::fs::write(events.join(format!("{wt_hash}.jsonl")), line.to_string()).unwrap();
+        let server = TaskJournalServer;
+
+        let found = server
+            .task_search(Parameters(TaskSearchParams {
+                query: "lace".into(),
+                status: None,
+                project: Some(main.to_string_lossy().into_owned()),
+                event_type: None,
+                archive: Some(true),
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(found.results, ["tj-oldlace"]);
+
+        // The handler's own project is another one: the id is found anyway.
+        let pack = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: "tj-oldlace".into(),
+                mode: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert!(pack.text.contains("open: Shoe lace"), "{}", pack.text);
     }
 
     #[tokio::test]

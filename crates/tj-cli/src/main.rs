@@ -818,7 +818,9 @@ enum Commands {
         event_type: Option<String>,
         /// Search the journal kept by versions before 0.33 (read-only):
         /// a case-insensitive substring of an entry's text, newest first.
-        #[arg(long, conflicts_with_all = ["all_projects", "event_type"])]
+        /// It reads the old logs of this project and of its git worktrees;
+        /// with `--all-projects`, every old log.
+        #[arg(long, conflicts_with = "event_type")]
         archive: bool,
     },
     /// Pack the journal kept by versions before 0.33 into
@@ -1611,9 +1613,14 @@ fn real_main() -> Result<()> {
             archive,
         } => {
             if archive {
-                let cwd = std::env::current_dir()?;
-                let project_hash = tj_core::project_hash::from_path(&cwd)?;
-                for hit in tj_core::legacy::search(&project_hash, &query, limit)? {
+                // Before 0.33 each worktree of a repository had a log of its own.
+                let logs = if all_projects {
+                    tj_core::legacy::Logs::All
+                } else {
+                    let cwd = std::env::current_dir()?;
+                    tj_core::legacy::Logs::Of(tj_core::project_hash::legacy_hashes(&cwd)?)
+                };
+                for hit in tj_core::legacy::search(logs, &query, limit)? {
                     let text = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
                     println!("{}\t{}\t{}\t{text}", hit.task_id, hit.timestamp, hit.kind);
                 }
