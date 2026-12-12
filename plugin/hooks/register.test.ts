@@ -56,6 +56,40 @@ describe('band above the prompt', () => {
   })
 })
 
+const EVENT_ADD = 'mcp__plugin_task-journal_task-journal__event_add'
+
+describe('journal writes', () => {
+  // Auto mode checks a call before the mod's hook runs and refuses one the
+  // hook changed, so the mod never adds the session id to the call itself.
+  test('reach the server as the model wrote them', async ($, on) => {
+    session(on, state(TASK))
+    let seen: Record<string, unknown> | undefined
+    on('tool.call', (_$, e) => {
+      seen = e as unknown as Record<string, unknown>
+
+      return { result: 'ok' } as never
+    })
+    await $.session.start(START)
+
+    await $.tool.call({ tool: EVENT_ADD, task_id: 'tj-abc', event_type: 'decision', text: 'Keep the call' } as never)
+
+    expect(seen?.task_id).toBe('tj-abc')
+    expect(seen?.session_id).toBe(undefined)
+  })
+
+  test('the system prompt names the session id to pass', async ($, on) => {
+    session(on, state(TASK))
+    on('prompt.compose', () => ({ sections: [] }))
+    await $.session.start(START)
+
+    const compose = { model: 'm', promptModel: 'm', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [] }
+    const { sections } = await $.prompt.compose(compose as never)
+    const text = sections.find((s) => s.id === 'task-journal:active')?.text
+
+    expect(text).toContain('session_id="session-1"')
+  })
+})
+
 describe('hooks beside the mod', () => {
   test('tells the hooks the plugin ships its own, also before the journal answers', async ($, on) => {
     const set: Record<string, string | undefined> = {}

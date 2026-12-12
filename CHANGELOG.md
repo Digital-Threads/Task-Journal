@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Auto mode no longer refuses the journal's writes.** The mod added
+  `session_id` to `task_create`, `event_add`, `artifact_add` and `task_close`
+  after auto mode had checked the call, and auto mode refuses a call a hook
+  changed. The mod now leaves the call as the agent wrote it and names the
+  session id in the system prompt instead, so the agent passes it; left out,
+  the server takes it from its environment, as before.
+
 ## [0.32.0] - 2026-11-06
 
 Less noise in the agent's context. Measured on 300 sessions: push-recall was

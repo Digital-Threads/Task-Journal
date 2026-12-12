@@ -64,11 +64,16 @@ describe('texts', () => {
   })
 
   test('the prompt section holds nothing that changes per entry', () => {
-    const text = sectionText(s)
+    const text = sectionText(s, 'sess-1')
     expect(text).toContain('tj-abc')
     expect(text).toContain('Stop dropping the token')
     expect(text).not.toContain('3 decisions')
     expect(text).not.toContain('Use <= on expiry')
+  })
+
+  test('the prompt section names the session id, with a task or without one', () => {
+    expect(sectionText(s, 'sess-1')).toContain('session_id="sess-1"')
+    expect(sectionText(none, 'sess-1')).toContain('session_id="sess-1"')
   })
 
   test('nudge names the task, or asks to open one', () => {
@@ -98,7 +103,7 @@ describe('modules', () => {
 })
 
 describe('REFRESH_TOOLS', () => {
-  test('linking or saving a module refreshes the status line; only journal writes get a session id', () => {
+  test('linking or saving a module refreshes the status line; only journal writes count as entries', () => {
     for (const t of ['module_link', 'module_save', 'task_create', 'task_close']) expect(REFRESH_TOOLS.has(t)).toBe(true)
     expect(WRITE_TOOLS.has('module_link')).toBe(false)
     expect(REFRESH_TOOLS.has('module_page')).toBe(false)

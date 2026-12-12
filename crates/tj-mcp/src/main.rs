@@ -217,7 +217,8 @@ pub struct TaskCreateParams {
     /// Parent task id — makes this a subtask of the given id. Validated: the
     /// parent must exist and the link must not introduce a cycle.
     pub parent: Option<String>,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
     /// Modules this task belongs to (ids from module_list). An unknown id is
     /// an error; a merged module links to the one that took it over.
@@ -256,7 +257,8 @@ pub struct EventAddParams {
     /// options and the final choice explicit. Stamped onto
     /// `meta.alternatives`. Rejected with an error on any non-decision type.
     pub alternatives: Option<serde_json::Value>,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -275,7 +277,8 @@ pub struct ArtifactAddParams {
     pub url: String,
     /// Human label shown on the card.
     pub label: String,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -292,7 +295,8 @@ pub struct TaskCloseParams {
     /// v0.4.0+: structured outcome tag — `done`, `abandoned`, or
     /// `superseded`. Filterable; the free-form text lives in `outcome`.
     pub outcome_tag: Option<String>,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
     /// One line per module on what this task changed there: the module's history.
     pub module_notes: Option<Vec<ModuleNote>>,

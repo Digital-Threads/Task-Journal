@@ -93,14 +93,20 @@ export function statusText(state: JournalState): string | null {
 /**
  * The system-prompt section. It sits before the conversation, so every
  * change re-sends the whole conversation uncached: it names only what
- * changes rarely (the task, its title and goal), never counts or times.
+ * changes rarely (the task, its title and goal, the session id), never
+ * counts or times.
+ *
+ * The agent passes the session id itself: auto mode refuses a call a hook
+ * changed after the check, and the MCP server's own id goes stale on /clear.
  */
-export function sectionText(state: JournalState): string {
+export function sectionText(state: JournalState, session: string): string {
+  const pass = `Pass session_id="${session}" to task_create, event_add, artifact_add and task_close.`
   const a = state.active
   if (a === null) {
     return [
       'Task Journal: no journal task is open in this session.',
       'When real work starts, resume one with task_search(status="open") or open one with task_create(goal=...).',
+      pass,
     ].join('\n')
   }
 
@@ -108,6 +114,7 @@ export function sectionText(state: JournalState): string {
     `Task Journal: the active task in this session is ${a.task_id} — "${a.title}".`,
     `Goal: ${a.goal ?? 'not set yet — pass it when you next call task_create, or ask the user.'}`,
     `Record each decision, rejection, finding and test result with event_add(task_id="${a.task_id}") the moment it happens; close it with task_close when the work is done.`,
+    pass,
   ].join('\n')
 }
 

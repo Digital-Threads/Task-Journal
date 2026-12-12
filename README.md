@@ -221,9 +221,10 @@ The MCP server exposes these tools to Claude Code, Codex and any MCP client:
 `task_create` takes optional `modules` and suggests some when they're missing;
 `task_close` takes optional `module_notes`; `task_search` takes an optional `module`.
 
-The write tools take an optional `session_id`; Claude Code (through the mod) and
-Codex (through each call's metadata) fill it in, so every session keeps its own
-active task.
+The write tools take an optional `session_id`, so every session keeps its own
+active task. In Claude Code the mod names it in the system prompt and the agent
+passes it; Codex fills it in from each call's metadata. Left out, the server
+takes the id from its environment.
 
 ## Configuration
 

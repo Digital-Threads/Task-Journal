@@ -3,8 +3,8 @@
 //
 // - keeps the session's active task in the system prompt, so a compaction
 //   cannot lose it, and asks the compaction summary to keep its id;
-// - stamps the session id on the journal's MCP calls, so each session has
-//   its own active task;
+// - names the session id in the system prompt, so the agent passes it on
+//   the journal's writes and each session has its own active task;
 // - shows the task in a band above the prompt and a toast on every entry;
 // - reminds the agent to log only after N turns without an entry;
 // - before a compaction, asks the model (from its own prompt cache) what
@@ -255,8 +255,10 @@ export const register: Register = (on, options) => {
     const state = await current($)
     if (state === null) return composed
 
+    const text = sectionText(state, await $.session.id())
+
     return {
-      sections: [...composed.sections, { id: 'task-journal:active', text: sectionText(state), scope: 'session' }],
+      sections: [...composed.sections, { id: 'task-journal:active', text, scope: 'session' }],
     }
   })
 
@@ -290,11 +292,10 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    // An MCP tool's arguments ride on `e` itself, untyped.
+    // An MCP tool's arguments ride on `e` itself, untyped. The call goes on
+    // as the model wrote it: auto mode refuses one a hook changed.
     const args = e as unknown as Record<string, unknown>
-    const session = await $.session.id()
-    const call = WRITE_TOOLS.has(name) && args.session_id === undefined ? { ...e, session_id: session } : e
-    const ran = await next(call)
+    const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true || !REFRESH_TOOLS.has(name)) return ran
     if (!WRITE_TOOLS.has(name)) {
       await refresh($)
