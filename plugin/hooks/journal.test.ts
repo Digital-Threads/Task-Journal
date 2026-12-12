@@ -350,6 +350,19 @@ describe('capturePrompt', () => {
     expect(text).not.toContain("the user's message")
     expect(text).toContain('2026-12-12T10:00:00.000Z')
   })
+
+  test('a replaced decision is named by its id, and only the user closes a task', () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null })
+
+    expect(text).toContain(
+      'When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry\'s id; the old one then stops counting.',
+    )
+    expect(text).toContain('each line "entry-id task-id type: text"; supersedes takes the entry-id')
+    expect(text).toContain(
+      'close: only when the user says in words that the task is finished or dropped. A commit, a push or passing tests finish a step, not the task — write a checkpoint instead.',
+    )
+    expect(text).not.toContain('close: only when the user said the task is done')
+  })
 })
 
 describe('parseCaptured', () => {
