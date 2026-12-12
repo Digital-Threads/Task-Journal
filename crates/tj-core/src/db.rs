@@ -305,7 +305,7 @@ pub fn rebuild_state(
 /// warning so that one bad event cannot abort an otherwise-recoverable replay;
 /// read errors still propagate.
 fn log_events(f: std::fs::File) -> impl Iterator<Item = anyhow::Result<Event>> {
-    std::io::BufReader::new(f)
+    std::io::BufReader::new(WaitForWriter(f))
         .lines()
         .enumerate()
         .filter_map(|(i, line)| {
@@ -329,6 +329,36 @@ fn log_events(f: std::fs::File) -> impl Iterator<Item = anyhow::Result<Event>> {
                 }
             }
         })
+}
+
+/// A log read that waits out a writer. On Windows a byte-range lock is
+/// mandatory: while another process appends under its exclusive lock (see
+/// `JsonlWriter`), a read of the file fails with `ERROR_LOCK_VIOLATION`. The
+/// writer holds the lock for one append, so the read waits and tries again,
+/// for 5 seconds at most.
+struct WaitForWriter<R>(R);
+
+impl<R: std::io::Read> std::io::Read for WaitForWriter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match self.0.read(buf) {
+                Err(e)
+                    if cfg!(windows)
+                        && e.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+                        && waited < LIMIT =>
+                {
+                    std::thread::sleep(STEP);
+                    waited += STEP;
+                }
+                result => return result,
+            }
+        }
+    }
 }
 
 /// Returns whether a task with this id has been recorded in the derived
@@ -1856,6 +1886,34 @@ mod tests {
         );
         e.meta = serde_json::json!({"title": title});
         e
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_read_waits_out_a_writers_lock() {
+        // Fails twice the way Windows fails a read of a locked range.
+        struct LockedTwice {
+            left: u32,
+            data: &'static [u8],
+        }
+        impl std::io::Read for LockedTwice {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.left > 0 {
+                    self.left -= 1;
+                    return Err(std::io::Error::from_raw_os_error(33));
+                }
+                std::io::Read::read(&mut self.data, buf)
+            }
+        }
+
+        let mut reader = WaitForWriter(LockedTwice {
+            left: 2,
+            data: b"line\n",
+        });
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut out).unwrap();
+
+        assert_eq!(out, "line\n");
     }
 
     #[test]
