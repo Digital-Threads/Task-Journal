@@ -385,10 +385,11 @@ fn render_html_timeline(events: &[&tj_core::event::Event]) -> String {
 /// The files older versions wrote hook entries into. A profile's own Claude
 /// Code settings (`CLAUDE_CONFIG_DIR`) come first, then the default
 /// `~/.claude/settings.json`, each file once; Codex has `CODEX_HOME` or
-/// `~/.codex`.
+/// `~/.codex`. Home is found as Claude Code finds it: `HOME` on Unix,
+/// `USERPROFILE` on Windows.
 fn hook_config_files() -> Vec<PathBuf> {
     let env_dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    let home = std::env::home_dir();
 
     let mut claude: Vec<PathBuf> = Vec::new();
     if let Some(dir) = env_dir("CLAUDE_CONFIG_DIR") {
@@ -497,6 +498,8 @@ fn fix_hook_file(
         .with_context(|| format!("copy {} to {}", target.display(), backup.display()))?;
     copy.sync_all()?;
     drop(copy);
+    // Windows cannot replace a file that is still open.
+    drop(source);
     let backup_len = std::fs::metadata(&backup)
         .with_context(|| format!("check the backup {}", backup.display()))?
         .len();

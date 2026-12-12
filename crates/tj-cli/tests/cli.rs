@@ -21,7 +21,8 @@ impl Command {
         ] {
             cmd.env_remove(var);
         }
-        cmd.env("HOME", empty_home());
+        cmd.env("HOME", empty_home())
+            .env("USERPROFILE", empty_home());
         Ok(cmd)
     }
 }
@@ -289,7 +290,8 @@ fn test_commands_see_no_real_claude() {
     }
 }
 
-/// A temp `HOME`, a temp data dir and the files `doctor` looks at.
+/// A temp home (`HOME`, and `USERPROFILE` on Windows), a temp data dir and
+/// the files `doctor` looks at.
 struct DoctorSandbox {
     home: assert_fs::TempDir,
     xdg: assert_fs::TempDir,
@@ -309,6 +311,7 @@ impl DoctorSandbox {
     fn command(&self) -> assert_cmd::Command {
         let mut cmd = Command::cargo_bin("task-journal").unwrap();
         cmd.env("HOME", self.home.path())
+            .env("USERPROFILE", self.home.path())
             .env("XDG_DATA_HOME", self.xdg.path());
         cmd
     }
