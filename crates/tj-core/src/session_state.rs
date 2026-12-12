@@ -4,7 +4,8 @@
 //!
 //! The active task is the open task this session last wrote to (by
 //! `meta.session_id`), never "the newest open task", so two sessions in one
-//! project don't share a task.
+//! project don't share a task. A line is never the active task; the active
+//! task names the line it belongs to.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 /// Bumped when a field changes meaning; readers refuse other schemas.
-pub const SCHEMA: &str = "tj-state/1";
+pub const SCHEMA: &str = "tj-state/2";
 
 /// How many of the task's latest entries ride along: enough for a model to
 /// tell what is already recorded, small enough to stay cheap.
@@ -21,6 +22,7 @@ const RECENT: i64 = 20;
 #[derive(Debug, Serialize)]
 pub struct SessionState {
     pub schema: &'static str,
+    pub project: String,
     pub session_id: Option<String>,
     pub open_tasks: i64,
     pub active: Option<ActiveTask>,
@@ -31,10 +33,18 @@ pub struct ActiveTask {
     pub task_id: String,
     pub title: String,
     pub goal: Option<String>,
+    /// The line this task belongs to; `None` for a task outside any line.
+    pub line: Option<LineRef>,
     /// Entries per event type, e.g. `{"decision": 4, "evidence": 1}`.
     pub counts: BTreeMap<String, i64>,
     /// The latest entries, oldest first. No `open` / `amend` bookkeeping.
     pub recent: Vec<RecentEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineRef {
+    pub task_id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -56,7 +66,8 @@ pub fn session_state(
     prefer: Option<&str>,
 ) -> anyhow::Result<SessionState> {
     let open_tasks = conn.query_row(
-        "SELECT COUNT(*) FROM tasks WHERE project_hash = ?1 AND status = 'open'",
+        "SELECT COUNT(*) FROM tasks
+         WHERE project_hash = ?1 AND status = 'open' AND kind != 'line'",
         [project_hash],
         |r| r.get::<_, i64>(0),
     )?;
@@ -64,7 +75,8 @@ pub fn session_state(
     let preferred = match prefer {
         Some(id) => conn
             .query_row(
-                "SELECT task_id FROM tasks WHERE task_id = ?1 AND project_hash = ?2 AND status = 'open'",
+                "SELECT task_id FROM tasks
+                 WHERE task_id = ?1 AND project_hash = ?2 AND status = 'open' AND kind != 'line'",
                 [id, project_hash],
                 |r| r.get::<_, String>(0),
             )
@@ -80,6 +92,7 @@ pub fn session_state(
 
     Ok(SessionState {
         schema: SCHEMA,
+        project: project_hash.to_string(),
         session_id: session_id.map(str::to_string),
         open_tasks,
         active,
@@ -124,10 +137,14 @@ fn active_task(conn: &Connection, task_id: &str) -> anyhow::Result<ActiveTask> {
         .collect::<Result<Vec<_>, _>>()?;
     recent.reverse();
 
+    let line =
+        crate::lines::line_of(conn, task_id)?.map(|(task_id, title)| LineRef { task_id, title });
+
     Ok(ActiveTask {
         task_id: task_id.to_string(),
         title,
         goal: goal.filter(|g| !g.trim().is_empty()),
+        line,
         counts,
         recent,
     })
@@ -212,6 +229,34 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_never_the_session_task() {
+        let (_dir, conn) = conn();
+        write(&conn, "tj-task", EventType::Open, "t", Some("s1"));
+        write(&conn, "tj-task", EventType::Decision, "Use <=", Some("s1"));
+
+        // The session's newest write lands on a line.
+        let mut line = Event::new(
+            "tj-line",
+            EventType::Open,
+            Author::Agent,
+            Source::Chat,
+            "l".into(),
+        );
+        line.meta = serde_json::json!({"title": "Auth", "kind": "line"});
+        crate::session_id::stamp_session_id(&mut line.meta, Some("s1"));
+        crate::db::upsert_task_from_event(&conn, &line, "p").unwrap();
+        crate::db::index_event(&conn, &line).unwrap();
+
+        let state = session_state(&conn, "p", Some("s1"), None).unwrap();
+        assert_eq!(state.active.unwrap().task_id, "tj-task");
+
+        // Pinning a line does not make it active either.
+        let pinned = session_state(&conn, "p", Some("s1"), Some("tj-line")).unwrap();
+        assert_eq!(pinned.active.unwrap().task_id, "tj-task");
+        assert_eq!(state.open_tasks, 1, "a line is not an open task");
+    }
+
+    #[test]
     fn corrected_entries_are_left_out_of_counts_and_recent() {
         let (_dir, conn) = conn();
         write(&conn, "tj-a", EventType::Open, "a", Some("s1"));
@@ -266,7 +311,9 @@ mod tests {
         write(&conn, "tj-a", EventType::Open, "a", Some("s1"));
 
         let v = serde_json::to_value(session_state(&conn, "p", Some("s1"), None).unwrap()).unwrap();
-        assert_eq!(v["schema"], "tj-state/1");
+        assert_eq!(v["schema"], "tj-state/2");
+        assert_eq!(v["project"], "p");
+        assert!(v["active"]["line"].is_null());
         assert_eq!(v["session_id"], "s1");
         assert_eq!(v["active"]["task_id"], "tj-a");
         assert!(v["active"]["recent"].as_array().unwrap().is_empty());

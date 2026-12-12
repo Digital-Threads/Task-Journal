@@ -476,13 +476,18 @@ enum Commands {
         /// Renders prominently in `pack`.
         #[arg(long)]
         goal: Option<String>,
-        /// Parent task id — makes this a subtask of the given id.
+        /// Line id: the task joins that line. A line is a task that groups
+        /// the tasks of one ongoing piece of work; it must be open.
         #[arg(long)]
-        parent: Option<String>,
+        line: Option<String>,
+        /// What to open: an ordinary `task`, or a `line` that groups tasks.
+        #[arg(long, default_value = "task", value_parser = ["task", "line"])]
+        kind: String,
     },
     /// List tasks for the current project.
     List {
-        /// Render tasks as a tree, children indented under parents.
+        /// Render lines with their tasks indented under them, then the tasks
+        /// that belong to no line.
         #[arg(long)]
         tree: bool,
     },
@@ -525,7 +530,7 @@ enum Commands {
     /// Print a session's journal state as JSON: its active task (the open
     /// task it last wrote to), that task's counts and latest entries, and
     /// how many tasks are open. Read by the Claude Code mod; schema
-    /// `tj-state/1`.
+    /// `tj-state/2`.
     State {
         /// Session id; defaults to the live session id.
         #[arg(long)]
@@ -660,7 +665,8 @@ fn real_main() -> Result<()> {
             title,
             context,
             goal,
-            parent,
+            line,
+            kind,
         } => {
             let cwd = std::env::current_dir()?;
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
@@ -670,20 +676,20 @@ fn real_main() -> Result<()> {
 
             let task_id = tj_core::new_task_id();
 
-            // Validate --parent before writing the open event: the parent must
-            // already exist and the link must not introduce a cycle. Needs the
-            // derived SQLite state, so ingest the JSONL tail first.
-            if let Some(ref parent_id) = parent {
+            // Validate --line before writing the open event: it must be an open
+            // line, and a line has no line of its own. Needs the derived SQLite
+            // state, so ingest the JSONL tail first.
+            if let Some(ref line_id) = line {
+                if kind == "line" {
+                    anyhow::bail!(
+                        "a line has no parent: --kind line cannot be combined with --line"
+                    );
+                }
                 let state_path =
                     tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
                 let conn = tj_core::db::open(&state_path)?;
                 tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                if !tj_core::db::task_exists(&conn, parent_id)? {
-                    anyhow::bail!("parent task {parent_id} does not exist");
-                }
-                if tj_core::db::would_create_cycle(&conn, &task_id, parent_id)? {
-                    anyhow::bail!("setting parent {parent_id} would create a cycle");
-                }
+                tj_core::lines::check_line(&conn, line_id)?;
             }
 
             let mut event = tj_core::event::Event::new(
@@ -694,8 +700,11 @@ fn real_main() -> Result<()> {
                 context.clone().unwrap_or_else(|| title.clone()),
             );
             let mut meta = serde_json::json!({ "title": title });
-            if let Some(ref parent_id) = parent {
-                meta["parent_id"] = serde_json::Value::String(parent_id.clone());
+            if let Some(ref line_id) = line {
+                meta["parent_id"] = serde_json::Value::String(line_id.clone());
+            }
+            if kind == "line" {
+                meta["kind"] = serde_json::Value::String(kind);
             }
             // The goal rides in the open event, so ingest (and a rebuild
             // from the JSONL) restores it.
@@ -720,11 +729,23 @@ fn real_main() -> Result<()> {
                 tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
             }
             if tree {
-                for t in tj_core::db::top_level_tasks(&conn, &project_hash)? {
-                    println!("{} [{}] {}", t.task_id, t.status, t.title);
-                    for c in tj_core::db::children_of(&conn, &t.task_id)? {
+                let (lines, loose): (Vec<_>, Vec<_>) =
+                    tj_core::db::top_level_tasks(&conn, &project_hash)?
+                        .into_iter()
+                        .partition(|t| {
+                            matches!(
+                                tj_core::db::task_kind(&conn, &t.task_id),
+                                Ok(Some(tj_core::db::TaskKind::Line))
+                            )
+                        });
+                for line in lines {
+                    println!("{} [{}] {}", line.task_id, line.status, line.title);
+                    for c in tj_core::db::children_of(&conn, &line.task_id)? {
                         println!("  {} [{}] {}", c.task_id, c.status, c.title);
                     }
+                }
+                for t in loose {
+                    println!("{} [{}] {}", t.task_id, t.status, t.title);
                 }
             } else {
                 for t in tj_core::db::list_tasks_by_project(&conn, &project_hash)? {
@@ -853,6 +874,7 @@ fn real_main() -> Result<()> {
             } else {
                 tj_core::session_state::SessionState {
                     schema: tj_core::session_state::SCHEMA,
+                    project: project_hash,
                     session_id: session,
                     open_tasks: 0,
                     active: None,

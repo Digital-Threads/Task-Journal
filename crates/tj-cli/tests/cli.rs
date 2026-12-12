@@ -1945,128 +1945,155 @@ fn read_events_jsonl(xdg: &std::path::Path) -> String {
     std::fs::read_to_string(entry.path()).unwrap()
 }
 
+/// Run `task-journal <args>` in a fresh-project sandbox and return trimmed stdout.
+fn tj_out(xdg: &std::path::Path, proj: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg)
+        .current_dir(proj)
+        .args(args)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(out).unwrap().trim().to_string()
+}
+
+/// The open event of `task_id` from the single events JSONL.
+fn open_event_of(xdg: &std::path::Path, task_id: &str) -> serde_json::Value {
+    read_events_jsonl(xdg)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v.get("task_id").and_then(|x| x.as_str()) == Some(task_id))
+        .expect("open event")
+}
+
 #[test]
-fn create_with_parent_sets_parent_id() {
+fn task_joins_a_line_at_open() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let proj = assert_fs::TempDir::new().unwrap();
 
-    // Parent task.
-    let parent_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", xdg.path())
-            .current_dir(proj.path())
-            .args(["create", "Parent"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
+    let line_id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task_id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Fix refresh", "--line", &line_id],
+    );
 
-    // Child with --parent.
-    let child_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", xdg.path())
-            .current_dir(proj.path())
-            .args(["create", "Child", "--parent", &parent_id])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    // The child's open event in the JSONL carries meta.parent_id == parent.
-    let jsonl = read_events_jsonl(xdg.path());
-    let child_open = jsonl
-        .lines()
-        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .find(|v| v.get("task_id").and_then(|x| x.as_str()) == Some(&child_id))
-        .expect("child open event");
+    // The task's open event carries the line as meta.parent_id; the line's
+    // carries meta.kind, so a replay rebuilds both.
     assert_eq!(
-        child_open["meta"]["parent_id"].as_str(),
-        Some(parent_id.as_str())
+        open_event_of(xdg.path(), &task_id)["meta"]["parent_id"].as_str(),
+        Some(line_id.as_str())
+    );
+    assert_eq!(
+        open_event_of(xdg.path(), &line_id)["meta"]["kind"].as_str(),
+        Some("line")
     );
 }
 
 #[test]
-fn create_with_missing_parent_is_rejected() {
+fn create_with_a_missing_line_is_rejected() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let proj = assert_fs::TempDir::new().unwrap();
     Command::cargo_bin("task-journal")
         .unwrap()
         .env("XDG_DATA_HOME", xdg.path())
         .current_dir(proj.path())
-        .args(["create", "Child", "--parent", "tj-nope"])
+        .args(["create", "Child", "--line", "tj-nope"])
         .assert()
         .failure();
 }
 
 #[test]
-fn list_tree_indents_children_under_parents() {
+fn only_a_line_can_be_a_parent() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let proj = assert_fs::TempDir::new().unwrap();
 
-    let parent_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", xdg.path())
-            .current_dir(proj.path())
-            .args(["create", "ParentTask"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
+    let plain = tj_out(xdg.path(), proj.path(), &["create", "Plain task"]);
     Command::cargo_bin("task-journal")
         .unwrap()
         .env("XDG_DATA_HOME", xdg.path())
         .current_dir(proj.path())
-        .args(["create", "ChildTask", "--parent", &parent_id])
+        .args(["create", "Child", "--line", &plain])
         .assert()
-        .success();
+        .failure()
+        .stderr(contains("not a line"));
+}
 
-    let out = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", xdg.path())
-            .current_dir(proj.path())
-            .args(["list", "--tree"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap();
+#[test]
+fn a_line_has_no_parent() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
 
-    let parent_line = out
-        .lines()
-        .position(|l| l.contains("ParentTask"))
-        .expect("parent line present");
-    let child_idx = out
-        .lines()
-        .position(|l| l.contains("ChildTask"))
-        .expect("child line present");
-    // Child appears after the parent and is indented.
-    assert!(child_idx > parent_line, "child must come after parent");
-    let child_line = out.lines().nth(child_idx).unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .current_dir(proj.path())
+        .args(["create", "Inner", "--kind", "line", "--line", &line])
+        .assert()
+        .failure()
+        .stderr(contains("has no parent"));
+}
+
+#[test]
+fn create_rejects_an_unknown_kind() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .current_dir(proj.path())
+        .args(["create", "X", "--kind", "epic"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn list_tree_shows_lines_with_their_tasks_then_the_rest() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    let line_id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "LineAuth", "--kind", "line"],
+    );
+    tj_out(xdg.path(), proj.path(), &["create", "LooseTask"]);
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "ChildTask", "--line", &line_id],
+    );
+
+    let out = tj_out(xdg.path(), proj.path(), &["list", "--tree"]);
+    let pos = |needle: &str| {
+        out.lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} missing in {out}"))
+    };
+
+    assert!(pos("ChildTask") == pos("LineAuth") + 1, "{out}");
+    assert!(pos("LooseTask") > pos("ChildTask"), "{out}");
+    let child_line = out.lines().nth(pos("ChildTask")).unwrap();
     assert!(
         child_line.starts_with(char::is_whitespace),
-        "child line must be indented, got: {child_line:?}"
+        "{child_line:?}"
+    );
+    let loose_line = out.lines().nth(pos("LooseTask")).unwrap();
+    assert!(
+        !loose_line.starts_with(char::is_whitespace),
+        "{loose_line:?}"
     );
 }
 
@@ -2150,7 +2177,8 @@ fn state_reports_the_sessions_own_task_as_json() {
     };
 
     let empty = state("s1");
-    assert_eq!(empty["schema"], "tj-state/1");
+    assert_eq!(empty["schema"], "tj-state/2");
+    assert!(empty["project"].is_string());
     assert!(empty["active"].is_null());
     assert!(
         !dir.path()
@@ -2195,6 +2223,61 @@ fn state_reports_the_sessions_own_task_as_json() {
         "another session must not inherit the task"
     );
     assert_eq!(other["open_tasks"], 1);
+}
+
+#[test]
+fn state_v2_names_the_line() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    let line_id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task_id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Fix refresh", "--line", &line_id],
+    );
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task_id,
+            "--type",
+            "finding",
+            "--text",
+            "f",
+            "--session",
+            "s1",
+        ],
+    );
+    // The session's newest write is on the line; the line is still not active.
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &line_id,
+            "--type",
+            "finding",
+            "--text",
+            "l",
+            "--session",
+            "s1",
+        ],
+    );
+
+    let raw = tj_out(xdg.path(), proj.path(), &["state", "--session", "s1"]);
+    let state: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+    assert_eq!(state["schema"], "tj-state/2");
+    assert!(state["project"].as_str().is_some_and(|p| !p.is_empty()));
+    assert_eq!(state["active"]["task_id"], task_id.as_str());
+    assert_eq!(state["active"]["line"]["task_id"], line_id.as_str());
+    assert_eq!(state["active"]["line"]["title"], "Auth");
 }
 
 #[test]

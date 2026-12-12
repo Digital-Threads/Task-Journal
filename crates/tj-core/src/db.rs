@@ -209,6 +209,16 @@ pub fn upsert_task_from_event(
             if let Some(goal) = event.meta.get("goal").and_then(|v| v.as_str()) {
                 set_task_goal(conn, &event.task_id, goal)?;
             }
+            // `parent_id` set to a line id moves the task into that line,
+            // `null` takes it out of its line; an absent key changes nothing.
+            // Replays never validate the line: an old event must not fail one.
+            match event.meta.get("parent_id") {
+                Some(serde_json::Value::String(line)) => {
+                    set_task_parent(conn, &event.task_id, Some(line))?
+                }
+                Some(serde_json::Value::Null) => set_task_parent(conn, &event.task_id, None)?,
+                _ => {}
+            }
         }
         EventType::Close => {
             conn.execute(
@@ -376,10 +386,60 @@ pub fn set_task_outcome(
     Ok(())
 }
 
+/// What a task row is: an ordinary task, or a line that groups tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    Task,
+    Line,
+}
+
+/// The kind of an existing task; `None` when the task is unknown.
+pub fn task_kind(conn: &Connection, task_id: &str) -> anyhow::Result<Option<TaskKind>> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(kind.map(|k| {
+        if k == "line" {
+            TaskKind::Line
+        } else {
+            TaskKind::Task
+        }
+    }))
+}
+
+/// Move a task into the line `parent_id`, or out of its line with `None`.
+/// Writes only `tasks.parent_id`; the caller validates the line. The pack
+/// cache of the old and the new line is dropped, because their Subtasks
+/// roll-up changed.
+pub fn set_task_parent(
+    conn: &Connection,
+    task_id: &str,
+    parent_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let old_parent = parent_of(conn, task_id)?;
+    conn.execute(
+        "UPDATE tasks SET parent_id = ?1 WHERE task_id = ?2",
+        rusqlite::params![parent_id, task_id],
+    )
+    .with_context(|| format!("set parent for {task_id}"))?;
+
+    for line in old_parent.as_deref().into_iter().chain(parent_id) {
+        conn.execute(
+            "DELETE FROM task_pack_cache WHERE task_id = ?1",
+            rusqlite::params![line],
+        )?;
+    }
+    Ok(())
+}
+
 /// The open task of `project_hash` whose most recent event carries
 /// `meta.session_id == session_id` — the task a live agent session is
-/// working on. `None` when the session has no event on an open task.
-///
+/// working on. `None` when the session has no event on an open task. A line
+/// is never that task: it groups tasks, the session works inside them.
 pub fn active_task_for_session(
     conn: &Connection,
     project_hash: &str,
@@ -390,7 +450,8 @@ pub fn active_task_for_session(
             "SELECT ei.task_id FROM events_index ei
              JOIN tasks t ON t.task_id = ei.task_id
              WHERE ei.session_id = ?2 AND t.project_hash = ?1 AND t.status = 'open'
-             ORDER BY ei.timestamp DESC LIMIT 1",
+               AND t.kind != 'line'
+             ORDER BY ei.timestamp DESC, ei.rowid DESC LIMIT 1",
             rusqlite::params![project_hash, session_id],
             |r| r.get::<_, String>(0),
         )
@@ -2447,5 +2508,109 @@ mod tests {
         upsert_task_from_event(&conn, &c2, "ph").unwrap();
 
         assert_eq!(count_open_children(&conn, "p").unwrap(), 1); // only c2
+    }
+
+    fn seed_pack_cache(conn: &Connection, ids: &[&str]) {
+        for id in ids {
+            conn.execute(
+                "INSERT INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count)
+                 VALUES (?1, 'compact', 'x', '2026-01-01T00:00:00Z', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+
+    fn cached_packs(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM task_pack_cache", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn open_in_line(conn: &Connection, id: &str, line: Option<&str>, kind: &str) {
+        let mut e = make_open_event(id, id);
+        e.meta = serde_json::json!({"title": id, "kind": kind, "parent_id": line});
+        upsert_task_from_event(conn, &e, "ph").unwrap();
+    }
+
+    #[test]
+    fn amend_moves_a_task_to_another_line_and_clears_both_caches() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        open_in_line(&conn, "line-a", None, "line");
+        open_in_line(&conn, "line-b", None, "line");
+        open_in_line(&conn, "t", Some("line-a"), "task");
+        seed_pack_cache(&conn, &["line-a", "line-b"]);
+
+        let amend = amend_event("t", serde_json::json!({"parent_id": "line-b"}));
+        upsert_task_from_event(&conn, &amend, "ph").unwrap();
+
+        assert_eq!(parent_of(&conn, "t").unwrap().as_deref(), Some("line-b"));
+        assert_eq!(cached_packs(&conn), 0, "old and new line packs are rebuilt");
+    }
+
+    #[test]
+    fn amend_with_null_parent_leaves_the_line() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        open_in_line(&conn, "line-a", None, "line");
+        open_in_line(&conn, "t", Some("line-a"), "task");
+        seed_pack_cache(&conn, &["line-a"]);
+
+        // No `parent_id` key: the line stays.
+        let goal_only = amend_event("t", serde_json::json!({"goal": "g"}));
+        upsert_task_from_event(&conn, &goal_only, "ph").unwrap();
+        assert_eq!(parent_of(&conn, "t").unwrap().as_deref(), Some("line-a"));
+
+        let leave = amend_event("t", serde_json::json!({"parent_id": null}));
+        upsert_task_from_event(&conn, &leave, "ph").unwrap();
+        assert_eq!(parent_of(&conn, "t").unwrap(), None);
+        assert_eq!(cached_packs(&conn), 0, "the line it left is rebuilt");
+    }
+
+    #[test]
+    fn amend_parent_is_rebuilt_from_the_log() {
+        let d = TempDir::new().unwrap();
+        let jsonl = d.path().join("events.jsonl");
+        let mut f = std::fs::File::create(&jsonl).unwrap();
+        for (id, meta) in [
+            ("line-a", serde_json::json!({"title": "A", "kind": "line"})),
+            ("line-b", serde_json::json!({"title": "B", "kind": "line"})),
+            (
+                "t",
+                serde_json::json!({"title": "T", "parent_id": "line-a"}),
+            ),
+        ] {
+            let mut e = make_open_event(id, id);
+            e.meta = meta;
+            write_event_line(&mut f, &e);
+        }
+        write_event_line(
+            &mut f,
+            &amend_event("t", serde_json::json!({"parent_id": "line-b"})),
+        );
+        drop(f);
+
+        let conn = open(d.path().join("fresh.sqlite")).unwrap();
+        rebuild_state(&conn, &jsonl, "ph").unwrap();
+
+        assert_eq!(parent_of(&conn, "t").unwrap().as_deref(), Some("line-b"));
+    }
+
+    #[test]
+    fn same_millisecond_tie_picks_the_later_write() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+
+        // Two open tasks, one session, one identical timestamp string.
+        for id in ["tj-first", "tj-second"] {
+            let mut e = make_open_event(id, id);
+            e.timestamp = "2026-01-01T00:00:00.000Z".into();
+            crate::session_id::stamp_session_id(&mut e.meta, Some("s1"));
+            upsert_task_from_event(&conn, &e, "ph").unwrap();
+            index_event(&conn, &e).unwrap();
+        }
+
+        let active = active_task_for_session(&conn, "ph", "s1").unwrap();
+        assert_eq!(active.as_deref(), Some("tj-second"));
     }
 }

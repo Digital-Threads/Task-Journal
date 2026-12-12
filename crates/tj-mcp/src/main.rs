@@ -215,9 +215,13 @@ pub struct TaskCreateParams {
     /// "why was this done?" answers weeks later. Optional only for
     /// backwards compat; agents should always pass it.
     pub goal: Option<String>,
-    /// Parent task id — makes this a subtask of the given id. Validated: the
-    /// parent must exist and the link must not introduce a cycle.
-    pub parent: Option<String>,
+    /// Id of an open line to join. A line is a task that groups the tasks of
+    /// one ongoing piece of work (a feature, a migration). Pass it when the
+    /// task belongs to one; it must exist, be a line, and be open.
+    pub line: Option<String>,
+    /// `"task"` (default) opens an ordinary task. `"line"` opens a line, which
+    /// groups tasks and cannot itself join a line.
+    pub kind: Option<String>,
     /// The session this call belongs to: pass it when your prompt names one.
     /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
@@ -503,7 +507,7 @@ impl TaskJournalServer {
 
     #[tool(
         name = "task_create",
-        description = "Open a new task. Always pass `goal` (one sentence: what the user is trying to accomplish) — it is the first line of every resume pack and the anchor for \"why was this done?\" weeks later. `title` is a short label; `initial_context` is optional."
+        description = "Open a new task. Always pass `goal` (one sentence: what the user is trying to accomplish) — it is the first line of every resume pack and the anchor for \"why was this done?\" weeks later. `title` is a short label; `initial_context` is optional. A line groups the tasks of one ongoing piece of work: pass `line` (an open line's id) to put the task in one, or `kind: \"line\"` to open a line itself."
     )]
     async fn task_create(
         &self,
@@ -516,21 +520,25 @@ impl TaskJournalServer {
 
                 let task_id = tj_core::new_task_id();
 
-                // Validate --parent before writing the open event: the parent
-                // must exist and the link must not introduce a cycle. Needs the
-                // derived SQLite state, so ingest the JSONL tail first.
-                if let Some(ref parent_id) = p.parent {
+                // Validate before writing the open event: the kind must be
+                // known, and a task joins only an open line (a line joins none).
+                let kind = p.kind.as_deref().unwrap_or("task");
+                if !matches!(kind, "task" | "line") {
+                    anyhow::bail!("unknown kind {kind:?}: expected \"task\" or \"line\"");
+                }
+                if let Some(ref line_id) = p.line {
+                    if kind == "line" {
+                        anyhow::bail!(
+                            "a line has no parent: kind \"line\" cannot be combined with `line`"
+                        );
+                    }
+                    // Needs the derived SQLite state, so ingest the JSONL tail first.
                     let conn_arc = cached_open(&state_path)?;
                     let conn = conn_arc
                         .lock()
                         .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                    if !tj_core::db::task_exists(&conn, parent_id)? {
-                        anyhow::bail!("parent task {parent_id} does not exist");
-                    }
-                    if tj_core::db::would_create_cycle(&conn, &task_id, parent_id)? {
-                        anyhow::bail!("setting parent {parent_id} would create a cycle");
-                    }
+                    tj_core::lines::check_line(&conn, line_id)?;
                 }
 
                 let mut event = tj_core::event::Event::new(
@@ -541,8 +549,11 @@ impl TaskJournalServer {
                     p.initial_context.clone().unwrap_or_else(|| p.title.clone()),
                 );
                 event.meta = serde_json::json!({"title": p.title.clone()});
-                if let Some(ref parent_id) = p.parent {
-                    event.meta["parent_id"] = serde_json::Value::String(parent_id.clone());
+                if let Some(ref line_id) = p.line {
+                    event.meta["parent_id"] = serde_json::Value::String(line_id.clone());
+                }
+                if kind == "line" {
+                    event.meta["kind"] = serde_json::Value::String(kind.to_string());
                 }
                 // The goal rides in the open event, so ingest (and a rebuild
                 // from the JSONL) restores it.
@@ -1147,7 +1158,8 @@ mod tests {
                 title: "Alt task".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1193,7 +1205,8 @@ mod tests {
                 title: "Reject task".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1224,11 +1237,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_create_with_parent_stamps_meta() {
+    async fn task_create_with_a_line_stamps_meta() {
         // Isolate state under a temp XDG home and a unique project dir
-        // (set once via PROJECT_DIR_OVERRIDE). Create a parent, then a child
-        // with parent = Some(parent_id); assert the child's open event in the
-        // JSONL carries meta.parent_id.
+        // (set once via PROJECT_DIR_OVERRIDE). Create a line, then a task
+        // with line = Some(line_id); assert the task's open event in the
+        // JSONL carries meta.parent_id and the line's carries meta.kind.
         let _env = handler_env();
         let server = TaskJournalServer;
 
@@ -1237,7 +1250,8 @@ mod tests {
                 title: "Parent".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: Some("line".into()),
                 session_id: None,
             }))
             .await
@@ -1250,7 +1264,8 @@ mod tests {
                 title: "Child".into(),
                 initial_context: None,
                 goal: None,
-                parent: Some(parent.clone()),
+                line: Some(parent.clone()),
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1269,6 +1284,41 @@ mod tests {
             child_open["meta"]["parent_id"].as_str(),
             Some(parent.as_str())
         );
+        let line_open = jsonl
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v.get("task_id").and_then(|x| x.as_str()) == Some(parent.as_str()))
+            .expect("line open event");
+        assert_eq!(line_open["meta"]["kind"].as_str(), Some("line"));
+    }
+
+    #[tokio::test]
+    async fn task_create_rejects_a_plain_task_as_line_and_an_unknown_kind() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let create = |line: Option<String>, kind: Option<&str>| {
+            server.task_create(Parameters(TaskCreateParams {
+                title: "T".into(),
+                initial_context: None,
+                goal: None,
+                line,
+                kind: kind.map(String::from),
+                session_id: None,
+            }))
+        };
+
+        let plain = create(None, None).await.unwrap().0.task_id;
+        assert!(
+            create(Some(plain), None).await.is_err(),
+            "a task is not a line"
+        );
+        assert!(create(None, Some("epic")).await.is_err(), "unknown kind");
+
+        let line = create(None, Some("line")).await.unwrap().0.task_id;
+        assert!(
+            create(Some(line), Some("line")).await.is_err(),
+            "a line has no parent"
+        );
     }
 
     #[tokio::test]
@@ -1281,7 +1331,8 @@ mod tests {
                 title: "Parent".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: Some("line".into()),
                 session_id: None,
             }))
             .await
@@ -1295,7 +1346,8 @@ mod tests {
                 title: "Child".into(),
                 initial_context: None,
                 goal: None,
-                parent: Some(parent.clone()),
+                line: Some(parent.clone()),
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1324,7 +1376,8 @@ mod tests {
                 title: "Pack metadata".into(),
                 initial_context: None,
                 goal: Some("g".into()),
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1360,7 +1413,8 @@ mod tests {
                 title: "Close bare".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1394,7 +1448,8 @@ mod tests {
                 title: title.into(),
                 initial_context: None,
                 goal: Some(format!("goal of {title}")),
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
             }))
             .await
@@ -1692,7 +1747,8 @@ mod tests {
                 title: "Session task".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: Some("s-create".into()),
             }))
             .await
@@ -1794,7 +1850,8 @@ mod tests {
                 title: "Goal task".into(),
                 initial_context: None,
                 goal: Some("Wire the board".into()),
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
             }))
             .await;
@@ -1824,7 +1881,8 @@ mod tests {
                     title: "Env task".into(),
                     initial_context: None,
                     goal: None,
-                    parent: None,
+                    line: None,
+                    kind: None,
                     session_id: None,
                 }))
                 .await;

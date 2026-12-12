@@ -62,6 +62,7 @@ pub mod db;
 pub mod event;
 pub mod fts;
 pub mod harvest;
+pub mod lines;
 pub mod pack;
 pub mod paths;
 pub mod project_hash;

@@ -1,0 +1,149 @@
+//! Lines: a line is a task opened with `meta.kind = "line"`. Ordinary tasks
+//! join it through `tasks.parent_id`. Only a line can be a parent, and a line
+//! has no parent itself, so the tree is never deeper than two levels.
+
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::db::{task_kind, TaskKind};
+
+/// Check that `line_id` can take a task: it exists, it is a line, and it is
+/// still open. Called where a task joins a line (`create --line`, `task_create`),
+/// never during a replay.
+pub fn check_line(conn: &Connection, line_id: &str) -> anyhow::Result<()> {
+    match task_kind(conn, line_id)? {
+        None => anyhow::bail!("line {line_id} does not exist"),
+        Some(TaskKind::Task) => anyhow::bail!("{line_id} is a task, not a line"),
+        Some(TaskKind::Line) => {}
+    }
+
+    if crate::db::task_status(conn, line_id)?.as_deref() == Some("closed") {
+        anyhow::bail!("line {line_id} is closed");
+    }
+    Ok(())
+}
+
+/// The line a task belongs to as `(id, title)`; `None` for a task outside any
+/// line, an unknown task, or a line.
+pub fn line_of(conn: &Connection, task_id: &str) -> anyhow::Result<Option<(String, String)>> {
+    let line = conn
+        .query_row(
+            "SELECT l.task_id, l.title FROM tasks t
+             JOIN tasks l ON l.task_id = t.parent_id
+             WHERE t.task_id = ?1 AND l.kind = 'line'",
+            rusqlite::params![task_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    Ok(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Author, Event, EventType, Source};
+
+    fn conn() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(dir.path().join("s.sqlite")).unwrap();
+        (dir, conn)
+    }
+
+    fn event(task: &str, kind: EventType, meta: serde_json::Value) -> Event {
+        let mut e = Event::new(task, kind, Author::User, Source::Cli, "x".into());
+        e.meta = meta;
+        e
+    }
+
+    fn open(conn: &Connection, task: &str, meta: serde_json::Value) {
+        let e = event(task, EventType::Open, meta);
+        crate::db::upsert_task_from_event(conn, &e, "p").unwrap();
+        crate::db::index_event(conn, &e).unwrap();
+    }
+
+    #[test]
+    fn task_joins_a_line_at_open() {
+        let (_dir, conn) = conn();
+        open(
+            &conn,
+            "tj-line",
+            serde_json::json!({"title": "Auth", "kind": "line"}),
+        );
+        open(
+            &conn,
+            "tj-task",
+            serde_json::json!({"title": "Fix refresh", "parent_id": "tj-line"}),
+        );
+
+        assert_eq!(task_kind(&conn, "tj-line").unwrap(), Some(TaskKind::Line));
+        assert_eq!(task_kind(&conn, "tj-task").unwrap(), Some(TaskKind::Task));
+        assert_eq!(task_kind(&conn, "tj-nope").unwrap(), None);
+        assert_eq!(
+            line_of(&conn, "tj-task").unwrap(),
+            Some(("tj-line".to_string(), "Auth".to_string()))
+        );
+        assert_eq!(line_of(&conn, "tj-line").unwrap(), None);
+        assert_eq!(line_of(&conn, "tj-nope").unwrap(), None);
+    }
+
+    #[test]
+    fn line_and_parent_survive_a_replay_from_the_log() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let jsonl = dir.path().join("events.jsonl");
+        let mut f = std::fs::File::create(&jsonl).unwrap();
+        for e in [
+            event(
+                "tj-line",
+                EventType::Open,
+                serde_json::json!({"title": "Auth", "kind": "line"}),
+            ),
+            event(
+                "tj-task",
+                EventType::Open,
+                serde_json::json!({"title": "Fix", "parent_id": "tj-line"}),
+            ),
+        ] {
+            writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+        }
+        drop(f);
+
+        let conn = crate::db::open(dir.path().join("s.sqlite")).unwrap();
+        crate::db::rebuild_state(&conn, &jsonl, "p").unwrap();
+
+        assert_eq!(task_kind(&conn, "tj-line").unwrap(), Some(TaskKind::Line));
+        assert_eq!(line_of(&conn, "tj-task").unwrap().unwrap().0, "tj-line");
+    }
+
+    #[test]
+    fn check_line_accepts_only_an_open_line() {
+        let (_dir, conn) = conn();
+        open(
+            &conn,
+            "tj-line",
+            serde_json::json!({"title": "Auth", "kind": "line"}),
+        );
+        open(
+            &conn,
+            "tj-old",
+            serde_json::json!({"title": "Old", "kind": "line"}),
+        );
+        open(&conn, "tj-task", serde_json::json!({"title": "Plain"}));
+        let close = event("tj-old", EventType::Close, serde_json::json!({}));
+        crate::db::upsert_task_from_event(&conn, &close, "p").unwrap();
+
+        check_line(&conn, "tj-line").unwrap();
+        assert!(check_line(&conn, "tj-nope")
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist"));
+        assert!(check_line(&conn, "tj-task")
+            .unwrap_err()
+            .to_string()
+            .contains("not a line"));
+        assert!(check_line(&conn, "tj-old")
+            .unwrap_err()
+            .to_string()
+            .contains("closed"));
+    }
+}
