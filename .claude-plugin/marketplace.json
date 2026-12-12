@@ -5,15 +5,15 @@
     "email": "shahinyanm@gmail.com"
   },
   "metadata": {
-    "description": "Task Journal — append-only reasoning chain memory for AI-coding tasks",
-    "version": "0.32.1"
+    "description": "Task Journal — a project's decisions and their reasons, recorded by itself",
+    "version": "0.33.0"
   },
   "plugins": [
     {
       "name": "task-journal",
       "source": "./plugin",
-      "description": "Append-only journal of AI-coding task reasoning chains. Captures hypotheses, decisions, rejections, evidence — renders compact resume packs so an agent can pick up a 2-week-old task with full context.",
-      "version": "0.32.1",
+      "description": "Records a project's decisions and their reasons by itself, so any agent can continue the work and anyone can find where a decision came from.",
+      "version": "0.33.0",
       "author": {
         "name": "Digital-Threads"
       },
