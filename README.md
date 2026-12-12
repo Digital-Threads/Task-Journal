@@ -69,10 +69,12 @@ You need the Rust binaries and, for Claude Code, the plugin.
 
 ```bash
 cargo install task-journal-cli task-journal-mcp
-claude plugin install github:Digital-Threads/Task-Journal
+claude plugin install task-journal --marketplace Digital-Threads/Task-Journal
 ```
 
-Restart Claude Code. The mod needs Claude Code 2.1.346 or newer.
+Restart Claude Code. The plugin, with its mod, needs Claude Code 2.1.346 or newer. On
+an older one, add the server by hand (`claude mcp add task-journal -- task-journal-mcp`)
+and the agent keeps the journal by hand; see [INSTALL.md](INSTALL.md).
 
 Pre-built binaries are on the [releases page](https://github.com/Digital-Threads/Task-Journal/releases).
 Codex and other MCP clients get the tools only, with no mod: see

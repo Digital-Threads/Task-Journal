@@ -6,7 +6,7 @@ server) plus a Claude Code plugin.
 | Client | What you install | What it gets |
 |--------|------------------|--------------|
 | Claude Code 2.1.346+ | the binaries and the plugin (MCP server, skill, mod) | the journal records itself, the new session gets its task's brief, the task shows above the prompt |
-| Claude Code older than 2.1.346 | the binaries and the plugin | the five tools and the skill; the mod does not load, so nothing records by itself |
+| Claude Code older than 2.1.346 | the binaries and the MCP server added by hand (the 0.33 plugin needs 2.1.346+) | the five tools; the agent keeps the journal by hand |
 | Codex | the binaries and `codex mcp add` | the five tools; the agent keeps the journal by hand |
 | Any other MCP client | the binaries and the MCP server | the five tools; the agent keeps the journal by hand |
 
@@ -37,11 +37,12 @@ This installs `task-journal` (CLI) and `task-journal-mcp` (MCP server) into
 ## Claude Code
 
 ```bash
-claude plugin install github:Digital-Threads/Task-Journal
+claude plugin install task-journal --marketplace Digital-Threads/Task-Journal
 ```
 
-The plugin brings the MCP server, the `task-journal` skill and the **Task Journal
-mod**. Restart Claude Code after installing.
+The marketplace is added first if it is not there yet. The plugin brings the MCP
+server, the `task-journal` skill and the **Task Journal mod**. It needs Claude Code
+2.1.346 or newer. Restart Claude Code after installing.
 
 ### The mod (Claude Code 2.1.346+)
 
@@ -67,23 +68,24 @@ brief and the band stay. Each capture is one extra model call on your plan, most
 served from the prompt cache.
 
 The mod calls the `task-journal` CLI, so the binaries must be installed and
-current (0.33+). If the CLI is older, the mod says so once and stays off. On Claude
-Code older than 2.1.346 the mod does not load; the tools and the skill still work.
+current (0.33+). If the CLI is older, the mod says so once and stays off.
 
-### Without the plugin
+The plugin declares `engines["claude-code"]: ">=2.1.346"`. On an older Claude Code
+it is not installed, or it is off whole: no tools, no skill, no mod. Update Claude
+Code, or add the MCP server by hand (next section).
 
-Wire the MCP server yourself in `~/.claude/settings.json`:
+### Without the plugin, or on an older Claude Code
 
-```json
-{
-  "mcpServers": {
-    "task-journal": { "command": "task-journal-mcp" }
-  }
-}
+Add the MCP server by hand, like any other MCP client:
+
+```bash
+claude mcp add task-journal -- task-journal-mcp
 ```
 
-Without the plugin there is no mod: the agent gets the tools and keeps the journal
-by hand.
+This is for the current project only. Add `--scope user` to use it in every project.
+
+There is no mod this way: the agent gets the five tools and keeps the journal by
+hand. On a Claude Code older than 2.1.346 the server tells it so.
 
 ## Codex and other MCP clients
 
@@ -199,6 +201,7 @@ log on the next read. To wipe the whole journal, delete the data directory.
 |---------|-----|
 | `task-journal-mcp: command not found` | `cargo install` did not run, or `~/.cargo/bin` is not on PATH (`which task-journal-mcp`). |
 | The plugin is listed but the tools are missing | Restart Claude Code completely. |
+| The plugin does not install or is off | Check `claude --version`: the 0.33 plugin needs 2.1.346 or newer. Update Claude Code, or use `claude mcp add task-journal -- task-journal-mcp`. |
 | The journal does not fill by itself | The mod needs Claude Code 2.1.346+ (`claude --version`), the plugin, `userConfig.capture` on, and `task-journal` 0.33+ on PATH. |
 | "the installed `task-journal` CLI is older than this plugin" | `cargo install task-journal-cli task-journal-mcp --force`. |
 | Codex says an MCP call "requires approval" | Add `default_tools_approval_mode = "approve"` to the server's block in `~/.codex/config.toml`. |
