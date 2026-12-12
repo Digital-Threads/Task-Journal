@@ -5,17 +5,22 @@ import {
   compactInstruction,
   isCheckCommand,
   isOwnPrompt,
+  isStale,
+  isTail,
   isWorkDone,
   journalTool,
   normalizeCommand,
   parseCandidates,
   parseCapture,
   parseCaptured,
+  parseExcerpt,
   parsePick,
   parseState,
   pickPrompt,
   sectionText,
   statusText,
+  tailOf,
+  TAIL_MAX_AGE_MS,
   WRITE_TOOLS,
   type ActiveTask,
   type Candidate,
@@ -332,5 +337,46 @@ describe('parseCaptured', () => {
     expect(parseCaptured('not json')).toBe(null)
     expect(parseCaptured(JSON.stringify({ schema: 'tj-capture/2', written: 0, state: JSON.parse(ACTIVE) }))).toBe(null)
     expect(parseCaptured(JSON.stringify({ schema: 'tj-capture/1', written: 0, state: { schema: 'tj-state/1' } }))).toBe(null)
+  })
+})
+
+describe('tails', () => {
+  const memory = { pinned: null, capturedTo: '2026-12-12T10:00:00.000Z', prompts: 0, workDone: false, failing: [], briefDue: false }
+  const where = { session: 's1', transcript: '/t/s1.jsonl', project: 'shop', cwd: '/work', at: 1_000 }
+
+  test('a session with prompts or work since its last capture leaves a tail from its mark', () => {
+    const expected = { ...where, from: '2026-12-12T10:00:00.000Z' }
+
+    expect(tailOf({ ...where, memory: { ...memory, prompts: 1 } })).toEqual(expected)
+    expect(tailOf({ ...where, memory: { ...memory, workDone: true } })).toEqual(expected)
+    expect(tailOf({ ...where, memory: { ...memory, prompts: 2, capturedTo: null } })).toEqual({ ...expected, from: null })
+  })
+
+  test('a quiet session leaves none', () => {
+    expect(tailOf({ ...where, memory })).toBe(null)
+  })
+
+  test('a tail is stale after a week', () => {
+    const tail = { ...where, from: null }
+
+    expect(isStale(tail, tail.at + TAIL_MAX_AGE_MS)).toBe(false)
+    expect(isStale(tail, tail.at + TAIL_MAX_AGE_MS + 1)).toBe(true)
+  })
+
+  test('the store may hold anything: only whole tails count', () => {
+    expect(isTail({ ...where, from: null })).toBe(true)
+    expect(isTail({ ...where, from: 'x' })).toBe(true)
+    expect(isTail({ ...where, from: 5 })).toBe(false)
+    expect(isTail({ session: 's1' })).toBe(false)
+    expect(isTail(null)).toBe(false)
+    expect(isTail('tail')).toBe(false)
+  })
+
+  test('the excerpt is its text and the time of the last reply taken', () => {
+    expect(parseExcerpt('{"text":"user: hi","to":"2026-12-12T10:20:00.000Z"}')).toEqual({ text: 'user: hi', to: '2026-12-12T10:20:00.000Z' })
+    expect(parseExcerpt('{"text":"","to":null}')).toEqual({ text: '', to: null })
+    expect(parseExcerpt('{"text":1,"to":null}')).toBe(null)
+    expect(parseExcerpt('{"text":"x"}')).toBe(null)
+    expect(parseExcerpt('not json')).toBe(null)
   })
 })

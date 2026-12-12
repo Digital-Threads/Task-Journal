@@ -16,7 +16,10 @@
 //   prompts of the user's own), and before a compaction, a fork of the main
 //   thread reads the conversation and `task-journal capture` writes what it
 //   found. A capture that changes the session's task hands the agent the new
-//   task's brief with the next prompt.
+//   task's brief with the next prompt;
+// - keeps what a session left uncaptured when it ends (its tail) and captures
+//   it later from the transcript: right after a /clear, or when the next
+//   session starts in the same project.
 //
 // It never speaks to the user about a write: no toast, no reminder.
 
@@ -40,10 +43,13 @@ import {
   pickPrompt,
   sectionText,
   statusText,
+  tailOf,
   WRITE_TOOLS,
   type Candidate,
+  type CliResult,
   type JournalState,
 } from './journal'
+import { keep, startTails, type Cli } from './tails'
 
 // After a failed read (not a missing or old CLI), wait this long before
 // trying again, so a broken journal costs one spawn a minute, not one a request.
@@ -81,6 +87,12 @@ const mod = {
   // even after /cd or a worktree move.
   cwd: '',
   state: null as JournalState | null,
+  // The project the journal's state last named for this session, kept when a
+  // later read fails: the session's tail is stored under it.
+  project: null as string | null,
+  // Set when a /clear ended a session: the first read of the new session's
+  // state starts capturing the stored tails.
+  isSweepDue: false,
   session: '',
   retryAt: 0,
   // The files the main thread read or changed since the last capture: a sign
@@ -134,17 +146,12 @@ async function workdir($: EngineInterface): Promise<string> {
   return mod.cwd || (await $.session.cwd())
 }
 
-type CliResult =
-  | { kind: 'ok'; stdout: string }
-  | { kind: 'missing' }
-  | { kind: 'old' }
-  | { kind: 'failed'; detail: string }
-
-async function cli($: EngineInterface, argv: string[], stdin?: string): Promise<CliResult> {
+// Runs the CLI in the session's directory, or in `cwd` (a stored tail's).
+async function cli($: EngineInterface, argv: string[], stdin?: string, cwd?: string): Promise<CliResult> {
   let run
   try {
     run = await $.process.run(['task-journal', ...argv], {
-      cwd: await workdir($),
+      cwd: cwd ?? (await workdir($)),
       timeoutMs: 30_000,
       ...(stdin === undefined ? {} : { stdin }),
     })
@@ -199,12 +206,41 @@ async function refresh($: EngineInterface): Promise<void> {
 
   mod.session = session
   mod.state = state
+  mod.project = state.project
 
   // The pin follows the task the CLI reports: it moves when the agent starts
   // a task, and is let go once the pinned one is closed.
   const pinned = state.active?.task_id ?? null
   if (memory.pinned !== pinned) await remember($, () => ({ pinned }))
   $.ui.invalidate('ui.render')
+}
+
+// Starts capturing the stored tails of `project` in the background, with the
+// CLI run in the directory each tail's session ran in.
+function sweepTails($: EngineInterface, project: string): void {
+  const tailsCli: Cli = {
+    run: (argv, stdin, cwd) => cli($, argv, stdin, cwd),
+    logFailure: (what, result) => logFailure($, what, result),
+  }
+
+  startTails($, tailsCli, project)
+}
+
+// What the ending session left uncaptured goes to the store, for a later
+// session to capture from the transcript. Nothing is kept when no state was
+// read this session (the CLI is missing or broken, so the project is unknown).
+async function keepTail($: EngineInterface, session: string): Promise<void> {
+  if (mod.project === null) return
+
+  const tail = tailOf({
+    memory: await recall($),
+    session,
+    transcript: (await $.session.info()).transcriptPath,
+    project: mod.project,
+    cwd: await workdir($),
+    at: await $.clock.now(),
+  })
+  if (tail !== null) await keep($, tail)
 }
 
 // The session id can change under the mod: a /clear starts a new one with
@@ -216,6 +252,13 @@ async function current($: EngineInterface): Promise<JournalState | null> {
   if (mod.session !== session || isRetryDue) {
     mod.retryAt = 0
     await refresh($)
+  }
+
+  // The first read of the session a /clear started: its project is known now,
+  // and the tail the old session left is captured in the background.
+  if (mod.isSweepDue && mod.state !== null) {
+    mod.isSweepDue = false
+    sweepTails($, mod.state.project)
   }
 
   return mod.state
@@ -445,12 +488,27 @@ export const register: Register = (on, options) => {
     mod.cwd = e.cwd
     await refresh($)
 
+    // Tails the sessions before this one left in the project.
+    if (isCaptureOn && mod.state !== null) sweepTails($, mod.state.project)
+
     return next(e)
   })
 
+  // Only the store is written here: the hook has about a second and a half, and
+  // nothing started now would outlive it.
   on('session.end', async ($, e, next) => {
+    if (isCaptureOn) {
+      try {
+        await keepTail($, e.sessionId)
+      } catch (err) {
+        $.ui.log(`task-journal: keeping the session's tail failed (${String(err)})`)
+      }
+    }
+
+    mod.isSweepDue = isCaptureOn && e.reason === 'clear'
     mod.hasWarned = false
     mod.state = null
+    mod.project = null
     mod.session = ''
     mod.retryAt = 0
     mod.files.clear()

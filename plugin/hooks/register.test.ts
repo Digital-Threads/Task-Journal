@@ -2,7 +2,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import type { SessionMemory } from '../types'
+import type { SessionMemory, Tail } from '../types'
 
 const ran = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
 
@@ -180,12 +180,24 @@ type Beneath = {
   forked?: string | ((next: { signal: AbortSignal }) => Promise<unknown>)
   // `task-journal capture` fails as a CLI that refuses the input does.
   isCaptureFailing?: boolean
+  // What `$.store` holds under the tails' key when the session starts.
+  tails?: Tail[]
+  // What `task-journal excerpt` prints; `TAIL_EXCERPT` when not given.
+  excerpt?: { text: string; to: string | null }
+  // The transcript files the disk lacks.
+  missing?: string[]
+  // The `task-journal` program is not on the machine.
+  isCliMissing?: boolean
 }
 
 // The session began at STARTED, and the mocked clock stands at NOW.
 const STARTED = '2026-12-12T10:00:00.000Z'
 const NOW = '2026-12-12T10:30:00.000Z'
 const TRANSCRIPT = '/home/me/.claude/projects/work/session-1.jsonl'
+const TAILS = 'task-journal.tails'
+
+// What a tail's transcript says after its mark, as `task-journal excerpt` prints it.
+const TAIL_EXCERPT = { text: 'user: Fix the refresh bug\nassistant: Done.', to: '2026-12-12T10:20:00.000Z' }
 
 // The CLI answers by its subcommand: `state` holds a task named by `--prefer`
 // (or `active`), `candidates` lists `candidates`, `brief` says whose it is,
@@ -207,6 +219,9 @@ function attach(on: On, beneath: Beneath = {}) {
     // The session id the engine reports; a test moves it to start another session.
     id: 'session-1',
     version: beneath.memory === undefined ? 0 : 1,
+    // The list of tails in `$.store`, and the version it stands at.
+    tails: beneath.tails as Tail[] | undefined,
+    tailsVersion: beneath.tails === undefined ? 0 : 1,
     clock,
   }
 
@@ -214,6 +229,8 @@ function attach(on: On, beneath: Beneath = {}) {
   on('session.id', () => ({ value: seen.id }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('process.run', (_$, e) => {
+    if (beneath.isCliMissing) throw new Error('spawn task-journal ENOENT')
+
     seen.argv.push([...e.argv])
     seen.stdin.push(e.init?.stdin)
     const [, command, arg] = e.argv
@@ -224,6 +241,8 @@ function attach(on: On, beneath: Beneath = {}) {
     }
 
     if (command === 'brief') return { value: ran(`# brief of ${arg}`) }
+
+    if (command === 'excerpt') return { value: ran(JSON.stringify(beneath.excerpt ?? TAIL_EXCERPT)) }
 
     if (command === 'capture') {
       if (beneath.isCaptureFailing) return { value: { ...ran(''), exitCode: 1, stderr: 'Error: capture input is not valid' } }
@@ -253,6 +272,8 @@ function attach(on: On, beneath: Beneath = {}) {
     return { value: { isAnswered: true, text: beneath.forked ?? '{"tasks": []}', usage: {} } } as never
   })
   on('session.info', () => ({ value: { transcriptPath: TRANSCRIPT } }) as never)
+  on('session.model', () => ({ value: 'sonnet' }))
+  on('fs.exists', (_$, e) => ({ value: !(beneath.missing ?? []).includes(e.path) }))
   on('session.usage', () => ({ value: { startedAt: Date.parse(STARTED), context: {}, rateLimits: [] } }) as never)
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('vcs.detect', () => ({ vcs: 'git', root: '/work', mainRoot: '/work', revision: null, branch: 'feat/refresh', defaultBranch: 'main', remote: null }))
@@ -279,6 +300,18 @@ function attach(on: On, beneath: Beneath = {}) {
     seen.version += 1
 
     return { value: { isSet: true, version: seen.version } } as never
+  })
+  on('store.get', (_$, e) => ({ value: e.key === TAILS ? seen.tails : undefined, version: seen.tailsVersion }) as never)
+  on('store.set', (_$, e) => {
+    // A write that names a version only lands while the key stands at it.
+    if (e.ifVersion !== undefined && e.ifVersion !== seen.tailsVersion) {
+      return { value: { isSet: false, version: seen.tailsVersion } } as never
+    }
+
+    seen.tails = e.value as Tail[]
+    seen.tailsVersion += 1
+
+    return { value: { isSet: true, version: seen.tailsVersion } } as never
   })
   on('ui.log', (_$, e, next) => {
     seen.logged.push(e.text)
@@ -894,5 +927,257 @@ describe('capturing the conversation', () => {
 
     expect(seen.memory).toMatchObject({ failing: ['cargo test --workspace'], workDone: false })
     expect(seen.forks).toHaveLength(0)
+  })
+})
+
+// What `$.store` holds for the mod, read back.
+const storedTails = (seen: { tails: Tail[] | undefined }) => seen.tails ?? []
+
+const OLD_TRANSCRIPT = '/home/me/.claude/projects/work/session-0.jsonl'
+
+// A tail an earlier session of the project `shop` left, a day before NOW.
+const TAIL: Tail = {
+  session: 'session-0',
+  transcript: OLD_TRANSCRIPT,
+  from: '2026-12-11T09:00:00.000Z',
+  project: 'shop',
+  cwd: '/work',
+  at: Date.parse(NOW) - 24 * 60 * 60 * 1000,
+}
+
+const excerpts = (seen: { argv: string[][] }) => seen.argv.filter((a) => a[1] === 'excerpt')
+
+describe("a session's tail", () => {
+  test('session end stores a tail and forks nothing', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await submit($, 'Fix the refresh bug')
+
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 'session-1' } as never)
+    await seen.clock.settle()
+
+    expect(storedTails(seen)).toEqual([
+      { session: 'session-1', transcript: TRANSCRIPT, from: null, project: 'shop', cwd: '/work', at: Date.parse(NOW) },
+    ])
+    expect(seen.forks).toHaveLength(0)
+    expect(seen.asked).toHaveLength(0)
+    expect(commandsOf(seen)).not.toContain('excerpt')
+    expect(commandsOf(seen)).not.toContain('capture')
+  })
+
+  test('a tail starts where the last capture ended', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+    await submit($, 'One more')
+
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: 'session-1' } as never)
+
+    expect(storedTails(seen)).toMatchObject([{ session: 'session-1', from: NOW }])
+  })
+
+  test('a quiet session leaves no tail', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: seen.id } as never)
+
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('a session whose state never read leaves no tail', async ($, on) => {
+    const seen = attach(on, { isCliMissing: true })
+    await $.session.start(START)
+    await submit($)
+
+    await $.session.end({ reason: 'prompt_input_exit', sessionId: seen.id } as never)
+
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('capture off stores no tail', { options: { capture: false } }, async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL] })
+    await $.session.start(START)
+    await submit($)
+
+    await $.session.end({ reason: 'clear', sessionId: seen.id } as never)
+    seen.id = 'session-2'
+    await sectionOf($)
+    await seen.clock.settle()
+
+    expect(storedTails(seen)).toEqual([TAIL])
+    expect(excerpts(seen)).toHaveLength(0)
+    expect(seen.asked).toHaveLength(0)
+  })
+
+  test("clear captures the old session's tail in the background", async ($, on) => {
+    const seen = attach(on, { active: () => TASK, forked: '{"tasks": []}', reply: '{"tasks": [{"task": {"id": "tj-abc"}}]}' })
+    await $.session.start(START)
+    await submit($, 'Fix the refresh bug')
+    await seen.clock.settle()
+    seen.asked.length = 0
+
+    await $.session.end({ reason: 'clear', sessionId: 'session-1' } as never)
+
+    // Nothing runs inside the hook.
+    expect(commandsOf(seen)).not.toContain('excerpt')
+    expect(storedTails(seen)).toHaveLength(1)
+
+    seen.id = 'session-2'
+    await sectionOf($)
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toEqual([
+      ['task-journal', 'excerpt', '--transcript', TRANSCRIPT, '--from', ''],
+    ])
+    expect(seen.asked).toHaveLength(1)
+    expect(seen.asked[0]).toMatchObject({ model: 'sonnet', maxTokens: 4096 })
+    expect(seen.asked[0]).not.toHaveProperty('effort')
+    expect(String(seen.asked[0]?.prompt)).toContain('<conversation>\n' + TAIL_EXCERPT.text + '\n</conversation>')
+    expect(String(seen.asked[0]?.prompt)).toContain('Task Journal capture.')
+    expect(captures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-1', '--transcript', TRANSCRIPT, '--from', '', '--to', TAIL_EXCERPT.to],
+    ])
+    expect(seen.forks).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([])
+    expect(seen.logged).toEqual([])
+  })
+
+  test('next start in the same project captures stored tails', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], reply: '{"tasks": []}' })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toEqual([
+      ['task-journal', 'excerpt', '--transcript', OLD_TRANSCRIPT, '--from', TAIL.from],
+    ])
+    expect(captures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-0', '--transcript', OLD_TRANSCRIPT, '--from', TAIL.from, '--to', TAIL_EXCERPT.to],
+    ])
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('two starts claim a tail once', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], reply: '{"tasks": []}' })
+
+    await Promise.all([$.session.start(START), $.session.start(START)])
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toHaveLength(1)
+    expect(seen.asked).toHaveLength(1)
+    expect(captures(seen)).toHaveLength(1)
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('tails of another project wait', async ($, on) => {
+    const other = { ...TAIL, project: 'blog' }
+    const seen = attach(on, { active: () => TASK, tails: [other, TAIL], reply: '{"tasks": []}' })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
+    expect(storedTails(seen)).toEqual([other])
+  })
+
+  test('a week-old tail is dropped', async ($, on) => {
+    const old = { ...TAIL, at: Date.parse(NOW) - 7 * 24 * 60 * 60 * 1000 - 1 }
+    const seen = attach(on, { active: () => TASK, tails: [old] })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toHaveLength(0)
+    expect(seen.asked).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('a tail whose transcript is gone is dropped', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], missing: [OLD_TRANSCRIPT] })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toHaveLength(0)
+    expect(seen.asked).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('an empty excerpt forgets the tail without asking the model', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], excerpt: { text: '', to: null } })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toHaveLength(1)
+    expect(seen.asked).toHaveLength(0)
+    expect(captures(seen)).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('a failed tail capture keeps the tail', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], reply: '{"tasks": []}', isCaptureFailing: true })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
+    expect(storedTails(seen)).toEqual([TAIL])
+    expect(seen.logged).toHaveLength(1)
+    expect(seen.logged[0]).toContain('writing the tail capture failed')
+  })
+
+  test('a model that gives no JSON keeps the tail', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], reply: 'I cannot say.' })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([TAIL])
+    expect(seen.logged).toEqual(['task-journal: the tail capture failed (the reply held no capture JSON)'])
+  })
+
+  test('the model has two minutes for a tail', async ($, on) => {
+    const seen = attach(on, {
+      active: () => TASK,
+      tails: [TAIL],
+      reply: (next) => new Promise((resolve) => next.signal.addEventListener('abort', () => resolve({ isAnswered: false, reason: 'aborted' }))),
+    })
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    await seen.clock.advance(119_999)
+    expect(storedTails(seen)).toEqual([])
+
+    await seen.clock.advance(1)
+    await seen.clock.settle()
+
+    expect(storedTails(seen)).toEqual([TAIL])
+    expect(seen.logged).toEqual(['task-journal: the tail capture got no reply (aborted)'])
+  })
+
+  test('a start with no tails only reads the store', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(seen.tailsVersion).toBe(0)
+    expect(seen.asked).toHaveLength(0)
+  })
+
+  test('the session\'s own tail is forgotten, not captured', async ($, on) => {
+    const own = { ...TAIL, session: 'session-1' }
+    const seen = attach(on, { active: () => TASK, tails: [own] })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(excerpts(seen)).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([])
   })
 })

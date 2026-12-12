@@ -1,6 +1,8 @@
 // Pure helpers of the Task Journal mod: everything here is plain data in,
 // plain data out, so journal.test.ts covers it without an engine.
 
+import type { SessionMemory, Tail } from '../types'
+
 export type JournalEvent = { type: string; text: string }
 
 export type ActiveTask = {
@@ -419,4 +421,72 @@ export function parseCaptured(stdout: string): Captured | null {
   const state = stateOf(v.state)
 
   return state === null ? null : { written: typeof v.written === 'number' ? v.written : 0, state }
+}
+
+/** How a `task-journal` call ended; `failed` carries the first line of what it printed. */
+export type CliResult =
+  | { kind: 'ok'; stdout: string }
+  | { kind: 'missing' }
+  | { kind: 'old' }
+  | { kind: 'failed'; detail: string }
+
+// A tail older than this is forgotten.
+export const TAIL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * What a session that is ending leaves to capture later, or null when it held
+ * nothing new since its last capture (no prompt of the user's own, no work moment).
+ */
+export function tailOf(input: {
+  memory: SessionMemory
+  session: string
+  transcript: string
+  project: string
+  cwd: string
+  at: number
+}): Tail | null {
+  const { memory } = input
+  if (memory.prompts === 0 && !memory.workDone) return null
+
+  return {
+    session: input.session,
+    transcript: input.transcript,
+    from: memory.capturedTo,
+    project: input.project,
+    cwd: input.cwd,
+    at: input.at,
+  }
+}
+
+/** Whether a value read back from the store is a tail: the store holds JSON of any shape. */
+export function isTail(value: unknown): value is Tail {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+
+  return (
+    typeof v.session === 'string' &&
+    typeof v.transcript === 'string' &&
+    (v.from === null || typeof v.from === 'string') &&
+    typeof v.project === 'string' &&
+    typeof v.cwd === 'string' &&
+    typeof v.at === 'number'
+  )
+}
+
+export const isStale = (tail: Tail, now: number): boolean => now - tail.at > TAIL_MAX_AGE_MS
+
+/** The `task-journal excerpt` output, or null when it is not `{"text", "to"}`. */
+export function parseExcerpt(stdout: string): { text: string; to: string | null } | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout)
+  } catch {
+    return null
+  }
+
+  if (typeof raw !== 'object' || raw === null) return null
+  const v = raw as Record<string, unknown>
+  if (typeof v.text !== 'string' || (v.to !== null && typeof v.to !== 'string')) return null
+
+  return { text: v.text, to: v.to }
 }

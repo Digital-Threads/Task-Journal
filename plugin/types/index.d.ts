@@ -20,6 +20,22 @@ export type SessionMemory = {
   briefDue: boolean
 }
 
+// What a session left uncaptured, kept in `$.store` (key `task-journal.tails`,
+// a list) when it ended: the next session in the same project captures it from
+// the transcript, since a fork no longer works once the session is over.
+export type Tail = {
+  // The ended session's id and the path of its transcript.
+  session: string
+  transcript: string
+  // Where its last capture's segment ended (ISO-8601, UTC); null when it had none.
+  from: string | null
+  // The project the journal's state named, and the directory the session ran in.
+  project: string
+  cwd: string
+  // When the tail was kept (ms since the epoch): one older than a week is forgotten.
+  at: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'task-journal': { session: SessionMemory }

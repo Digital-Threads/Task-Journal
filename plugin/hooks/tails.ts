@@ -1,0 +1,188 @@
+// The tail of a session: what it left uncaptured when it ended. A fork of the
+// main thread reads the conversation only while the session lives, so the mod
+// keeps the tail in `$.store` and captures it later from the transcript with
+// `$.model.complete`, in the background, one tail at a time.
+
+import type { EngineInterface } from 'claude-code'
+
+import type { Tail } from '../types'
+import {
+  capturePrompt,
+  isStale,
+  isTail,
+  parseCandidates,
+  parseCapture,
+  parseCaptured,
+  parseExcerpt,
+  type CliResult,
+} from './journal'
+
+// The list of tails, under one key of the plugin's store.
+const KEY = 'task-journal.tails'
+
+// How long the model has to read a tail's excerpt and answer.
+const COMPLETE_TIMEOUT_MS = 120_000
+
+// A compare-and-set that keeps losing means something else writes the list
+// without pause: give up and let the next moment try again.
+const CHANGE_TRIES = 5
+
+// How the module reaches the CLI and its log: the mod's own helpers, which a
+// tail uses with the directory its session ran in.
+export type Cli = {
+  run: (argv: string[], stdin: string | undefined, cwd: string) => Promise<CliResult>
+  logFailure: (what: string, result: CliResult) => void
+}
+
+// How a tail ended: written or forgotten (it leaves the list), or failed (it
+// goes back, one log line says why).
+type Outcome = 'done' | 'failed'
+
+// Changes the list in one compare-and-set step, the way `update` does for
+// `$.state`: `change` may run more than once, and the write lands only while
+// no other session wrote in between.
+async function changeTails($: EngineInterface, change: (tails: Tail[]) => Tail[]): Promise<void> {
+  for (let attempt = 0; attempt < CHANGE_TRIES; attempt++) {
+    const { value, version } = await $.store.get(KEY, { isVersioned: true })
+    const tails = Array.isArray(value) ? value.filter(isTail) : []
+
+    const { isSet } = await $.store.set(KEY, change(tails), { ifVersion: version })
+    if (isSet) return
+  }
+
+  throw new Error('the list of tails kept changing')
+}
+
+/** Keeps a tail of an ended session in the list. */
+export function keep($: EngineInterface, tail: Tail): Promise<void> {
+  return changeTails($, tails => [...tails, tail])
+}
+
+// Takes the tails of `project` out of the list, so no other session captures
+// them too (a capture cannot tell a task it made already from a new one), and
+// forgets, on the way, those older than a week and a session's own (one
+// resumed continues from its own memory). Resolves the ones taken.
+async function claim($: EngineInterface, project: string, session: string): Promise<Tail[]> {
+  // Most starts find no tail: they only read.
+  const stored = await $.store.get(KEY)
+  if (!Array.isArray(stored) || stored.length === 0) return []
+
+  const now = await $.clock.now()
+  let taken: Tail[] = []
+
+  await changeTails($, tails => {
+    const fresh = tails.filter(t => !isStale(t, now) && t.session !== session)
+    taken = fresh.filter(t => t.project === project)
+
+    return fresh.filter(t => t.project !== project)
+  })
+
+  return taken
+}
+
+// One tail: the excerpt of the transcript, the model's reading of it through
+// `$.model.complete` and the write through `task-journal capture`, all in the
+// directory the session ran in.
+async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Outcome> {
+  const from = tail.from ?? ''
+
+  const cut = await cli.run(['excerpt', '--transcript', tail.transcript, '--from', from], undefined, tail.cwd)
+  cli.logFailure('reading the transcript', cut)
+  if (cut.kind !== 'ok') return 'failed'
+
+  const excerpt = parseExcerpt(cut.stdout)
+  if (excerpt === null) {
+    $.ui.log('task-journal: the tail capture failed (the excerpt came in another shape)')
+
+    return 'failed'
+  }
+
+  // Nothing said since the mark: there is nothing to keep, and no reason to ask the model.
+  if (excerpt.text.trim() === '' || excerpt.to === null) return 'done'
+
+  const signs = { prompt: null, cwd: tail.cwd, branch: null, files: [] }
+  const listed = await cli.run(['candidates', '--session', tail.session], JSON.stringify(signs), tail.cwd)
+  cli.logFailure('listing the candidate tasks', listed)
+  if (listed.kind !== 'ok') return 'failed'
+
+  const candidates = parseCandidates(listed.stdout)
+  if (candidates === null) {
+    $.ui.log('task-journal: the tail capture failed (the candidate tasks came in another schema)')
+
+    return 'failed'
+  }
+
+  const stop = new AbortController()
+  const timer = $.clock.after(COMPLETE_TIMEOUT_MS, () => stop.abort())
+  let reply
+  try {
+    reply = await $.model.complete(
+      {
+        model: await $.session.model(),
+        prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from })}`,
+        maxTokens: 4096,
+      },
+      { signal: stop.signal },
+    )
+  } finally {
+    timer.cancel()
+  }
+
+  if (!reply.isAnswered) {
+    $.ui.log(`task-journal: the tail capture got no reply (${reply.reason})`)
+
+    return 'failed'
+  }
+
+  const input = parseCapture(reply.text)
+  if (input === null) {
+    $.ui.log('task-journal: the tail capture failed (the reply held no capture JSON)')
+
+    return 'failed'
+  }
+
+  const argv = ['capture', '--session', tail.session, '--transcript', tail.transcript, '--from', from, '--to', excerpt.to]
+  const written = await cli.run(argv, JSON.stringify(input), tail.cwd)
+  cli.logFailure('writing the tail capture', written)
+  if (written.kind !== 'ok') return 'failed'
+
+  if (parseCaptured(written.stdout) === null) {
+    $.ui.log('task-journal: the tail capture failed (its report came in another schema)')
+
+    return 'failed'
+  }
+
+  return 'done'
+}
+
+// The tails of `project`: claimed, then captured one by one. A tail whose
+// transcript is gone is forgotten; one that failed goes back to the list.
+async function sweep($: EngineInterface, cli: Cli, project: string): Promise<void> {
+  const taken = await claim($, project, await $.session.id())
+
+  for (const tail of taken) {
+    let outcome: Outcome = 'failed'
+    try {
+      outcome = (await $.fs.exists(tail.transcript)) ? await captureTail($, cli, tail) : 'done'
+    } catch (err) {
+      $.ui.log(`task-journal: the tail capture failed (${String(err)})`)
+    }
+
+    if (outcome === 'failed') await keep($, tail)
+  }
+}
+
+// One sweep at a time, whatever hook started it.
+let running: Promise<void> = Promise.resolve()
+
+/**
+ * Starts capturing the stored tails of `project` in the background, after any
+ * sweep under way. Never rejects: a failure is one log line.
+ */
+export function startTails($: EngineInterface, cli: Cli, project: string): void {
+  running = running
+    .then(() => sweep($, cli, project))
+    .catch((err: unknown) => {
+      $.ui.log(`task-journal: capturing the stored tails failed (${String(err)})`)
+    })
+}
