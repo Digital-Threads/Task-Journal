@@ -317,7 +317,10 @@ impl DoctorSandbox {
     }
 
     fn write(&self, rel: &str, body: &str) -> std::path::PathBuf {
-        let path = self.home.path().join(rel);
+        // Part by part, so the path has the platform's separators.
+        let path = rel
+            .split('/')
+            .fold(self.home.path().to_path_buf(), |p, part| p.join(part));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, body).unwrap();
         path
