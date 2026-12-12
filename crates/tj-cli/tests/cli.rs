@@ -2978,3 +2978,59 @@ fn concurrent_captures_lose_nothing() {
     let state: serde_json::Value = serde_json::from_str(&state).unwrap();
     assert_eq!(state["active"]["counts"]["finding"], 100);
 }
+
+/// The active task id of a plain `state --session` run.
+fn plain_active(xdg: &std::path::Path, proj: &std::path::Path, session: &str) -> serde_json::Value {
+    let raw = tj_out(xdg, proj, &["state", "--session", session]);
+    serde_json::from_str::<serde_json::Value>(&raw).unwrap()["active"]["task_id"].clone()
+}
+
+#[test]
+fn a_wholly_dropped_last_group_keeps_the_previous_task() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let a = tj_out(xdg.path(), proj.path(), &["create", "A"]);
+    let b = tj_out(xdg.path(), proj.path(), &["create", "B"]);
+
+    let input = serde_json::json!({"tasks": [
+        {"task": {"id": a}, "entries": [{"type": "finding", "text": "A works"}]},
+        {"task": {"id": b}, "entries": [
+            {"type": "decision", "text": "B without why", "decided_by": "user", "grew_from": "g"}]}
+    ]});
+    let out = capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+
+    assert_eq!(out["written"], 1, "{out}");
+    assert_eq!(out["state"]["active"]["task_id"], a.as_str());
+    assert_eq!(
+        plain_active(xdg.path(), proj.path(), "s1"),
+        out["state"]["active"]["task_id"]
+    );
+}
+
+#[test]
+fn a_line_only_last_group_keeps_the_previous_task() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let b = tj_out(xdg.path(), proj.path(), &["create", "B", "--line", &line]);
+    let a = tj_out(xdg.path(), proj.path(), &["create", "A"]);
+
+    let input = serde_json::json!({"tasks": [
+        {"task": {"id": a}, "entries": [{"type": "finding", "text": "A works"}]},
+        {"task": {"id": b}, "entries": [
+            {"type": "decision", "text": "One auth client", "why": "w", "decided_by": "user",
+             "grew_from": "g", "for_line": true}]}
+    ]});
+    let out = capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+
+    assert_eq!(out["written"], 2, "{out}");
+    assert_eq!(out["state"]["active"]["task_id"], a.as_str());
+    assert_eq!(
+        plain_active(xdg.path(), proj.path(), "s1"),
+        out["state"]["active"]["task_id"]
+    );
+}

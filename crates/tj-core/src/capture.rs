@@ -195,11 +195,16 @@ pub struct Dropped {
 ///
 /// Within a group the order is: the new line's open, the new task's open,
 /// the line's entries, the task's entries, the checkpoint, the close. A
-/// group naming a task that is unknown, closed or a line is dropped whole;
-/// an entry is dropped when its type is not an entry type, its passport
-/// fails the strict check, it supersedes an unknown event, it is `for_line`
-/// on a task outside any line, or it repeats an entry of the same type in
-/// the same task (journal or input; case and spacing ignored).
+/// group naming a task that is unknown or closed is dropped whole; a group
+/// naming a line writes its entries to the line, and drops its checkpoint
+/// and close. An entry is dropped when its type is not an entry type, its
+/// passport fails the strict check, it supersedes an unknown event, it is
+/// `for_line` on a task outside any line, or it repeats an entry of the same
+/// type in the same task (journal or input; case and spacing ignored).
+///
+/// Only a group that writes a session-bound event (a task's open, a task
+/// entry, a checkpoint or a close) moves `current_task`, as
+/// `db::active_task_for_session` reads the session.
 pub fn plan(
     conn: &Connection,
     ctx: &CaptureContext,
@@ -228,10 +233,12 @@ struct Planner<'a> {
 }
 
 /// The task a group writes to, its line, and the opens of whichever is new.
+/// `on_line`: the group names a line itself, so every entry is a line entry.
 struct Target {
     task_id: String,
     line_id: Option<String>,
     opens: Vec<Event>,
+    on_line: bool,
 }
 
 impl Planner<'_> {
@@ -247,41 +254,67 @@ impl Planner<'_> {
         let mut line_entries = Vec::new();
         let mut task_entries = Vec::new();
         for entry in &group.entries {
-            match self.entry(entry, &target)? {
-                Ok(event) if entry.for_line => line_entries.push(event),
+            let on_line = entry.for_line || target.on_line;
+            match self.entry(entry, &target, on_line)? {
+                Ok(event) if on_line => line_entries.push(event),
                 Ok(event) => task_entries.push(event),
                 Err(reason) => self.discard(&entry.text, reason),
             }
         }
-        let checkpoint = group
-            .checkpoint
-            .as_ref()
-            .and_then(|c| self.checkpoint(c, &target.task_id));
-        let close = group
-            .close
-            .as_ref()
-            .and_then(|c| self.close(c, &target.task_id));
 
-        // A group that carries nothing does not move the session.
-        if !target.opens.is_empty()
-            || !group.entries.is_empty()
-            || group.checkpoint.is_some()
-            || group.close.is_some()
-        {
-            self.plan.current_task = Some(target.task_id);
-        }
+        let (checkpoint, close) = if target.on_line {
+            const NO_LIFECYCLE: &str = "a line takes no checkpoint or close through capture";
+            if let Some(c) = &group.checkpoint {
+                self.discard(&c.now, NO_LIFECYCLE.into());
+            }
+            if let Some(c) = &group.close {
+                self.discard(&c.outcome, NO_LIFECYCLE.into());
+            }
+            (None, None)
+        } else {
+            let checkpoint = group
+                .checkpoint
+                .as_ref()
+                .and_then(|c| self.checkpoint(c, &target.task_id));
+            let close = group
+                .close
+                .as_ref()
+                .and_then(|c| self.close(c, &target.task_id));
+            (checkpoint, close)
+        };
 
-        let events = &mut self.plan.events;
-        events.extend(target.opens);
+        let mut events = target.opens;
         events.extend(line_entries);
         events.extend(task_entries);
         events.extend(checkpoint);
         events.extend(close);
 
+        // Only a session-bound event moves the session's task, as
+        // `db::active_task_for_session` reads it; a line's events carry none.
+        if events.iter().any(|e| e.meta.get("session_id").is_some()) {
+            self.plan.current_task = Some(target.task_id);
+        }
+        self.plan.events.extend(events);
+
         Ok(())
     }
 
-    /// Resolves a group's task; `Err` drops the whole group.
+    /// `(kind, status)` of a task of this project; `None` when there is none.
+    fn task_row(&self, id: &str) -> anyhow::Result<Option<(String, String)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT kind, status FROM tasks WHERE task_id = ?1 AND project_hash = ?2",
+                [id, &self.ctx.project_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        Ok(row)
+    }
+
+    /// Resolves a group's task; `Err` drops the whole group. A database error
+    /// is the outer `Err`: it fails the plan rather than dropping the group.
     fn target(&self, task: &TaskRef) -> anyhow::Result<Result<Target, Dropped>> {
         let dropped = |text: &str, reason: String| Dropped {
             text: text.to_string(),
@@ -290,37 +323,44 @@ impl Planner<'_> {
 
         match task {
             TaskRef::Existing { id } => {
-                let row: Option<(String, String)> = self
-                    .conn
-                    .query_row(
-                        "SELECT kind, status FROM tasks WHERE task_id = ?1 AND project_hash = ?2",
-                        [id, &self.ctx.project_hash],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let reason = match row.as_ref().map(|(k, s)| (k.as_str(), s.as_str())) {
-                    None => format!("task {id} does not exist"),
-                    Some(("line", _)) => format!("{id} is a line, not a task"),
-                    Some((_, "closed")) => format!("task {id} is closed"),
-                    Some(_) => {
-                        let line_id = crate::lines::line_of(self.conn, id)?.map(|(line, _)| line);
-                        return Ok(Ok(Target {
-                            task_id: id.clone(),
-                            line_id,
-                            opens: Vec::new(),
-                        }));
+                let row = self.task_row(id)?;
+                let kind = match row.as_ref().map(|(k, s)| (k.as_str(), s.as_str())) {
+                    None => return Ok(Err(dropped(id, format!("task {id} does not exist")))),
+                    Some((_, "closed")) => {
+                        return Ok(Err(dropped(id, format!("task {id} is closed"))))
                     }
+                    Some((kind, _)) => kind,
                 };
 
-                Ok(Err(dropped(id, reason)))
+                // A group on a line writes its entries to the line itself.
+                let on_line = kind == "line";
+                let line_id = if on_line {
+                    Some(id.clone())
+                } else {
+                    crate::lines::line_of(self.conn, id)?.map(|(line, _)| line)
+                };
+
+                Ok(Ok(Target {
+                    task_id: id.clone(),
+                    line_id,
+                    opens: Vec::new(),
+                    on_line,
+                }))
             }
             TaskRef::New { title, goal, line } => {
                 let mut opens = Vec::new();
                 let line_id = match line {
                     None => None,
                     Some(LineRef::Existing { id }) => {
-                        if let Err(e) = crate::lines::check_line(self.conn, id) {
-                            return Ok(Err(dropped(title, e.to_string())));
+                        let row = self.task_row(id)?;
+                        let reason = match row.as_ref().map(|(k, s)| (k.as_str(), s.as_str())) {
+                            None => Some(format!("line {id} does not exist")),
+                            Some(("line", "closed")) => Some(format!("line {id} is closed")),
+                            Some(("line", _)) => None,
+                            Some(_) => Some(format!("{id} is a task, not a line")),
+                        };
+                        if let Some(reason) = reason {
+                            return Ok(Err(dropped(title, reason)));
                         }
                         Some(id.clone())
                     }
@@ -339,13 +379,20 @@ impl Planner<'_> {
                     task_id,
                     line_id,
                     opens,
+                    on_line: false,
                 }))
             }
         }
     }
 
     /// Checks one entry and builds its event; `Err` is why it is dropped.
-    fn entry(&mut self, entry: &Entry, target: &Target) -> anyhow::Result<Result<Event, String>> {
+    /// `on_line`: the entry goes to the target's line, with no session.
+    fn entry(
+        &mut self,
+        entry: &Entry,
+        target: &Target,
+        on_line: bool,
+    ) -> anyhow::Result<Result<Event, String>> {
         let Some(&(type_name, kind)) = ACCEPTED.iter().find(|(name, _)| *name == entry.r#type)
         else {
             return Ok(Err(format!(
@@ -357,7 +404,7 @@ impl Planner<'_> {
         if entry.text.trim().is_empty() {
             return Ok(Err("an entry needs `text`".into()));
         }
-        let task_id = match (entry.for_line, &target.line_id) {
+        let task_id = match (on_line, &target.line_id) {
             (false, _) => &target.task_id,
             (true, Some(line)) => line,
             (true, None) => {
@@ -384,13 +431,7 @@ impl Planner<'_> {
             return Ok(Err(format!("repeats a {type_name} already in {task_id}")));
         }
 
-        let mut event = self.event(
-            task_id,
-            kind,
-            entry.text.clone(),
-            &passport,
-            !entry.for_line,
-        );
+        let mut event = self.event(task_id, kind, entry.text.clone(), &passport, !on_line);
         event.refs.files = entry.files.clone();
         event.refs.commits = entry.commits.clone();
         event.refs.prs = entry.prs.clone();
@@ -925,7 +966,8 @@ mod tests {
         open(&conn, "tj-real", json!({"title": "Real"}));
         open(&conn, "tj-done", json!({"title": "Done"}));
         write(&conn, "tj-done", EventType::Close, "shipped", json!({}));
-        open(&conn, "tj-line", json!({"title": "Line", "kind": "line"}));
+        open(&conn, "tj-gone", json!({"title": "Gone", "kind": "line"}));
+        write(&conn, "tj-gone", EventType::Close, "over", json!({}));
 
         let plan = run(
             &conn,
@@ -933,10 +975,13 @@ mod tests {
                 {"task": {"id": "tj-nope"}, "entries": [finding("lost 1")],
                  "checkpoint": {"now": "n", "next": "x"}},
                 {"task": {"id": "tj-done"}, "entries": [finding("lost 2")]},
-                {"task": {"id": "tj-line"}, "entries": [finding("lost 3")]},
                 {"task": {"id": "tj-real"}, "entries": [finding("kept")]},
                 {"task": {"new": {"title": "Inside", "goal": "g", "line": {"id": "tj-real"}}},
-                 "entries": [finding("lost 4")]}
+                 "entries": [finding("lost 3")]},
+                {"task": {"new": {"title": "Late", "goal": "g", "line": {"id": "tj-gone"}}},
+                 "entries": [finding("lost 4")]},
+                {"task": {"new": {"title": "Nowhere", "goal": "g", "line": {"id": "tj-x"}}},
+                 "entries": [finding("lost 5")]}
             ]}),
         );
 
@@ -949,13 +994,125 @@ mod tests {
             .iter()
             .map(|d| (d.text.as_str(), d.reason.as_str()))
             .collect();
-        assert_eq!(dropped.len(), 4, "{dropped:?}");
+        assert_eq!(dropped.len(), 5, "{dropped:?}");
         assert_eq!(dropped[0].0, "tj-nope");
         assert!(dropped[0].1.contains("does not exist"), "{dropped:?}");
         assert!(dropped[1].1.contains("closed"), "{dropped:?}");
-        assert!(dropped[2].1.contains("is a line"), "{dropped:?}");
-        assert_eq!(dropped[3].0, "Inside");
-        assert!(dropped[3].1.contains("not a line"), "{dropped:?}");
+        assert_eq!(dropped[2].0, "Inside");
+        assert!(dropped[2].1.contains("not a line"), "{dropped:?}");
+        assert!(
+            dropped[3].1.contains("line tj-gone is closed"),
+            "{dropped:?}"
+        );
+        assert!(
+            dropped[4].1.contains("line tj-x does not exist"),
+            "{dropped:?}"
+        );
+    }
+
+    #[test]
+    fn a_group_on_a_line_writes_line_entries() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-line", json!({"title": "Auth", "kind": "line"}));
+        open(
+            &conn,
+            "tj-task",
+            json!({"title": "Fix refresh", "parent_id": "tj-line"}),
+        );
+        write(
+            &conn,
+            "tj-line",
+            EventType::Finding,
+            "Known  fact",
+            json!({}),
+        );
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"id": "tj-task"}, "entries": [finding("task work")]},
+                {"task": {"id": "tj-line"},
+                 "entries": [decision("One auth client", false), finding("known fact"),
+                             {"type": "decision", "text": "No why", "decided_by": "user",
+                              "grew_from": "g"}],
+                 "checkpoint": {"now": "Line stopped", "next": "x"},
+                 "close": {"outcome": "Line done"}}
+            ]}),
+        );
+
+        assert_eq!(
+            types(&plan),
+            [EventType::Finding, EventType::Decision],
+            "{:?}",
+            plan.dropped
+        );
+        let on_line = event(&plan, "One auth client");
+        assert_eq!(on_line.task_id, "tj-line");
+        assert!(on_line.meta.get("session_id").is_none(), "{}", on_line.meta);
+        assert_eq!(on_line.meta["source"]["session_id"], "s1");
+        assert_eq!(
+            plan.current_task.as_deref(),
+            Some("tj-task"),
+            "line entries do not move the session"
+        );
+
+        let dropped: Vec<(&str, &str)> = plan
+            .dropped
+            .iter()
+            .map(|d| (d.text.as_str(), d.reason.as_str()))
+            .collect();
+        assert_eq!(dropped.len(), 4, "{dropped:?}");
+        assert!(dropped[0].1.contains("repeats"), "{dropped:?}");
+        assert!(dropped[1].1.contains("why"), "{dropped:?}");
+        assert_eq!(dropped[2].0, "Line stopped");
+        assert!(dropped[2].1.contains("checkpoint or close"), "{dropped:?}");
+        assert_eq!(dropped[3].0, "Line done");
+        assert!(dropped[3].1.contains("checkpoint or close"), "{dropped:?}");
+
+        apply(&conn, &plan.events);
+        assert_eq!(
+            crate::db::task_status(&conn, "tj-line").unwrap().as_deref(),
+            Some("open")
+        );
+    }
+
+    #[test]
+    fn a_group_that_writes_nothing_for_the_session_keeps_its_task() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-line", json!({"title": "Auth", "kind": "line"}));
+        open(&conn, "tj-a", json!({"title": "A"}));
+        open(&conn, "tj-b", json!({"title": "B", "parent_id": "tj-line"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"id": "tj-a"}, "entries": [finding("A works")]},
+                {"task": {"id": "tj-b"}, "entries": [decision("Line-wide call", true)]},
+                {"task": {"id": "tj-b"}, "entries": [
+                    {"type": "decision", "text": "No why", "decided_by": "user", "grew_from": "g"}]}
+            ]}),
+        );
+
+        assert_eq!(types(&plan), [EventType::Finding, EventType::Decision]);
+        assert_eq!(plan.current_task.as_deref(), Some("tj-a"));
+
+        apply(&conn, &plan.events);
+        let plain = crate::session_state::session_state(&conn, "p", Some("s1"), None).unwrap();
+        assert_eq!(plain.active.unwrap().task_id, "tj-a");
+    }
+
+    #[test]
+    fn a_database_error_on_the_line_lookup_fails_the_plan() {
+        let (_dir, conn) = conn();
+        conn.execute_batch("ALTER TABLE tasks RENAME TO tasks_gone")
+            .unwrap();
+
+        let input: CaptureInput = serde_json::from_value(json!({"tasks": [
+            {"task": {"new": {"title": "T", "goal": "g", "line": {"id": "tj-line"}}}}
+        ]}))
+        .unwrap();
+
+        assert!(plan(&conn, &ctx(), &input).is_err());
     }
 
     #[test]
