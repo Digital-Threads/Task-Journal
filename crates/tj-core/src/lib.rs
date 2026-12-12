@@ -72,6 +72,7 @@ pub mod project_hash;
 pub mod session_id;
 pub mod session_state;
 pub mod storage;
+pub mod transcript;
 
 #[cfg(test)]
 mod schema_version_tests {

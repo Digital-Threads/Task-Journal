@@ -3034,3 +3034,66 @@ fn a_line_only_last_group_keeps_the_previous_task() {
         out["state"]["active"]["task_id"]
     );
 }
+
+#[test]
+fn excerpt_prints_one_line_of_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("session.jsonl");
+    let lines = [
+        r#"{"type":"user","timestamp":"2026-12-12T10:00:00.000Z","isSidechain":false,"origin":{"kind":"human"},"message":{"role":"user","content":"old words"}}"#,
+        r#"{"type":"user","timestamp":"2026-12-12T10:01:00.000Z","isSidechain":false,"origin":{"kind":"human"},"message":{"role":"user","content":"keep the index in sqlite"}}"#,
+        r#"{"type":"user","timestamp":"2026-12-12T10:01:10.000Z","isSidechain":false,"isMeta":true,"origin":{"kind":"peer"},"message":{"role":"user","content":"PEER REPORT"}}"#,
+        r#"{"type":"assistant","timestamp":"2026-12-12T10:02:00.000Z","isSidechain":false,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Решено: sqlite."}]}}"#,
+    ];
+    std::fs::write(&transcript, lines.join("\n")).unwrap();
+
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .args(["excerpt", "--transcript"])
+        .arg(&transcript)
+        .args(["--from", "2026-12-12T10:00:30Z"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out.lines().count(), 1, "{out}");
+
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["text"],
+        "user: keep the index in sqlite\n\nassistant: Решено: sqlite."
+    );
+    assert_eq!(v["to"], "2026-12-12T10:02:00.000Z");
+
+    // --max-chars cuts from the front, on a reply boundary.
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .args(["excerpt", "--transcript"])
+        .arg(&transcript)
+        .args(["--from", "", "--max-chars", "30"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["text"], "assistant: Решено: sqlite.");
+}
+
+#[test]
+fn excerpt_reports_a_missing_transcript() {
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .args([
+            "excerpt",
+            "--transcript",
+            "/no/such/session.jsonl",
+            "--from",
+            "",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("cannot open transcript"));
+}

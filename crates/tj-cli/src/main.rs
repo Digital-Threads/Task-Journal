@@ -613,6 +613,22 @@ enum Commands {
         #[arg(long)]
         to: String,
     },
+    /// Print the conversation's words from a transcript after a time, as one
+    /// line of JSON `{"text","to"}`: `user: …` / `assistant: …` replies, the
+    /// tail when there is more than `--max-chars`. `to` is the time of the last
+    /// reply taken (null when none). Read by the Claude Code mod to capture
+    /// the tail of a session that ended before it was analysed.
+    Excerpt {
+        /// Path of the session's transcript file.
+        #[arg(long)]
+        transcript: String,
+        /// Take replies after this RFC 3339 time; empty means from the start.
+        #[arg(long)]
+        from: String,
+        /// The most characters of text to return.
+        #[arg(long, default_value_t = 60000)]
+        max_chars: usize,
+    },
     /// Close a task (writes a `close` event).
     Close {
         task_id: String,
@@ -1123,6 +1139,19 @@ fn real_main() -> Result<()> {
                 state,
             };
             println!("{}", serde_json::to_string(&report)?);
+        }
+        Commands::Excerpt {
+            transcript,
+            from,
+            max_chars,
+        } => {
+            let excerpt =
+                tj_core::transcript::excerpt(std::path::Path::new(&transcript), &from, max_chars)?;
+
+            println!(
+                "{}",
+                serde_json::json!({ "text": excerpt.text, "to": excerpt.to })
+            );
         }
         Commands::Close {
             task_id,
