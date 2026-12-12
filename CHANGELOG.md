@@ -140,6 +140,10 @@ classifier and everything that only served them are gone.
   it and names the session id in the system prompt, so the agent passes it as
   `session_id` to `task_create`, `event_add` and `task_close`; left out, the server
   takes it from its environment, as before.
+- **On Windows, reading the journal no longer fails while another process writes
+  to it.** A write locks the log file, and Windows refuses to read a locked file,
+  so a session could fail with os error 33 while another one recorded. A read now
+  waits for the write to finish, for 5 seconds at most.
 - **Dependencies with published security advisories are updated:** `rusqlite` 0.41
   (`libsqlite3-sys` 0.39), `rmcp` 3.13 and `serde_json` 1.0.157. `url` left the
   tree together with `ureq`. `cargo audit` finds no vulnerabilities.
