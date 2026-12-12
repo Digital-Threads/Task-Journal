@@ -128,12 +128,19 @@ fn reply_of(line: &Value, from: Option<DateTime<FixedOffset>>) -> Option<Reply> 
         "assistant" => "assistant",
         "user" => {
             // Only the human's own words: subagent reports, task notices,
-            // injected skill bodies and compaction summaries are not.
-            let human = line
-                .get("origin")
-                .and_then(|o| o.get("kind"))
-                .is_none_or(|k| k == "human");
+            // injected skill bodies and compaction summaries are not, and
+            // neither is an origin this code does not recognise.
+            let human = match line.get("origin") {
+                None | Some(Value::Null) => true,
+                Some(origin) => origin.get("kind").and_then(Value::as_str) == Some("human"),
+            };
             if !human || flag("isMeta") || flag("isCompactSummary") {
+                return None;
+            }
+
+            // A turn carrying a tool result is the machine's, text or not.
+            let content = line.get("message")?.get("content")?;
+            if has_part(content, "tool_result") {
                 return None;
             }
 
@@ -157,6 +164,15 @@ fn reply_of(line: &Value, from: Option<DateTime<FixedOffset>>) -> Option<Reply> 
         chars: text.chars().count(),
         text,
         timestamp: timestamp.to_string(),
+    })
+}
+
+/// Whether message content is a list with a part of this `type`.
+fn has_part(content: &Value, kind: &str) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts
+            .iter()
+            .any(|p| p.get("type").and_then(Value::as_str) == Some(kind))
     })
 }
 
@@ -387,6 +403,64 @@ mod tests {
             "user: typed by a person\n\nuser: an older line without origin\n\nassistant: answer"
         );
         assert_eq!(got.to.as_deref(), Some("2026-12-12T10:00:13.000Z"));
+    }
+
+    #[test]
+    fn an_origin_of_unexpected_shape_is_not_the_user() {
+        let odd = [
+            json!("peer"),
+            json!(["peer"]),
+            json!({"from": "x"}),
+            json!({"kind": null}),
+            json!({"kind": ["human"]}),
+        ];
+        let mut lines: Vec<String> = odd
+            .into_iter()
+            .enumerate()
+            .map(|(i, origin)| {
+                line(
+                    "user",
+                    &format!("2026-12-12T10:00:0{i}.000Z"),
+                    json!("NOT THE HUMAN"),
+                    json!({ "origin": origin }),
+                )
+            })
+            .collect();
+        // A null origin is the same as none.
+        lines.push(line(
+            "user",
+            "2026-12-12T10:00:09.000Z",
+            json!("a null origin"),
+            json!({"origin": null}),
+        ));
+        let f = write(&lines);
+
+        let got = excerpt(f.path(), "", 60_000).unwrap();
+
+        assert_eq!(got.text, "user: a null origin");
+    }
+
+    #[test]
+    fn a_user_line_with_a_tool_result_is_skipped_whole() {
+        let f = write(&[line(
+            "user",
+            "2026-12-12T10:00:01.000Z",
+            json!([
+                {"type": "tool_result", "tool_use_id": "t1", "content": "out"},
+                {"type": "text", "text": "TEXT NEXT TO A RESULT"}
+            ]),
+            json!({"origin": {"kind": "human"}}),
+        )]);
+
+        let got = excerpt(f.path(), "", 60_000).unwrap();
+
+        assert_eq!(
+            got,
+            Excerpt {
+                text: String::new(),
+                to: None
+            }
+        );
     }
 
     #[test]
