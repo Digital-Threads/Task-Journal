@@ -40,13 +40,28 @@ pub const BRIEF_BUDGET: usize = 12_000;
 /// Size limit of a full pack, in bytes.
 pub const FULL_BUDGET: usize = 32 * 1024;
 
+// Caps on the parts of a brief, in characters. A full pack has none. They
+// keep one oversized part from crowding the others out of the budget.
+pub const BRIEF_TITLE_CAP: usize = 200;
+pub const BRIEF_GOAL_CAP: usize = 1_000;
+pub const BRIEF_OUTCOME_CAP: usize = 1_000;
+pub const BRIEF_CHECKPOINT_CAP: usize = 1_000;
+pub const BRIEF_NEXT_CAP: usize = 500;
+/// The text of one full History entry.
+pub const BRIEF_ENTRY_CAP: usize = 2_000;
+/// The whole `## Line decisions` section body.
+pub const BRIEF_LINE_DECISIONS_CAP: usize = 3_000;
+/// The whole `## Tasks in this line` section body.
+pub const BRIEF_LINE_TASKS_CAP: usize = 3_000;
+
 /// History entries a brief keeps in full; older ones shrink to one line.
 const FULL_ENTRIES: usize = 15;
 /// Characters of an entry's text on its one-line form.
 const ONE_LINE_CHARS: usize = 120;
-const TRUNC_MARKER: &str = "\n_(truncated)_";
+/// What stands where text was cut; always on a line of its own.
+const TRUNC_MARKER: &str = "\n_(truncated)_\n";
 const MORE: &str =
-    "task_pack(task_id, mode=\"full\") for everything; task_search(query) to find other tasks.";
+    "\n## More\ntask_pack(task_id, mode=\"full\") for everything; task_search(query) to find other tasks.\n";
 
 impl std::str::FromStr for PackMode {
     type Err = String;
@@ -84,16 +99,99 @@ impl PackMode {
         }
     }
 
-    /// Cut `text` so that, with `TRUNC_MARKER` appended, it is at most `limit`
-    /// in this mode's unit.
+    /// A part cap: only a brief has them.
+    fn cap(self, brief_cap: usize) -> usize {
+        match self {
+            PackMode::Brief => brief_cap,
+            PackMode::Full => usize::MAX,
+        }
+    }
+
+    /// Cut `text` inside a line, on a char boundary, so that with the marker
+    /// appended it is at most `limit` in this mode's unit.
     fn cut(self, text: &mut String, limit: usize) {
         let keep = limit.saturating_sub(self.size(TRUNC_MARKER));
-        let byte_limit = match self {
+        let mut at = match self {
             PackMode::Brief => text.char_indices().nth(keep).map_or(text.len(), |(i, _)| i),
-            PackMode::Full => keep,
+            PackMode::Full => keep.min(text.len()),
         };
-        truncate_to_budget(text, byte_limit, TRUNC_MARKER);
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+
+        text.truncate(at);
+        text.truncate(text.trim_end().len());
+        text.push_str(TRUNC_MARKER);
     }
+}
+
+/// The first `n` chars of `text`.
+fn prefix(text: &str, n: usize) -> &str {
+    text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
+}
+
+/// `text`, cut to `cap` chars with the marker on its own line after it. The
+/// cut sets `clipped`.
+fn clip_text(text: &str, cap: usize, clipped: &mut bool) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+
+    *clipped = true;
+    format!(
+        "{}{}",
+        prefix(text, cap).trim_end(),
+        TRUNC_MARKER.trim_end()
+    )
+}
+
+/// `text`, cut to `cap` chars and ended with `…`, for a part that must stay
+/// on one line. The cut sets `clipped`.
+fn clip_inline(text: &str, cap: usize, clipped: &mut bool) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+
+    *clipped = true;
+    format!("{}…", prefix(text, cap.saturating_sub(1)).trim_end())
+}
+
+/// The leading `items` that fit `cap` together, then the line `rest(n)` for
+/// the `n` left out. Everything when it already fits; a first item too big
+/// for the room is cut instead of being left out.
+fn capped_list(
+    mode: PackMode,
+    items: &[String],
+    cap: usize,
+    rest: impl Fn(usize) -> String,
+    clipped: &mut bool,
+) -> String {
+    if items.iter().map(|i| mode.size(i)).sum::<usize>() <= cap {
+        return items.concat();
+    }
+
+    *clipped = true;
+    let room = cap.saturating_sub(mode.size(&rest(items.len())));
+    let mut out = String::new();
+    let mut used = 0;
+    let mut kept = 0;
+    for item in items {
+        let size = mode.size(item);
+        if used + size > room {
+            break;
+        }
+        out.push_str(item);
+        used += size;
+        kept += 1;
+    }
+    if kept == 0 && room > 2 {
+        out.push_str(prefix(&items[0], room - 2).trim_end());
+        out.push_str("…\n");
+        kept = 1;
+    }
+    out.push_str(&rest(items.len() - kept));
+
+    out
 }
 
 /// What the index does not hold in columns: the event's `meta`, `refs` and
@@ -113,10 +211,25 @@ fn parse_detail(raw: Option<String>) -> Detail {
         .unwrap_or_default()
 }
 
-/// One History entry, rendered both ways; the budget picks which one is used.
+/// One History entry in the forms the budget chooses between.
 struct Entry {
-    full: String,
+    /// `\n### <timestamp> <type> <id>\n`
+    head: String,
+    text: String,
+    /// The passport lines, each ending in a newline.
+    passport: String,
+    /// The one-line form.
     line: String,
+}
+
+impl Entry {
+    fn full(&self) -> String {
+        self.full_with(&self.text)
+    }
+
+    fn full_with(&self, text: &str) -> String {
+        format!("{}{text}\n{}", self.head, self.passport)
+    }
 }
 
 /// The passport lines of an event, the ones it has.
@@ -144,6 +257,15 @@ fn passport_lines(detail: &Detail) -> String {
         out.push_str(&format!("Grew from: {from}\n"));
     }
 
+    // The close harvest keeps its branch in `meta.artifacts`.
+    let branches = detail
+        .meta
+        .pointer("/artifacts/branch_names")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.as_str())
+        .map(|b| format!("branch {b}"));
     let refs = detail
         .refs
         .commits
@@ -151,6 +273,7 @@ fn passport_lines(detail: &Detail) -> String {
         .chain(&detail.refs.prs)
         .chain(&detail.refs.files)
         .cloned()
+        .chain(branches)
         .collect::<Vec<_>>();
     if !refs.is_empty() {
         out.push_str(&format!("Refs: {}\n", refs.join(", ")));
@@ -186,7 +309,12 @@ fn decided_by_name(by: DecidedBy) -> &'static str {
 
 /// The task's own events by time, without `open`, and without the ones a
 /// correction retired.
-fn history(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Entry>> {
+fn history(
+    conn: &Connection,
+    task_id: &str,
+    mode: PackMode,
+    clipped: &mut bool,
+) -> anyhow::Result<Vec<Entry>> {
     let mut stmt = conn.prepare(
         "SELECT event_id, timestamp, type, detail FROM events_index
          WHERE task_id=?1 AND type NOT IN ('open','amend') AND corrected_by IS NULL
@@ -213,10 +341,9 @@ fn history(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Entry>> {
             .collect::<String>();
 
         entries.push(Entry {
-            full: format!(
-                "\n### {ts} {ty} {id}\n{text}\n{}",
-                passport_lines(&parse_detail(detail))
-            ),
+            head: format!("\n### {ts} {ty} {id}\n"),
+            text: clip_text(&text, mode.cap(BRIEF_ENTRY_CAP), clipped),
+            passport: passport_lines(&parse_detail(detail)),
             line: format!("- {ts} {ty} {id}: {one_line}\n"),
         });
     }
@@ -237,7 +364,12 @@ fn event_text(conn: &Connection, event_id: &str) -> anyhow::Result<String> {
 }
 
 /// Section 2: where the task's own latest checkpoint stopped, and the next step.
-fn render_where_we_are(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+fn render_where_we_are(
+    conn: &Connection,
+    task_id: &str,
+    mode: PackMode,
+    clipped: &mut bool,
+) -> anyhow::Result<String> {
     let latest: Option<(String, Option<String>)> = conn
         .query_row(
             "SELECT event_id, detail FROM events_index
@@ -251,12 +383,17 @@ fn render_where_we_are(conn: &Connection, task_id: &str) -> anyhow::Result<Strin
         return Ok(String::new());
     };
 
-    let mut out = format!("\n## Where we are\n{}\n", event_text(conn, &id)?);
+    let text = clip_text(
+        &event_text(conn, &id)?,
+        mode.cap(BRIEF_CHECKPOINT_CAP),
+        clipped,
+    );
+    let mut out = format!("\n## Where we are\n{text}\n");
     let next = parse_detail(detail)
         .meta
         .get("next")
         .and_then(|v| v.as_str())
-        .map(str::to_string);
+        .map(|n| clip_inline(n, mode.cap(BRIEF_NEXT_CAP), clipped));
     if let Some(next) = next {
         out.push_str(&format!("Next: {next}\n"));
     }
@@ -264,8 +401,13 @@ fn render_where_we_are(conn: &Connection, task_id: &str) -> anyhow::Result<Strin
     Ok(out)
 }
 
-/// Section 3: the decisions of the task's line that still stand.
-fn render_line_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+/// Section 3: the decisions of the task's line that still stand, newest first.
+fn render_line_decisions(
+    conn: &Connection,
+    task_id: &str,
+    mode: PackMode,
+    clipped: &mut bool,
+) -> anyhow::Result<String> {
     let Some((line_id, _)) = crate::lines::line_of(conn, task_id)? else {
         return Ok(String::new());
     };
@@ -274,9 +416,9 @@ fn render_line_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<Str
         "SELECT d.decision_id, d.text, ei.detail FROM decisions d
          JOIN events_index ei ON ei.event_id = d.decision_id
          WHERE d.task_id=?1 AND d.status='active' AND ei.corrected_by IS NULL
-         ORDER BY d.decision_id ASC",
+         ORDER BY d.decision_id DESC",
     )?;
-    let rows = stmt
+    let items = stmt
         .query_map(rusqlite::params![line_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -284,43 +426,67 @@ fn render_line_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<Str
                 r.get::<_, Option<String>>(2)?,
             ))
         })?
-        .collect::<Result<Vec<_>, _>>()?;
-    if rows.is_empty() {
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|(id, text, detail)| {
+            let by = passport::read(&parse_detail(detail).meta)
+                .decided_by
+                .map(|by| format!(" ({})", decided_by_name(by)))
+                .unwrap_or_default();
+            format!("- {id} {text}{by}\n")
+        })
+        .collect::<Vec<_>>();
+    if items.is_empty() {
         return Ok(String::new());
     }
 
-    let mut out = String::from("\n## Line decisions\n");
-    for (id, text, detail) in rows {
-        let by = passport::read(&parse_detail(detail).meta)
-            .decided_by
-            .map(|by| format!(" ({})", decided_by_name(by)))
-            .unwrap_or_default();
-        out.push_str(&format!("- {id} {text}{by}\n"));
-    }
+    let list = capped_list(
+        mode,
+        &items,
+        mode.cap(BRIEF_LINE_DECISIONS_CAP),
+        |n| format!("- … {n} older line decisions: task_pack(\"{line_id}\")\n"),
+        clipped,
+    );
 
-    Ok(out)
+    Ok(format!("\n## Line decisions\n{list}"))
 }
 
-/// Section 5: the tasks of a line.
-fn render_line_tasks(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+/// Section 5: the tasks of a line, open first.
+fn render_line_tasks(
+    conn: &Connection,
+    task_id: &str,
+    mode: PackMode,
+    clipped: &mut bool,
+) -> anyhow::Result<String> {
     if crate::db::task_kind(conn, task_id)? != Some(TaskKind::Line) {
         return Ok(String::new());
     }
-    let kids = crate::db::children_of(conn, task_id)?;
-    if kids.is_empty() {
+    let items = crate::db::children_of(conn, task_id)?
+        .iter()
+        .map(|k| format!("- [{}] {} — {}\n", k.status, k.task_id, k.title))
+        .collect::<Vec<_>>();
+    if items.is_empty() {
         return Ok(String::new());
     }
 
-    let mut out = String::from("\n## Tasks in this line\n");
-    for k in &kids {
-        out.push_str(&format!("- [{}] {} — {}\n", k.status, k.task_id, k.title));
-    }
+    let list = capped_list(
+        mode,
+        &items,
+        mode.cap(BRIEF_LINE_TASKS_CAP),
+        |n| format!("- … and {n} more tasks\n"),
+        clipped,
+    );
 
-    Ok(out)
+    Ok(format!("\n## Tasks in this line\n{list}"))
 }
 
 /// Section 1: the task, its goal, its line and, when closed, its outcome.
-fn render_header(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+fn render_header(
+    conn: &Connection,
+    task_id: &str,
+    mode: PackMode,
+    clipped: &mut bool,
+) -> anyhow::Result<String> {
     let (title, status, goal, outcome, outcome_tag): (
         String,
         String,
@@ -335,43 +501,35 @@ fn render_header(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
         )
         .with_context(|| format!("task not found: {task_id}"))?;
 
-    let mut out = format!("# {title}  [status: {status}]\n\n");
+    let title_cap = mode.cap(BRIEF_TITLE_CAP);
+    let mut out = format!(
+        "# {}  [status: {status}]\n\n",
+        clip_inline(&title, title_cap, clipped)
+    );
+    let goal = goal.as_deref().unwrap_or("(not set)");
     out.push_str(&format!(
         "**Goal**: {}\n",
-        goal.as_deref().unwrap_or("(not set)")
+        clip_text(goal, mode.cap(BRIEF_GOAL_CAP), clipped)
     ));
     if let Some((line_id, line_title)) = crate::lines::line_of(conn, task_id)? {
-        out.push_str(&format!("**Line**: {line_id} — {line_title}\n"));
+        out.push_str(&format!(
+            "**Line**: {line_id} — {}\n",
+            clip_inline(&line_title, title_cap, clipped)
+        ));
     }
     if status == "closed" {
         let tag = outcome_tag
             .as_deref()
             .map(|t| format!(" [{t}]"))
             .unwrap_or_default();
+        let outcome = outcome.as_deref().unwrap_or("(not recorded)");
         out.push_str(&format!(
             "**Outcome**{tag}: {}\n",
-            outcome.as_deref().unwrap_or("(not recorded)")
+            clip_text(outcome, mode.cap(BRIEF_OUTCOME_CAP), clipped)
         ));
     }
 
     Ok(out)
-}
-
-/// Truncate `text` to at most `budget` bytes, cutting at a UTF-8 char
-/// boundary and preferring the last newline within the kept prefix, then
-/// append `marker`. Char-boundary-safe: a raw `text[..budget]` byte slice
-/// panics when `budget` lands inside a multibyte char (Cyrillic/CJK/emoji).
-fn truncate_to_budget(text: &mut String, budget: usize, marker: &str) {
-    if text.len() <= budget {
-        return;
-    }
-    let mut end = budget;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cutoff = text[..end].rfind('\n').unwrap_or(end);
-    text.truncate(cutoff);
-    text.push_str(marker);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -381,17 +539,26 @@ enum Shape {
     Dropped,
 }
 
-/// Put the sections together within the mode's budget. Over it, full History
-/// entries shrink to one line, oldest first; then the oldest one-liners go;
-/// then the newest entry is cut. The newest entry is the last to shrink: it
-/// is where the work stands. Returns the text and whether anything shrank.
-fn fit(mode: PackMode, head: &str, entries: &[Entry], tail: &str) -> (String, bool) {
+/// Put the sections together within the mode's budget. `More` is reserved
+/// first. Over the budget, full History entries shrink to one line, oldest
+/// first; then the oldest one-liners go; then the newest entry's text is cut
+/// inside a line. The newest entry is the last to shrink: it is where the
+/// work stands. `clipped` says a part cap already fired; the result says
+/// whether anything was cut.
+fn fit(
+    mode: PackMode,
+    head: &str,
+    entries: &[Entry],
+    tasks: &str,
+    mut clipped: bool,
+) -> (String, bool) {
     let budget = mode.budget();
     let history_head = if entries.is_empty() {
         ""
     } else {
         "\n## History\n"
     };
+    let fulls = entries.iter().map(Entry::full).collect::<Vec<_>>();
     let first_full = match mode {
         PackMode::Brief => entries.len().saturating_sub(FULL_ENTRIES),
         PackMode::Full => 0,
@@ -409,15 +576,14 @@ fn fit(mode: PackMode, head: &str, entries: &[Entry], tail: &str) -> (String, bo
     // Sizes add up, so the steps below adjust a running total instead of
     // rendering again.
     let size_of = |i: usize, shape: Shape| match shape {
-        Shape::Full => mode.size(&entries[i].full),
+        Shape::Full => mode.size(&fulls[i]),
         Shape::Line => mode.size(&entries[i].line),
         Shape::Dropped => 0,
     };
-    let mut total = mode.size(head) + mode.size(history_head) + mode.size(tail);
+    let mut total = mode.size(head) + mode.size(history_head) + mode.size(tasks) + mode.size(MORE);
     for (i, shape) in shapes.iter().enumerate() {
         total += size_of(i, *shape);
     }
-    let mut shrank = total > budget;
     let spare = entries.len().saturating_sub(1);
 
     for (from, to) in [(Shape::Full, Shape::Line), (Shape::Line, Shape::Dropped)] {
@@ -428,42 +594,49 @@ fn fit(mode: PackMode, head: &str, entries: &[Entry], tail: &str) -> (String, bo
             if *shape == from {
                 total = total - size_of(i, from) + size_of(i, to);
                 *shape = to;
+                clipped = true;
             }
         }
     }
 
-    // Still over: only the newest entry is left to give. It is cut here and
-    // swapped in below.
-    let mut newest = entries.last().map(|e| e.full.clone());
-    if total > budget {
-        if let Some(cut) = newest.as_mut() {
-            let limit = mode.size(cut).saturating_sub(total - budget);
-            mode.cut(cut, limit);
+    // Still over: cut the newest entry's text, if it can absorb the excess
+    // and still keep some of itself.
+    let mut newest = fulls.last().cloned();
+    if let (true, Some(last)) = (total > budget, entries.last()) {
+        let over = total - budget;
+        let text_size = mode.size(&last.text);
+        if text_size > over + mode.size(TRUNC_MARKER) {
+            let mut text = last.text.clone();
+            mode.cut(&mut text, text_size - over);
+            newest = Some(last.full_with(&text));
+            clipped = true;
         }
     }
 
-    let mut text = String::from(head);
-    text.push_str(history_head);
+    let mut body = String::from(head);
+    body.push_str(history_head);
     for (i, shape) in shapes.iter().enumerate() {
         match shape {
             Shape::Full if i + 1 == entries.len() => {
-                text.push_str(newest.as_deref().unwrap_or(""));
+                body.push_str(newest.as_deref().unwrap_or(""));
             }
-            Shape::Full => text.push_str(&entries[i].full),
-            Shape::Line => text.push_str(&entries[i].line),
+            Shape::Full => body.push_str(&fulls[i]),
+            Shape::Line => body.push_str(&entries[i].line),
             Shape::Dropped => {}
         }
     }
-    text.push_str(tail);
+    body.push_str(tasks);
 
-    // The head or the tail alone can be over the budget (a huge goal, a line
-    // with thousands of tasks): the cap holds regardless.
-    if mode.size(&text) > budget {
-        mode.cut(&mut text, budget);
-        shrank = true;
+    // The parts alone can still be over the budget (a long passport, say):
+    // the cap holds, and `More` stays.
+    let room = budget.saturating_sub(mode.size(MORE));
+    if mode.size(&body) > room {
+        mode.cut(&mut body, room);
+        clipped = true;
     }
+    body.push_str(MORE);
 
-    (text, shrank)
+    (body, clipped)
 }
 
 pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Result<TaskPack> {
@@ -485,13 +658,14 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     let (text, event_count, truncated) = match cached {
         Some((text, count, truncated)) => (text, count as usize, truncated),
         None => {
-            let mut head = render_header(conn, task_id)?;
-            head.push_str(&render_where_we_are(conn, task_id)?);
-            head.push_str(&render_line_decisions(conn, task_id)?);
-            let mut tail = render_line_tasks(conn, task_id)?;
-            tail.push_str(&format!("\n## More\n{MORE}\n"));
+            let mut clipped = false;
+            let mut head = render_header(conn, task_id, mode, &mut clipped)?;
+            head.push_str(&render_where_we_are(conn, task_id, mode, &mut clipped)?);
+            head.push_str(&render_line_decisions(conn, task_id, mode, &mut clipped)?);
+            let tasks = render_line_tasks(conn, task_id, mode, &mut clipped)?;
+            let entries = history(conn, task_id, mode, &mut clipped)?;
 
-            let (text, truncated) = fit(mode, &head, &history(conn, task_id)?, &tail);
+            let (text, truncated) = fit(mode, &head, &entries, &tasks, clipped);
             let event_count: usize = conn.query_row(
                 "SELECT COUNT(*) FROM events_index WHERE task_id=?1",
                 rusqlite::params![task_id],
@@ -799,7 +973,14 @@ mod tests {
     fn brief_never_exceeds_the_budget_even_with_one_huge_entry() {
         let (_d, conn) = db();
         open_task(&conn, "tj-t", "T");
-        put(&conn, &ev("tj-t", EventType::Finding, &"x".repeat(50_000)));
+        put(
+            &conn,
+            &ev_at("tj-t", EventType::Finding, "small earlier entry", 0),
+        );
+        put(
+            &conn,
+            &ev_at("tj-t", EventType::Finding, &"x".repeat(50_000), 1),
+        );
 
         let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
 
@@ -810,14 +991,210 @@ mod tests {
         );
         assert!(pack.text.contains("_(truncated)_"));
         assert!(pack.metadata.truncated);
-        assert!(pack.text.contains("## More"), "the tail survives");
+        assert!(pack.text.contains("small earlier entry"));
+        assert!(
+            longest_run(&pack.text, 'x') >= 1_000,
+            "the huge entry keeps its own text"
+        );
+        assert!(pack.text.contains("\n## More\n"), "the tail survives");
+        assert!(
+            !pack.text.contains("_(truncated)_\n##"),
+            "marker on its own line"
+        );
+    }
+
+    /// The longest run of `c` in `text`.
+    fn longest_run(text: &str, c: char) -> usize {
+        text.split(|x| x != c).map(str::len).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_huge_cyrillic_entry_keeps_its_body_in_both_modes() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev("tj-t", EventType::Finding, &"я".repeat(50_000)));
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let full = assemble(&conn, "tj-t", PackMode::Full).unwrap();
+
+        assert!(brief.text.chars().count() <= BRIEF_BUDGET);
+        assert!(longest_run(&brief.text, 'я') >= 1_000);
+        assert!(full.text.len() <= FULL_BUDGET, "{} bytes", full.text.len());
+        // `longest_run` counts bytes: most of the 32 KiB is the entry's own text.
+        assert!(
+            longest_run(&full.text, 'я') >= 30_000,
+            "full keeps the body"
+        );
+        for pack in [&brief, &full] {
+            assert!(pack.metadata.truncated);
+            assert!(pack.text.contains("\n_(truncated)_\n"));
+            assert!(pack.text.contains("\n## More\n"));
+        }
+    }
+
+    #[test]
+    fn a_huge_goal_leaves_room_for_history() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        crate::db::set_task_goal(&conn, "tj-t", &"g".repeat(40_000)).unwrap();
+        put(&conn, &ev("tj-t", EventType::Finding, "still here"));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert_eq!(headings(&pack.text), ["History", "More"], "{}", pack.text);
+        assert!(section(&pack.text, "History").contains("still here"));
+        assert!(longest_run(&pack.text, 'g') <= BRIEF_GOAL_CAP);
+        assert!(longest_run(&pack.text, 'g') >= BRIEF_GOAL_CAP - 1);
+        assert!(pack.text.contains("_(truncated)_"));
+        assert!(pack.metadata.truncated);
+    }
+
+    #[test]
+    fn long_titles_are_cut_to_one_line() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", &"t".repeat(5_000));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let first = pack.text.lines().next().unwrap();
+
+        assert!(first.chars().count() < 200 + 30, "{first}");
+        assert!(first.contains('…'), "{first}");
+        assert!(first.ends_with("[status: open]"), "{first}");
+        assert!(pack.metadata.truncated);
+    }
+
+    #[test]
+    fn a_line_with_many_tasks_keeps_its_history() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        put(
+            &conn,
+            &ev("tj-line", EventType::Decision, "Tokens live 15 minutes"),
+        );
+        for i in 0..300 {
+            open_in_line(
+                &conn,
+                &format!("tj-task-{i:03}"),
+                &format!("Task {i}"),
+                "tj-line",
+            );
+        }
+
+        let pack = assemble(&conn, "tj-line", PackMode::Brief).unwrap();
+        let tasks = section(&pack.text, "Tasks in this line");
+        let shown = tasks.lines().filter(|l| l.starts_with("- [")).count();
+
+        assert!(shown > 0 && shown < 300, "{shown}");
+        assert!(
+            tasks.contains(&format!("- … and {} more tasks\n", 300 - shown)),
+            "{tasks}"
+        );
+        assert!(tasks.chars().count() <= BRIEF_LINE_TASKS_CAP + 30);
+        assert!(section(&pack.text, "History").contains("Tokens live 15 minutes"));
+        assert!(pack.text.contains("\n## More\n"));
+        assert!(pack.text.chars().count() <= BRIEF_BUDGET);
+        assert!(pack.metadata.truncated);
+    }
+
+    #[test]
+    fn many_line_decisions_are_capped() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        for i in 0..120 {
+            let text = format!("Decision {i:03}: {}", "lorem ".repeat(44));
+            put(&conn, &ev("tj-line", EventType::Decision, &text));
+        }
+        put(&conn, &ev("tj-t", EventType::Finding, "my own history"));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&pack.text, "Line decisions");
+        let shown = decisions.lines().filter(|l| l.starts_with("- 0")).count();
+
+        assert!(shown > 0 && shown < 120, "{shown}");
+        assert!(
+            decisions.contains(&format!(
+                "- … {} older line decisions: task_pack(\"tj-line\")\n",
+                120 - shown
+            )),
+            "{decisions}"
+        );
+        assert!(decisions.chars().count() <= BRIEF_LINE_DECISIONS_CAP + 30);
+        assert!(section(&pack.text, "History").contains("my own history"));
+        assert!(pack.metadata.truncated);
+    }
+
+    #[test]
+    fn cut_stays_on_char_boundaries_and_inside_the_line() {
+        // One line, no newline anywhere: the cut must still keep text.
+        for mode in [PackMode::Brief, PackMode::Full] {
+            for limit in [100usize, 101, 1_001] {
+                let mut s = format!("x{}", "я".repeat(5_000));
+                mode.cut(&mut s, limit);
+
+                assert!(s.ends_with(TRUNC_MARKER), "{mode:?} {limit}");
+                assert!(
+                    mode.size(&s) <= limit,
+                    "{mode:?} {limit}: {}",
+                    mode.size(&s)
+                );
+                assert!(
+                    mode.size(&s) + 4 > limit,
+                    "{mode:?} {limit}: keeps as much as fits ({})",
+                    mode.size(&s)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_newest_entry_is_not_replaced_by_the_marker() {
+        // The head is nearly the whole budget; the newest entry is short and
+        // cannot absorb the excess. It stays as it is; the guard trims the rest.
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let long_why = "w".repeat(20_000);
+        let mut e = ev("tj-t", EventType::Finding, "short newest text");
+        e.meta = serde_json::json!({ "why": long_why });
+        put(&conn, &e);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert!(pack.text.chars().count() <= BRIEF_BUDGET);
+        assert!(pack.text.contains("short newest text"), "{}", pack.text);
+        assert!(pack.text.contains("\n## More\n"));
+    }
+
+    #[test]
+    fn history_shows_harvested_branches_and_refs() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let mut close = ev("tj-t", EventType::Close, "done");
+        close.refs.commits = vec!["abc1234".into()];
+        close.refs.prs = vec!["https://example.test/pull/7".into()];
+        close.meta = serde_json::json!({"artifacts": {"branch_names": ["feat/x"]}});
+        put(&conn, &close);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert!(
+            pack.text
+                .contains("Refs: abc1234, https://example.test/pull/7, branch feat/x\n"),
+            "{}",
+            pack.text
+        );
     }
 
     #[test]
     fn brief_budget_counts_characters_not_bytes() {
         let (_d, conn) = db();
         open_task(&conn, "tj-t", "T");
-        put(&conn, &ev("tj-t", EventType::Finding, &"я".repeat(10_000)));
+        for i in 0..6 {
+            put(
+                &conn,
+                &ev_at("tj-t", EventType::Finding, &"я".repeat(1_500), i),
+            );
+        }
 
         let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
 
@@ -1090,35 +1467,6 @@ mod tests {
             "repeat assemble after a no-op ingest must hit the cache"
         );
         assert_eq!(first.text, second.text);
-    }
-
-    #[test]
-    fn truncate_to_budget_handles_multibyte_boundary() {
-        // 1 ASCII byte shifts every 'я' (2 bytes) start to an ODD offset, so an
-        // EVEN budget lands INSIDE a char — a raw text[..budget] slice would panic.
-        let marker = "\n[cut]";
-        let mut s = String::from("x");
-        s.push_str(&"я".repeat(2000)); // total = 1 + 4000 = 4001 bytes
-        let budget = 100usize; // even → mid-char given the odd char starts
-        assert!(
-            !s.is_char_boundary(budget),
-            "precondition: budget must be mid-char"
-        );
-        truncate_to_budget(&mut s, budget, marker); // must NOT panic
-        assert!(s.ends_with(marker));
-        assert!(s.len() <= budget + marker.len());
-        assert!(
-            std::str::from_utf8(s.as_bytes()).is_ok(),
-            "result must be valid UTF-8"
-        );
-    }
-
-    #[test]
-    fn truncate_to_budget_noop_under_budget() {
-        let mut s = String::from("маленький текст");
-        let before = s.clone();
-        truncate_to_budget(&mut s, 10_000, "\n[cut]");
-        assert_eq!(s, before);
     }
 
     #[test]

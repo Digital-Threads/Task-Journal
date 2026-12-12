@@ -2122,7 +2122,7 @@ fn list_tree_shows_lines_with_their_tasks_then_the_rest() {
 }
 
 #[test]
-fn close_harvests_git_commit_and_branch_into_the_log() {
+fn close_harvests_git_commit_and_branch_into_the_brief() {
     use std::process::Command as PCommand;
     let dir = assert_fs::TempDir::new().unwrap();
     let proj = dir.path().join("repo");
@@ -2175,6 +2175,33 @@ fn close_harvests_git_commit_and_branch_into_the_log() {
         read_events_jsonl(dir.path()).contains("feat/harvest-me"),
         "close must record the branch"
     );
+    let commit = String::from_utf8(
+        PCommand::new("git")
+            .current_dir(&proj)
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    // The brief's close entry shows the commit and the branch.
+    let brief = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", dir.path())
+        .current_dir(&proj)
+        .args(["brief", &task_id])
+        .output()
+        .unwrap();
+    let brief = String::from_utf8_lossy(&brief.stdout).to_string();
+    let refs = brief
+        .lines()
+        .find(|l| l.starts_with("Refs: "))
+        .unwrap_or_else(|| panic!("no Refs line in:\n{brief}"));
+    assert!(refs.contains(&commit), "{refs}");
+    assert!(refs.contains("branch feat/harvest-me"), "{refs}");
 }
 
 #[test]

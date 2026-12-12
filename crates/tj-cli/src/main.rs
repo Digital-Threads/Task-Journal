@@ -1050,19 +1050,14 @@ fn real_main() -> Result<()> {
             if let Some(t) = outcome_tag {
                 meta.insert("outcome_tag".into(), serde_json::Value::String(t));
             }
-            // Layer-2 close harvest: stamp deterministic git/gh refs (commit,
-            // branch, PR) so the closed pack reads as a clickable ledger of
-            // what shipped. Best-effort; structured artifacts are merged in
-            // db::index_event — never fails the close.
-            let arts = tj_core::harvest::harvest(&cwd);
-            if !arts.is_empty() {
-                if let Ok(v) = serde_json::to_value(&arts) {
-                    meta.insert("artifacts".into(), v);
-                }
-            }
             if !meta.is_empty() {
                 event.meta = serde_json::Value::Object(meta);
             }
+            // Layer-2 close harvest: stamp deterministic git/gh refs (commit,
+            // branch, PR) so the closed brief shows what shipped. Best-effort;
+            // structured artifacts are merged in db::index_event — never
+            // fails the close.
+            tj_core::harvest::stamp(&mut event, &tj_core::harvest::harvest(&cwd));
 
             let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
             writer.append(&event)?;

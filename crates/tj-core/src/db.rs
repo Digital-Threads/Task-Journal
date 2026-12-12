@@ -18,6 +18,10 @@ struct Migration {
 /// `index_state` is the one progress mark: how far the JSONL log of a
 /// project is indexed (`last_indexed_event_id`), so `ingest_new_events` reads
 /// only the tail.
+///
+/// `events_index.detail` keeps each event's `meta`, `refs` and `supersedes`
+/// as JSON, which the brief reads; `task_pack_cache.truncated` keeps whether
+/// a cached pack was cut to fit its budget.
 const MIGRATION_001: &str = r#"
 CREATE TABLE tasks (
   task_id        TEXT PRIMARY KEY,
@@ -45,7 +49,8 @@ CREATE TABLE events_index (
   artifacts     TEXT,
   session_id    TEXT,
   corrected_by  TEXT,
-  author        TEXT
+  author        TEXT,
+  detail        TEXT
 );
 CREATE INDEX idx_events_task_time ON events_index(task_id, timestamp DESC);
 CREATE INDEX idx_events_session_time ON events_index(session_id, timestamp);
@@ -73,6 +78,7 @@ CREATE TABLE task_pack_cache (
   text                TEXT NOT NULL,
   generated_at        TEXT NOT NULL,
   source_event_count  INTEGER NOT NULL,
+  truncated           INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (task_id, mode)
 );
 
@@ -90,26 +96,12 @@ CREATE TABLE index_state (
 );
 "#;
 
-/// What the brief needs and the indexed columns do not carry: each event's
-/// `meta` (the passport, a checkpoint's `next`), `refs` and `supersedes`, and
-/// whether a cached pack was squeezed to fit its budget.
-const MIGRATION_002: &str = r#"
-ALTER TABLE events_index ADD COLUMN detail TEXT;
-ALTER TABLE task_pack_cache ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0;
-"#;
-
 /// All schema migrations in version order. Append new entries here; never
 /// edit a published migration's `sql` — write a new one instead.
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 1,
-        sql: MIGRATION_001,
-    },
-    Migration {
-        version: 2,
-        sql: MIGRATION_002,
-    },
-];
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    sql: MIGRATION_001,
+}];
 
 fn apply_migrations(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
