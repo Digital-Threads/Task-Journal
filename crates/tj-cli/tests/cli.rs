@@ -3289,3 +3289,23 @@ fn brief_of_an_old_id_prints_its_archive_history() {
         .failure()
         .stderr(contains("task not found: tj-never-existed"));
 }
+
+#[test]
+fn archive_refuses_a_data_dir_that_is_not_an_old_journal() {
+    let data = assert_fs::TempDir::new().unwrap();
+    std::fs::create_dir_all(data.path().join("Documents")).unwrap();
+    std::fs::write(data.path().join("Documents/thesis.txt"), b"my thesis").unwrap();
+    std::fs::write(data.path().join(".bashrc"), b"export X=1").unwrap();
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .args(["archive", "--delete"])
+        .assert()
+        .failure()
+        .stderr(contains("does not look like a journal"));
+
+    assert!(archives_in(data.path()).is_empty());
+    assert!(data.path().join("Documents/thesis.txt").is_file());
+    assert!(data.path().join(".bashrc").is_file());
+}

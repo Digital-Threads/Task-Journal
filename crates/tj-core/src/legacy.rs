@@ -8,7 +8,7 @@
 //! `text`), and packs the old data into a verified `tar.gz` that may then
 //! replace it.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
@@ -39,10 +39,55 @@ pub struct LegacyHit {
 }
 
 /// What an archive holds: every regular file, as a path relative to the
-/// legacy root plus its size in bytes.
+/// legacy root plus its size in bytes, and the state each file was in when
+/// it was collected, before its bytes were read into the archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveReport {
     pub files: Vec<(PathBuf, u64)>,
+    /// Per file in `files`; [`delete_sources`] deletes a file only while it
+    /// still matches. A file without an entry is never deleted.
+    pub stamps: HashMap<PathBuf, FileStamp>,
+}
+
+/// What identifies a file's state without reading it: size, modification
+/// time (ns), and on unix the change time (ns) and inode. An in-place write
+/// of the same length still moves the times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileStamp {
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    inode: u64,
+}
+
+impl FileStamp {
+    fn of(meta: &fs::Metadata) -> Self {
+        let mtime_ns = match meta
+            .modified()
+            .map(|t| t.duration_since(std::time::UNIX_EPOCH))
+        {
+            Ok(Ok(after)) => after.as_nanos() as i128,
+            Ok(Err(before)) => -(before.duration().as_nanos() as i128),
+            Err(_) => 0,
+        };
+        #[cfg(unix)]
+        let (ctime_ns, inode) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
+                meta.ino(),
+            )
+        };
+        #[cfg(not(unix))]
+        let (ctime_ns, inode) = (0, 0);
+
+        FileStamp {
+            size: meta.len(),
+            mtime_ns,
+            ctime_ns,
+            inode,
+        }
+    }
 }
 
 impl ArchiveReport {
@@ -62,9 +107,10 @@ pub struct ArchiveOutcome {
 // ---------------------------------------------------------------- reading
 
 /// Case-insensitive substring search over the `text` of this project's old
-/// `events/<hash>.jsonl`, newest first, at most `limit` hits. When the file is
-/// gone it reads the same file from inside the newest archive. No file and no
-/// archive is an empty result; an empty query is an error.
+/// `events/<hash>.jsonl`, newest first, at most `limit` hits. It reads the
+/// live file and every archive that holds the file, and counts a line once
+/// (by its event id). No file and no archive is an empty result; an empty
+/// query is an error.
 pub fn search(project_hash: &str, query: &str, limit: usize) -> anyhow::Result<Vec<LegacyHit>> {
     search_in(&crate::paths::legacy_dir()?, project_hash, query, limit)
 }
@@ -80,20 +126,20 @@ fn search_in(
     }
     let needle = query.to_lowercase();
 
-    let found = with_events(root, project_hash, |reader| {
-        let mut hits = Vec::new();
-        for_each_hit(reader, |hit| {
-            if hit.text.to_lowercase().contains(&needle) {
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    for_each_source(root, project_hash, |reader| {
+        for_each_hit(reader, |key, hit| {
+            if hit.text.to_lowercase().contains(&needle) && seen.insert(key) {
                 hits.push(hit);
             }
         })?;
 
-        Ok(hits)
+        Ok(false)
     })?;
 
-    // The log is chronological, so reversing first keeps the order of lines
+    // A log is chronological, so reversing first keeps the order of lines
     // that share a timestamp newest first through the stable sort.
-    let mut hits = found.unwrap_or_default();
     hits.reverse();
     hits.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     hits.truncate(limit);
@@ -101,8 +147,9 @@ fn search_in(
     Ok(hits)
 }
 
-/// Every old line of one task, oldest first. `None` when no line of it is
-/// found in the old log (or in the newest archive).
+/// Every old line of one task, oldest first, from the first source that holds
+/// the task: the live log, else the newest archive with it. `None` when no
+/// source has a line of it.
 pub fn task_history(project_hash: &str, task_id: &str) -> anyhow::Result<Option<Vec<LegacyHit>>> {
     task_history_in(&crate::paths::legacy_dir()?, project_hash, task_id)
 }
@@ -112,21 +159,25 @@ fn task_history_in(
     project_hash: &str,
     task_id: &str,
 ) -> anyhow::Result<Option<Vec<LegacyHit>>> {
-    let found = with_events(root, project_hash, |reader| {
+    let mut found = None;
+    for_each_source(root, project_hash, |reader| {
         let mut hits = Vec::new();
-        for_each_hit(reader, |hit| {
+        for_each_hit(reader, |_, hit| {
             if hit.task_id == task_id {
                 hits.push(hit);
             }
         })?;
+        if hits.is_empty() {
+            return Ok(false);
+        }
+        found = Some(hits);
 
-        Ok(hits)
+        Ok(true)
     })?;
 
-    let mut hits = found.unwrap_or_default();
-    if hits.is_empty() {
+    let Some(mut hits) = found else {
         return Ok(None);
-    }
+    };
     hits.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
 
     Ok(Some(hits))
@@ -181,73 +232,105 @@ pub fn history_pack(task_id: &str, hits: &[LegacyHit]) -> crate::pack::TaskPack 
 }
 
 /// Parse one old line; anything that is not JSON, or lacks one of the four
-/// fields as a string, is skipped.
-fn parse_hit(line: &[u8]) -> Option<LegacyHit> {
+/// fields as a string, is skipped. The key says which event the line is: its
+/// `event_id`, else the four fields together.
+fn parse_hit(line: &[u8]) -> Option<(String, LegacyHit)> {
     let value: serde_json::Value = serde_json::from_slice(line).ok()?;
     let field = |name: &str| value.get(name)?.as_str().map(str::to_string);
 
-    Some(LegacyHit {
+    let hit = LegacyHit {
         task_id: field("task_id")?,
         timestamp: field("timestamp")?,
         kind: field("type")?,
         text: field("text")?,
-    })
+    };
+    let key = field("event_id").unwrap_or_else(|| {
+        format!(
+            "{}\0{}\0{}\0{}",
+            hit.task_id, hit.timestamp, hit.kind, hit.text
+        )
+    });
+
+    Some((key, hit))
 }
 
-fn for_each_hit(reader: &mut dyn BufRead, mut f: impl FnMut(LegacyHit)) -> anyhow::Result<()> {
+fn for_each_hit(
+    reader: &mut dyn BufRead,
+    mut f: impl FnMut(String, LegacyHit),
+) -> anyhow::Result<()> {
     for line in reader.split(b'\n') {
-        if let Some(hit) = parse_hit(&line?) {
-            f(hit);
+        if let Some((key, hit)) = parse_hit(&line?) {
+            f(key, hit);
         }
     }
 
     Ok(())
 }
 
-/// Run `f` over the old `events/<hash>.jsonl`: the live file when it exists,
-/// else the same file streamed out of the newest archive without extracting
-/// it. `None` when neither is there.
-fn with_events<T>(
+/// Run `f` over each source of the project's old log, in this order: the
+/// live `events/<hash>.jsonl`, then every `archive-*.tar.gz` that holds that
+/// file, newest first, streamed out without extracting. `f` returns `true`
+/// to stop. A live file never hides the archives: an old process may have
+/// recreated it after an earlier delete, and after a partial delete the
+/// newest archive may lack it.
+fn for_each_source(
     root: &Path,
     project_hash: &str,
-    f: impl FnOnce(&mut dyn BufRead) -> anyhow::Result<T>,
-) -> anyhow::Result<Option<T>> {
+    mut f: impl FnMut(&mut dyn BufRead) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
     let rel = Path::new("events").join(format!("{project_hash}.jsonl"));
 
     match File::open(root.join(&rel)) {
-        Ok(file) => return f(&mut BufReader::new(file)).map(Some),
+        Ok(file) => {
+            if f(&mut BufReader::new(file))? {
+                return Ok(());
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("open {rel:?}")),
     }
 
-    let Some(archive) = newest_archive(root)? else {
-        return Ok(None);
-    };
-    let file = File::open(&archive).with_context(|| format!("open {archive:?}"))?;
-    let mut decoder = GzDecoder::new(BufReader::new(file));
-    let mut tar = tar::Archive::new(&mut decoder);
-    for entry in tar.entries().with_context(|| format!("read {archive:?}"))? {
-        let entry = entry.with_context(|| format!("read {archive:?}"))?;
-        let is_it = entry.path()?.as_ref() == rel.as_path();
-        if is_it {
-            return f(&mut BufReader::new(entry)).map(Some);
+    for archive in archives_newest_first(root)? {
+        let file = File::open(&archive).with_context(|| format!("open {archive:?}"))?;
+        let mut decoder = GzDecoder::new(BufReader::new(file));
+        let mut tar = tar::Archive::new(&mut decoder);
+        for entry in tar.entries().with_context(|| format!("read {archive:?}"))? {
+            let entry = entry.with_context(|| format!("read {archive:?}"))?;
+            let path = entry.path()?.into_owned();
+            if path == rel {
+                if f(&mut BufReader::new(entry))? {
+                    return Ok(());
+                }
+                break;
+            }
+
+            // `create_archive` writes entries in name order, so once a path
+            // sorts past `events` the log cannot follow: stop here instead
+            // of decompressing the rest of a large archive. This relies on
+            // that order; an archive made by another tool is not searched
+            // past `events/`.
+            let first = path.components().next();
+            if first.is_some_and(|c| c.as_os_str() > OsStr::new("events")) {
+                break;
+            }
         }
     }
 
-    Ok(None)
+    Ok(())
 }
 
 fn is_archive_name(name: &str) -> bool {
     name.starts_with(ARCHIVE_PREFIX) && name.ends_with(ARCHIVE_SUFFIX)
 }
 
-/// The newest `archive-*.tar.gz` directly in the root, by file name. The
-/// suffix is left out of the comparison so `archive-2026-12-12-101500` (a
-/// second archive of that day) sorts after `archive-2026-12-12`.
-fn newest_archive(root: &Path) -> anyhow::Result<Option<PathBuf>> {
+/// The `archive-*.tar.gz` files directly in the root, newest first by file
+/// name. The suffix is left out of the comparison so
+/// `archive-2026-12-12-101500` (a second archive of that day) sorts after
+/// `archive-2026-12-12`.
+fn archives_newest_first(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e).with_context(|| format!("read {root:?}")),
     };
 
@@ -260,11 +343,11 @@ fn newest_archive(root: &Path) -> anyhow::Result<Option<PathBuf>> {
         }
     }
     names.sort_by(|a, b| {
-        a.trim_end_matches(ARCHIVE_SUFFIX)
-            .cmp(b.trim_end_matches(ARCHIVE_SUFFIX))
+        b.trim_end_matches(ARCHIVE_SUFFIX)
+            .cmp(a.trim_end_matches(ARCHIVE_SUFFIX))
     });
 
-    Ok(names.pop().map(|name| root.join(name)))
+    Ok(names.into_iter().map(|name| root.join(name)).collect())
 }
 
 // ---------------------------------------------------------------- archive
@@ -281,7 +364,7 @@ fn is_not_old_data(name: &OsStr) -> bool {
 
 enum Kind {
     Dir,
-    File(u64),
+    File(FileStamp),
     Link,
 }
 
@@ -306,7 +389,7 @@ fn collect(root: &Path) -> anyhow::Result<Vec<(PathBuf, Kind)>> {
                 out.push((child.clone(), Kind::Dir));
                 walk(root, &child, out)?;
             } else if meta.is_file() {
-                out.push((child, Kind::File(meta.len())));
+                out.push((child, Kind::File(FileStamp::of(&meta))));
             } else if meta.file_type().is_symlink() {
                 out.push((child, Kind::Link));
             }
@@ -346,9 +429,11 @@ pub fn archive_path(root: &Path, now: chrono::NaiveDateTime) -> anyhow::Result<P
 /// what went in. The archive is written under a temporary name and renamed
 /// to `out` once it is complete and synced; an existing `out` is an error.
 pub fn create_archive(legacy_root: &Path, out: &Path) -> anyhow::Result<ArchiveReport> {
+    check_root(legacy_root)?;
     if out.exists() {
         bail!("{out:?} already exists: refusing to overwrite an archive");
     }
+    // Every file's state is taken here, before any of its bytes is read.
     let entries = collect(legacy_root)?;
 
     let file_name = out
@@ -366,15 +451,16 @@ pub fn create_archive(legacy_root: &Path, out: &Path) -> anyhow::Result<ArchiveR
         return Err(e).with_context(|| format!("move the finished archive to {out:?}"));
     }
 
-    let files = entries
-        .into_iter()
-        .filter_map(|(rel, kind)| match kind {
-            Kind::File(size) => Some((rel, size)),
-            Kind::Dir | Kind::Link => None,
-        })
-        .collect();
+    let mut files = Vec::new();
+    let mut stamps = HashMap::new();
+    for (rel, kind) in entries {
+        if let Kind::File(stamp) = kind {
+            files.push((rel.clone(), stamp.size));
+            stamps.insert(rel, stamp);
+        }
+    }
 
-    Ok(ArchiveReport { files })
+    Ok(ArchiveReport { files, stamps })
 }
 
 fn write_tar(root: &Path, entries: &[(PathBuf, Kind)], temp: &Path) -> anyhow::Result<()> {
@@ -449,17 +535,32 @@ pub fn verify_archive(out: &Path, report: &ArchiveReport) -> anyhow::Result<()> 
 /// directories they sat in once those are empty. Call it only after
 /// [`verify_archive`] passed.
 ///
-/// Nothing is removed unless every file is still as archived: a file whose
-/// size changed, or one that is no longer a regular file, refuses the whole
-/// delete and is named in the error. Links are never followed, `v2/`, the
+/// Nothing is removed unless every file is still as it was when archived
+/// (size, times, inode): a changed file, or one no longer a regular file,
+/// refuses the whole delete and is named in the error. On Linux it also
+/// refuses while any process holds a listed file open. Each file is checked
+/// again right before its own removal; the first mismatch stops the delete
+/// (files already removed matched). Links are never followed; `v2/`, the
 /// archives and the root itself are never removed.
 pub fn delete_sources(legacy_root: &Path, report: &ArchiveReport) -> anyhow::Result<()> {
+    delete_sources_with(legacy_root, report, || {})
+}
+
+/// [`delete_sources`] with a hook that runs after the checks and before the
+/// first removal, so a test can change a file in that window.
+fn delete_sources_with(
+    legacy_root: &Path,
+    report: &ArchiveReport,
+    before_removal: impl FnOnce(),
+) -> anyhow::Result<()> {
+    check_root(legacy_root)?;
+
     let mut present = Vec::new();
     let mut changed = Vec::new();
     for (rel, size) in &report.files {
         check_deletable_path(legacy_root, rel)?;
         match fs::symlink_metadata(legacy_root.join(rel)) {
-            Ok(meta) if meta.is_file() && meta.len() == *size => present.push(rel),
+            Ok(meta) if is_as_archived(report, rel, *size, &meta) => present.push(rel),
             Ok(_) => changed.push(rel.display().to_string()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("stat {rel:?}")),
@@ -471,10 +572,30 @@ pub fn delete_sources(legacy_root: &Path, report: &ArchiveReport) -> anyhow::Res
             changed.join(", ")
         );
     }
+    refuse_if_open(legacy_root, &present)?;
+    before_removal();
 
     let mut dirs = BTreeSet::new();
     for rel in present {
+        // The last look before the removal: it may have changed since the
+        // pass above.
+        check_deletable_path(legacy_root, rel)?;
+        let size = report
+            .files
+            .iter()
+            .find(|(p, _)| p == rel)
+            .map_or(0, |f| f.1);
+        match fs::symlink_metadata(legacy_root.join(rel)) {
+            Ok(meta) if is_as_archived(report, rel, size, &meta) => {}
+            Ok(_) => bail!(
+                "stopped: {rel:?} changed since it was archived and is kept \
+                 (files before it were already deleted)"
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("stat {rel:?}")),
+        }
         fs::remove_file(legacy_root.join(rel)).with_context(|| format!("delete {rel:?}"))?;
+
         let mut parent = rel.parent();
         while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
             dirs.insert(dir.to_path_buf());
@@ -487,6 +608,98 @@ pub fn delete_sources(legacy_root: &Path, report: &ArchiveReport) -> anyhow::Res
         // Fails while the directory holds something the report does not
         // list; that stays.
         let _ = fs::remove_dir(legacy_root.join(dir));
+    }
+
+    Ok(())
+}
+
+fn is_as_archived(report: &ArchiveReport, rel: &Path, size: u64, meta: &fs::Metadata) -> bool {
+    meta.is_file() && meta.len() == size && report.stamps.get(rel) == Some(&FileStamp::of(meta))
+}
+
+/// Refuse while another process has one of the files open: SQLite in an old
+/// `task-journal-mcp` rewrites its files in place, and a process holding a
+/// deleted file keeps writing to a nameless file whose data is lost. Reads
+/// `/proc/*/fd`; processes that cannot be read are skipped.
+#[cfg(target_os = "linux")]
+fn refuse_if_open(root: &Path, files: &[&PathBuf]) -> anyhow::Result<()> {
+    let root = fs::canonicalize(root).with_context(|| format!("resolve {root:?}"))?;
+    let wanted: HashMap<PathBuf, &Path> = files
+        .iter()
+        .map(|rel| (root.join(rel), rel.as_path()))
+        .collect();
+
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return Ok(());
+    };
+    let mut holders: std::collections::BTreeMap<u32, &Path> = std::collections::BTreeMap::new();
+    for proc_dir in procs.flatten() {
+        let Some(pid) = proc_dir
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(proc_dir.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Some(rel) = fs::read_link(fd.path())
+                .ok()
+                .and_then(|target| wanted.get(&target).copied())
+            {
+                holders.entry(pid).or_insert(rel);
+            }
+        }
+    }
+    if holders.is_empty() {
+        return Ok(());
+    }
+
+    let who: Vec<String> = holders
+        .iter()
+        .map(|(pid, rel)| format!("{pid} ({})", rel.display()))
+        .collect();
+    bail!(
+        "refusing to delete: files are still open by process(es) {}. Close sessions running \
+         task-journal before 0.33, then run `task-journal archive --delete` again",
+        who.join(", ")
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn refuse_if_open(_root: &Path, _files: &[&PathBuf]) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// The root must look like a journal kept before 0.33 (it holds `events/`,
+/// `state/` or `memory.sqlite`) and must not be the home directory or the
+/// filesystem root: a misset data dir would otherwise be archived and, with
+/// `--delete`, emptied.
+fn check_root(root: &Path) -> anyhow::Result<()> {
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+
+    check_root_against(root, home.as_deref())
+}
+
+fn check_root_against(root: &Path, home: Option<&Path>) -> anyhow::Result<()> {
+    let canonical = fs::canonicalize(root).with_context(|| format!("resolve {root:?}"))?;
+    if canonical.parent().is_none() {
+        bail!("refusing to use {root:?}: it is the filesystem root, not an old journal");
+    }
+    if home.and_then(|h| fs::canonicalize(h).ok()) == Some(canonical.clone()) {
+        bail!("refusing to use {root:?}: it is your home directory, not an old journal");
+    }
+
+    let looks_old = canonical.join("events").is_dir()
+        || canonical.join("state").is_dir()
+        || canonical.join("memory.sqlite").is_file();
+    if !looks_old {
+        bail!(
+            "refusing to use {root:?}: it holds none of events/, state/ or memory.sqlite, \
+             so it does not look like a journal kept before 0.33 (is TASK_JOURNAL_DATA_DIR right?)"
+        );
     }
 
     Ok(())
@@ -697,8 +910,15 @@ mod tests {
         assert_eq!(history.len(), 2);
     }
 
+    /// An archive of a root that holds one `events/h.jsonl` with the given lines.
+    fn archive_of_log(dest: &Path, name: &str, lines: &[String]) {
+        let src = tempfile::tempdir().unwrap();
+        write(src.path(), "events/h.jsonl", lines.join("\n").as_bytes());
+        create_archive(src.path(), &dest.join(name)).unwrap();
+    }
+
     #[test]
-    fn the_newest_archive_by_name_is_the_one_searched() {
+    fn history_comes_from_the_newest_archive_that_holds_the_task_and_search_merges_all() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         for (name, text) in [
@@ -706,19 +926,97 @@ mod tests {
             ("archive-2026-12-12-101500.tar.gz", "newer"),
             ("archive-2026-11-30.tar.gz", "oldest"),
         ] {
-            let src = tempfile::tempdir().unwrap();
-            write(
-                src.path(),
-                "events/h.jsonl",
-                line("tj-a", "2026-01-01T00:00:00Z", "open", text).as_bytes(),
+            archive_of_log(
+                root,
+                name,
+                &[line("tj-a", "2026-01-01T00:00:00Z", "open", text)],
             );
-            create_archive(src.path(), &root.join(name)).unwrap();
         }
 
-        let hits = search_in(root, "h", "er", 10).unwrap();
+        let history = task_history_in(root, "h", "tj-a").unwrap().unwrap();
+        assert_eq!(
+            history[0].text, "newer",
+            "-HHMMSS sorts after the plain day"
+        );
+
+        let hits = search_in(root, "h", "old", 10).unwrap();
+        let mut texts: Vec<_> = hits.iter().map(|h| h.text.as_str()).collect();
+        texts.sort();
+        assert_eq!(texts, ["older", "oldest"]);
+    }
+
+    #[test]
+    fn old_history_survives_a_partial_delete_and_a_second_archive_without_events() {
+        let dir = old_root();
+        let root = dir.path();
+        let (_first, report) = archive_in(root);
+        // A delete that died midway: `events/` is already gone, the rest is not.
+        fs::remove_dir_all(root.join("events")).unwrap();
+        // The natural re-run archives what is left: no `events/` in it.
+        let second = root.join("archive-2026-12-13.tar.gz");
+        let again = create_archive(root, &second).unwrap();
+        assert!(names(&again).iter().all(|f| !f.starts_with("events")));
+        assert!(!report.files.is_empty());
+
+        let hits = search_in(root, "h1", "фабрика", 10).unwrap();
+        assert_eq!(hits.len(), 1, "found in the older archive");
+        assert!(task_history_in(root, "h1", "tj-a").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_live_log_that_lacks_the_task_does_not_hide_the_archive() {
+        let dir = old_root();
+        let root = dir.path();
+        archive_in(root);
+        write(
+            root,
+            "events/h1.jsonl",
+            line(
+                "tj-other",
+                "2026-05-01T00:00:00Z",
+                "open",
+                "recreated by an old process",
+            )
+            .as_bytes(),
+        );
+        let history = task_history_in(root, "h1", "tj-b").unwrap().unwrap();
+        assert_eq!(history[0].text, "Cache is stale");
+        let hits = search_in(root, "h1", "recreated", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn search_counts_a_line_once_when_the_live_log_and_an_archive_both_hold_it() {
+        let dir = old_root();
+        let root = dir.path();
+        archive_in(root);
+
+        let hits = search_in(root, "h1", "factory", 10).unwrap();
 
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].text, "newer");
+    }
+
+    #[test]
+    fn lines_with_the_same_event_id_are_one_hit_even_if_the_rest_differs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let with_id = |ts: &str| {
+            serde_json::json!({"event_id": "e1", "task_id": "tj-a", "timestamp": ts,
+                "type": "open", "text": "same event"})
+            .to_string()
+        };
+        archive_of_log(
+            root,
+            "archive-2026-01-01.tar.gz",
+            &[with_id("2026-01-01T00:00:00Z")],
+        );
+        write(
+            root,
+            "events/h.jsonl",
+            with_id("2026-01-01T00:00:01Z").as_bytes(),
+        );
+
+        assert_eq!(search_in(root, "h", "same", 10).unwrap().len(), 1);
     }
 
     #[test]
@@ -1105,5 +1403,125 @@ mod tests {
 
         fs::write(&out, &bytes).unwrap();
         verify_archive(&out, &report).unwrap();
+    }
+
+    #[test]
+    fn a_same_size_rewrite_in_place_after_archiving_refuses_the_delete() {
+        let dir = old_root();
+        let root = dir.path();
+        let (_out, report) = archive_in(root);
+        let path = root.join("memory.sqlite-wal");
+        let size = fs::metadata(&path).unwrap().len();
+        // Overwrite in place: same length, new bytes, a different mtime.
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        io::Write::write_all(&mut &file, &vec![b'X'; size as usize]).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
+        drop(file);
+
+        let err = delete_sources(root, &report).unwrap_err().to_string();
+
+        assert!(err.contains("memory.sqlite-wal"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), vec![b'X'; size as usize]);
+        assert!(root.join("events/h1.jsonl").exists(), "nothing was deleted");
+    }
+
+    #[test]
+    fn a_file_rewritten_between_the_checks_and_its_removal_is_kept_and_named() {
+        let dir = old_root();
+        let root = dir.path();
+        let (_out, report) = archive_in(root);
+        let path = root.join("metrics/m.json");
+        let size = fs::metadata(&path).unwrap().len();
+
+        let err = delete_sources_with(root, &report, || {
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            io::Write::write_all(&mut &file, &vec![b'Y'; size as usize]).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5))
+                .unwrap();
+        })
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("metrics/m.json"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), vec![b'Y'; size as usize]);
+        // Files before it in the report matched and are gone; the rest stay.
+        assert!(!root.join("chronicle/2026/01/day.md").exists());
+        assert!(!root.join("memory.sqlite").exists());
+        assert!(
+            root.join("pending/p.json").exists(),
+            "stopped at the first mismatch"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_held_open_by_a_process_refuses_the_delete_and_names_the_pid() {
+        let dir = old_root();
+        let root = dir.path();
+        let (_out, report) = archive_in(root);
+        let held = File::open(root.join("memory.sqlite-wal")).unwrap();
+
+        let err = delete_sources(root, &report).unwrap_err().to_string();
+
+        assert!(err.contains(&std::process::id().to_string()), "{err}");
+        assert!(err.contains("memory.sqlite-wal"), "{err}");
+        assert!(err.contains("task-journal archive --delete"), "{err}");
+        assert!(root.join("events/h1.jsonl").exists());
+        drop(held);
+        delete_sources(root, &report).unwrap();
+        assert!(!root.join("events").exists());
+    }
+
+    #[test]
+    fn a_dir_that_is_not_an_old_journal_is_refused_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Documents/thesis.txt", b"my thesis");
+        write(root, ".bashrc", b"export X=1");
+
+        let err = archive(root, true).unwrap_err().to_string();
+
+        assert!(
+            err.contains("events/") && err.contains("memory.sqlite"),
+            "{err}"
+        );
+        assert!(err.contains(&root.display().to_string()), "{err}");
+        assert_eq!(
+            fs::read(root.join("Documents/thesis.txt")).unwrap(),
+            b"my thesis"
+        );
+        assert!(root.join(".bashrc").exists());
+        assert!(
+            archive_path_free(root),
+            "no archive and no temp file written"
+        );
+        assert!(create_archive(root, &root.join("archive-x.tar.gz")).is_err());
+        let fake = ArchiveReport {
+            files: vec![(PathBuf::from(".bashrc"), 10)],
+            stamps: HashMap::new(),
+        };
+        assert!(delete_sources(root, &fake).is_err());
+        assert!(root.join(".bashrc").exists());
+    }
+
+    fn archive_path_free(root: &Path) -> bool {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .all(|n| !n.contains("archive"))
+    }
+
+    #[test]
+    fn the_home_dir_and_the_filesystem_root_are_refused_even_with_markers() {
+        let dir = old_root();
+        let root = dir.path();
+
+        let err = check_root_against(root, Some(root))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("home"), "{err}");
+        assert!(check_root_against(Path::new("/"), None).is_err());
+        check_root_against(root, Some(Path::new("/definitely/elsewhere"))).unwrap();
     }
 }
