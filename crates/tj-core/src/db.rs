@@ -912,7 +912,12 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
         )?;
     }
 
-    if event.event_type == EventType::Supersede {
+    // A decision or rejection that names the decision it replaces retires it
+    // just as a supersede event does.
+    if matches!(
+        event.event_type,
+        EventType::Supersede | EventType::Decision | EventType::Rejection
+    ) {
         if let Some(target) = &event.supersedes {
             conn.execute(
                 "UPDATE decisions SET status='superseded', superseded_by=?1 WHERE decision_id=?2",
@@ -1624,6 +1629,74 @@ mod tests {
             .unwrap();
         assert_eq!(status, "superseded");
         assert_eq!(by.as_deref(), Some(sup.event_id.as_str()));
+    }
+
+    #[test]
+    fn a_decision_or_rejection_with_supersedes_retires_the_old_decision() {
+        use crate::event::{Author, Event, EventType, Source};
+
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        let put = |e: &Event| {
+            upsert_task_from_event(&conn, e, "feedface").unwrap();
+            index_event(&conn, e).unwrap();
+        };
+        let status = |id: &str| -> (String, Option<String>) {
+            conn.query_row(
+                "SELECT status, superseded_by FROM decisions WHERE decision_id=?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let mut open_e = Event::new(
+            "tj-s",
+            EventType::Open,
+            Author::User,
+            Source::Cli,
+            "x".into(),
+        );
+        open_e.meta = serde_json::json!({"title": "T"});
+        put(&open_e);
+
+        let first = Event::new(
+            "tj-s",
+            EventType::Decision,
+            Author::Agent,
+            Source::Chat,
+            "Use TS".into(),
+        );
+        put(&first);
+        let mut second = Event::new(
+            "tj-s",
+            EventType::Decision,
+            Author::Agent,
+            Source::Chat,
+            "Use Rust".into(),
+        );
+        second.supersedes = Some(first.event_id.clone());
+        put(&second);
+
+        assert_eq!(
+            status(&first.event_id),
+            ("superseded".into(), Some(second.event_id.clone()))
+        );
+        assert_eq!(status(&second.event_id).0, "active");
+
+        let mut drop = Event::new(
+            "tj-s",
+            EventType::Rejection,
+            Author::Agent,
+            Source::Chat,
+            "No Rust".into(),
+        );
+        drop.supersedes = Some(second.event_id.clone());
+        put(&drop);
+
+        assert_eq!(
+            status(&second.event_id),
+            ("superseded".into(), Some(drop.event_id.clone()))
+        );
     }
 
     #[test]

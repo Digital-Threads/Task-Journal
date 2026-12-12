@@ -3382,6 +3382,64 @@ fn a_line_only_last_group_keeps_the_previous_task() {
     );
 }
 
+/// The `## Line decisions` section of a brief, up to the next section.
+fn line_decisions(brief: &str) -> &str {
+    let start = brief.find("## Line decisions").expect(brief);
+    let rest = &brief[start..];
+    let end = rest[1..].find("\n## ").map_or(rest.len(), |i| i + 1);
+
+    &rest[..end]
+}
+
+#[test]
+fn a_captured_decision_that_supersedes_a_line_decision_retires_it() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task = tj_out(xdg.path(), proj.path(), &["create", "B", "--line", &line]);
+    let old = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &line,
+            "--type",
+            "decision",
+            "--text",
+            "Keep sessions in cookies",
+            "--why",
+            "w",
+            "--decided-by",
+            "user",
+        ],
+    );
+
+    let input = serde_json::json!({"tasks": [
+        {"task": {"id": task}, "entries": [
+            {"type": "decision", "text": "Keep sessions in JWT", "why": "w", "decided_by": "user",
+             "grew_from": "g", "for_line": true, "supersedes": old}]}
+    ]});
+    let out = capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+    assert_eq!(out["written"], 1, "{out}");
+
+    let brief = tj_out(xdg.path(), proj.path(), &["brief", &task]);
+    let decisions = line_decisions(&brief);
+    assert!(decisions.contains("Keep sessions in JWT"), "{brief}");
+    assert!(!decisions.contains("Keep sessions in cookies"), "{brief}");
+
+    // A replay from the journal reaches the same state.
+    tj_out(xdg.path(), proj.path(), &["rebuild-state"]);
+    let brief = tj_out(xdg.path(), proj.path(), &["brief", &task]);
+    assert!(
+        !line_decisions(&brief).contains("Keep sessions in cookies"),
+        "{brief}"
+    );
+}
+
 #[test]
 fn excerpt_prints_one_line_of_json() {
     let dir = tempfile::tempdir().unwrap();

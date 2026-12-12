@@ -689,7 +689,8 @@ enum Commands {
         /// Optional event id this corrects (for type=correction).
         #[arg(long)]
         corrects: Option<String>,
-        /// Optional event id this supersedes (for type=supersede).
+        /// Optional id of the decision this replaces (for type=decision,
+        /// rejection or supersede); the replaced decision is retired.
         #[arg(long)]
         supersedes: Option<String>,
         /// Why it was decided or rejected; required for decision and rejection.

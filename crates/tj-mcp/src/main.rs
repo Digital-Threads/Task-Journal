@@ -1370,6 +1370,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_add_a_decision_that_supersedes_a_line_decision_retires_it() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let line = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Retire line".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: Some("line".into()),
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let task = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Retire task".into(),
+                initial_context: None,
+                goal: None,
+                line: Some(line.clone()),
+                kind: None,
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let decide = |text: &str, supersedes: Option<String>| {
+            server.event_add(Parameters(EventAddParams {
+                task_id: line.clone(),
+                event_type: "decision".into(),
+                text: text.into(),
+                supersedes,
+                why: Some("w".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::User),
+                ..Default::default()
+            }))
+        };
+
+        let old = decide("Cache briefs per line", None)
+            .await
+            .unwrap()
+            .0
+            .event_id;
+        decide("Cache briefs per task", Some(old)).await.unwrap();
+        let pack = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: task,
+                mode: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        let start = pack.text.find("## Line decisions").expect(&pack.text);
+        let section = &pack.text[start..];
+        let section = &section[..section[1..].find("\n## ").map_or(section.len(), |i| i + 1)];
+        assert!(section.contains("Cache briefs per task"), "{}", pack.text);
+        assert!(!section.contains("Cache briefs per line"), "{}", pack.text);
+    }
+
+    #[tokio::test]
     async fn event_add_refuses_a_decision_without_a_passport_and_writes_nothing() {
         let _env = handler_env();
         let server = TaskJournalServer;
