@@ -47,15 +47,15 @@ Write only when the user asks you to ("note this decision", "log why we dropped 
 - `event_add` with `task_id`, `event_type`, `text`.
 - For a `decision` or a `rejection`, also `why` and `decided_by` (`user`, `agent` or
   `together`). For a `decision`, add `alternatives` when you weighed other options.
-- If the user asked for a new task, `task_create` with `goal`.
+- If the user asked for a new task, `task_create` with `title` and `goal`.
 
 ## Without the mod
 
 Codex and other clients get the tools only. Keep the journal yourself.
 
 1. Start: `task_search(status="open")`, then `task_pack(task_id)` on the one that is
-   this work. If none is, `task_create` with a one-sentence `goal`. Pass `line=<id>` to
-   put the task in an open line.
+   this work. If none is, `task_create` with a short `title` and a one-sentence
+   `goal`. Pass `line=<id>` to put the task in an open line.
 2. As you work, `event_add` the moment something is settled. Choose `event_type`:
    `decision` (a choice), `rejection` (an approach ruled out), `finding` (a fact you
    checked in code or logs), `evidence` (what a test or run proved), `constraint` (an
