@@ -163,7 +163,7 @@ task-journal close tj-x9rz1f \
   --outcome-tag done
 
 # Resume later
-task-journal pack tj-x9rz1f --mode full
+task-journal brief tj-x9rz1f --mode full
 ```
 
 ### All commands
@@ -178,7 +178,7 @@ task-journal pack tj-x9rz1f --mode full
 | `event-correct --corrects <eid> --task <id> --text "..."` | Correct an earlier event |
 | `close <id> --outcome "..." --outcome-tag done\|abandoned\|superseded [--module-note module=text]` | Close with outcome (and a line of each module's history) |
 | `reopen <id> --reason "..."` | Reopen a closed task |
-| `pack <id> --mode compact\|full` | Render a resume pack |
+| `brief <id> [--mode brief\|full]` | Print the brief an agent reads when it attaches to a task (`pack` is an alias) |
 | `events list [--limit N]` | List recent events |
 | `search <query> [--all-projects]` | Full-text search (FTS5); an empty query lists tasks |
 | `rejected <topic> [--all-projects] [--limit N] [--since DAYS]` | Cross-task rejection lookup — surfaces approaches already turned down |

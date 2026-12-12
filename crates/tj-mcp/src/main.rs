@@ -369,7 +369,7 @@ fn require_task(
 impl TaskJournalServer {
     #[tool(
         name = "task_pack",
-        description = "Return a compact resume pack for a task. Pass mode=compact|full."
+        description = "Return the brief for a task: where it stands, its line's decisions and its history. Pass mode=brief (default) or full."
     )]
     async fn task_pack(
         &self,
@@ -385,15 +385,16 @@ impl TaskJournalServer {
                 if events_path.exists() {
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
                 }
-                let pmode = match p.mode.as_deref() {
-                    Some("full") => tj_core::pack::PackMode::Full,
-                    _ => tj_core::pack::PackMode::Compact,
-                };
+                let pmode: tj_core::pack::PackMode = p
+                    .mode
+                    .as_deref()
+                    .map_or(Ok(tj_core::pack::PackMode::Brief), str::parse)
+                    .map_err(anyhow::Error::msg)?;
                 let pack = tj_core::pack::assemble(&conn, &p.task_id, pmode)?;
                 Ok(TaskPackResult {
                     task_id: pack.task_id,
                     mode: match pack.mode {
-                        tj_core::pack::PackMode::Compact => "compact".into(),
+                        tj_core::pack::PackMode::Brief => "brief".into(),
                         tj_core::pack::PackMode::Full => "full".into(),
                     },
                     schema_version: pack.schema_version,
@@ -999,7 +1000,7 @@ mod tests {
         // five MCP result types. Guard against re-introduction.
         let pack = TaskPackResult {
             task_id: "tj-x".into(),
-            mode: "compact".into(),
+            mode: "brief".into(),
             schema_version: tj_core::SCHEMA_VERSION.into(),
             text: String::new(),
             metadata: TaskPackMetadata {
@@ -1582,6 +1583,37 @@ mod tests {
         assert_eq!(meta["truncated"], false, "{meta}");
         assert!(meta["cache_hit"].is_boolean(), "{meta}");
         assert!(meta["source_event_count"].is_number(), "{meta}");
+    }
+
+    #[tokio::test]
+    async fn task_pack_modes_are_brief_by_default_full_and_the_old_compact() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Pack modes".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: None,
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let pack = |mode: Option<&str>| {
+            server.task_pack(Parameters(TaskPackParams {
+                task_id: task.clone(),
+                mode: mode.map(str::to_string),
+            }))
+        };
+
+        assert_eq!(pack(None).await.unwrap().0.mode, "brief");
+        assert_eq!(pack(Some("brief")).await.unwrap().0.mode, "brief");
+        assert_eq!(pack(Some("compact")).await.unwrap().0.mode, "brief");
+        assert_eq!(pack(Some("full")).await.unwrap().0.mode, "full");
+        assert!(pack(Some("bogus")).await.is_err());
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use tj_core::event::{Author, Event, EventType, EvidenceStrength, Source};
 use tj_core::pack::{assemble, PackMode};
 
 #[test]
-fn fixture_a_compact_pack_for_simple_task() {
+fn fixture_a_brief_for_simple_task() {
     let d = TempDir::new().unwrap();
     let conn = db::open(d.path().join("s.sqlite")).unwrap();
     let ph = "feedface";
@@ -18,12 +18,12 @@ fn fixture_a_compact_pack_for_simple_task() {
         db::index_event(&conn, e).unwrap();
     }
 
-    let pack = assemble(&conn, "tj-fa", PackMode::Compact).unwrap();
+    let pack = assemble(&conn, "tj-fa", PackMode::Brief).unwrap();
     insta_assert_contains(&pack.text, "# Add OAuth login");
     insta_assert_contains(&pack.text, "status: open");
-    insta_assert_contains(&pack.text, "Active decisions");
     insta_assert_contains(&pack.text, "Adopt PKCE flow");
-    insta_assert_contains(&pack.text, "Recent events");
+    insta_assert_contains(&pack.text, "Implicit grant: deprecated, no refresh");
+    insta_assert_contains(&pack.text, "OAuth 2.1 deprecates implicit");
     assert_eq!(pack.metadata.source_event_count, 5);
 
     assert!(
@@ -34,10 +34,11 @@ fn fixture_a_compact_pack_for_simple_task() {
     );
     assert_eq!(
         section_order(&pack.text),
-        ["Active decisions", "Recent events"],
+        ["History", "More"],
         "{}",
         pack.text
     );
+    assert_eq!(pack.text.matches("\n### ").count(), 4, "{}", pack.text);
 }
 
 fn build_fixture_a() -> Vec<Event> {
@@ -98,25 +99,20 @@ fn fixture_b_full_pack_with_supersede_and_correction() {
 
     let pack = assemble(&conn, "tj-fb", PackMode::Full).unwrap();
     insta_assert_contains(&pack.text, "# Stack choice for journal");
-    insta_assert_contains(&pack.text, "Lifecycle");
-    insta_assert_contains(&pack.text, "opened");
-    insta_assert_contains(&pack.text, "closed");
-    insta_assert_contains(&pack.text, "Active decisions");
     insta_assert_contains(&pack.text, "Adopt Rust");
-    insta_assert_contains(&pack.text, "Rejected");
-    insta_assert_contains(&pack.text, "TypeScript");
-    insta_assert_contains(&pack.text, "Evidence");
+    insta_assert_contains(&pack.text, "TypeScript: loses single-binary distribution");
+    insta_assert_contains(&pack.text, "Hook startup 380ms node, 12ms rust");
+    insta_assert_contains(&pack.text, "Migration was NOT complete; reverted finding");
+    insta_assert_contains(&pack.text, "Migration completed for real after fix");
+    insta_assert_contains(&pack.text, "Replaces: ");
 
-    // The superseded TS decision must NOT appear under "Active decisions".
-    let active_section_start = pack.text.find("## Active decisions").unwrap();
-    let active_section_end = pack.text[active_section_start..]
-        .find("\n## ")
-        .map(|i| active_section_start + i)
-        .unwrap_or(pack.text.len());
-    let active_section = &pack.text[active_section_start..active_section_end];
+    // The superseded decision stays in the history; the corrected finding
+    // drops out of it.
+    insta_assert_contains(&pack.text, "Adopt TypeScript");
     assert!(
-        !active_section.contains("Adopt TypeScript"),
-        "superseded TS decision must NOT appear under Active decisions:\n{active_section}"
+        !pack.text.contains("Migration looks complete (was wrong)"),
+        "corrected finding must not appear:\n{}",
+        pack.text
     );
 
     assert_eq!(pack.metadata.source_event_count, 12);
@@ -130,16 +126,12 @@ fn fixture_b_full_pack_with_supersede_and_correction() {
     );
     assert_eq!(
         section_order(&pack.text),
-        [
-            "Lifecycle",
-            "Active decisions",
-            "Rejected",
-            "Evidence",
-            "Recent events"
-        ],
+        ["History", "More"],
         "{}",
         pack.text
     );
+    // Without `open` and the corrected finding: 11 events, 10 kept.
+    assert_eq!(pack.text.matches("\n### ").count(), 10, "{}", pack.text);
 }
 
 /// The pack's `## ` section headings in order, without a `(count)` suffix.

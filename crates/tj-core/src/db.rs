@@ -90,12 +90,26 @@ CREATE TABLE index_state (
 );
 "#;
 
+/// What the brief needs and the indexed columns do not carry: each event's
+/// `meta` (the passport, a checkpoint's `next`), `refs` and `supersedes`, and
+/// whether a cached pack was squeezed to fit its budget.
+const MIGRATION_002: &str = r#"
+ALTER TABLE events_index ADD COLUMN detail TEXT;
+ALTER TABLE task_pack_cache ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// All schema migrations in version order. Append new entries here; never
 /// edit a published migration's `sql` — write a new one instead.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: MIGRATION_001,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: MIGRATION_001,
+    },
+    Migration {
+        version: 2,
+        sql: MIGRATION_002,
+    },
+];
 
 fn apply_migrations(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
@@ -413,8 +427,9 @@ pub fn task_kind(conn: &Connection, task_id: &str) -> anyhow::Result<Option<Task
 
 /// Move a task into the line `parent_id`, or out of its line with `None`.
 /// Writes only `tasks.parent_id`; the caller validates the line. The pack
-/// cache of the old and the new line is dropped, because their Subtasks
-/// roll-up changed.
+/// cache of the old and the new line is dropped, because their task list
+/// changed, and so is the task's own: its brief names its line and shows the
+/// line's decisions.
 pub fn set_task_parent(
     conn: &Connection,
     task_id: &str,
@@ -427,10 +442,15 @@ pub fn set_task_parent(
     )
     .with_context(|| format!("set parent for {task_id}"))?;
 
-    for line in old_parent.as_deref().into_iter().chain(parent_id) {
+    for id in old_parent
+        .as_deref()
+        .into_iter()
+        .chain(parent_id)
+        .chain(Some(task_id))
+    {
         conn.execute(
             "DELETE FROM task_pack_cache WHERE task_id = ?1",
-            rusqlite::params![line],
+            rusqlite::params![id],
         )?;
     }
     Ok(())
@@ -855,13 +875,19 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
         .as_str()
         .unwrap()
         .to_string();
+    let detail = serde_json::json!({
+        "meta": event.meta,
+        "refs": event.refs,
+        "supersedes": event.supersedes,
+    })
+    .to_string();
     conn.execute(
-        "INSERT OR REPLACE INTO events_index(event_id, task_id, type, timestamp, confidence, artifacts, session_id, author)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT OR REPLACE INTO events_index(event_id, task_id, type, timestamp, confidence, artifacts, session_id, author, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             event.event_id, event.task_id, type_str,
             event.timestamp, event.confidence, artifacts_json, session_id,
-            author_str
+            author_str, detail
         ],
     )?;
     // search_fts has no PK; replacing by the event's own rowid keeps it
@@ -899,6 +925,17 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
                 "UPDATE decisions SET status='superseded', superseded_by=?1 WHERE decision_id=?2",
                 rusqlite::params![event.event_id, target],
             )?;
+            // The target may be a line's decision, shown in its tasks' briefs.
+            let target_task: Option<String> = conn
+                .query_row(
+                    "SELECT task_id FROM decisions WHERE decision_id=?1",
+                    rusqlite::params![target],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(t) = target_task.filter(|t| *t != event.task_id) {
+                invalidate_pack_cascade(conn, &t)?;
+            }
         }
     }
 
@@ -1121,10 +1158,13 @@ pub fn count_open_children(conn: &Connection, task_id: &str) -> anyhow::Result<u
     Ok(n as usize)
 }
 
-/// Clear the pack cache for a task and its parent (roll-up depends on both).
+/// Clear the pack cache for a task, its parent (the line's task list depends
+/// on it) and, when the task is a line, every task in it (their briefs show
+/// the line's decisions and title).
 pub fn invalidate_pack_cascade(conn: &Connection, task_id: &str) -> anyhow::Result<()> {
     conn.execute(
-        "DELETE FROM task_pack_cache WHERE task_id = ?1",
+        "DELETE FROM task_pack_cache WHERE task_id = ?1
+         OR task_id IN (SELECT task_id FROM tasks WHERE parent_id = ?1)",
         rusqlite::params![task_id],
     )?;
     if let Some(parent) = parent_of(conn, task_id)? {
@@ -1449,6 +1489,18 @@ mod tests {
                 "session_id",
                 "corrected_by",
                 "author",
+                "detail",
+            ]
+        );
+        assert_eq!(
+            columns("task_pack_cache"),
+            [
+                "task_id",
+                "mode",
+                "text",
+                "generated_at",
+                "source_event_count",
+                "truncated",
             ]
         );
         assert_eq!(

@@ -160,7 +160,7 @@ the next 0.31 command notices and re-indexes once, so no module is lost.
 task-journal create "Test task" --goal "Check the install"
 # → tj-xxxxxxxxxx
 task-journal event tj-xxxxxxxxxx --type decision --text "Adopt my plan"
-task-journal pack tj-xxxxxxxxxx --mode full
+task-journal brief tj-xxxxxxxxxx --mode full
 task-journal doctor
 ```
 
@@ -209,4 +209,4 @@ journal: `rm -rf <data-dir>`.
 | Codex says an MCP call "requires approval" | Add `default_tools_approval_mode = "approve"` to the server's block in `~/.codex/config.toml`. |
 | `pending/` keeps growing | Auto-capture's classifier is failing; `task-journal pending list` shows the last error, `task-journal pending retry` retries. |
 | A pack says "task not found" | The id is wrong or from another project; `task-journal search ""` lists this project's tasks. |
-| A pack looks cut | Packs are capped at 2 KB (compact) and 32 KB (full); `task_pack` reports `truncated`. |
+| A pack looks cut | A brief is capped at 12,000 characters and a full pack at 32 KB; `task_pack` reports `truncated`. |

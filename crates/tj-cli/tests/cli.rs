@@ -78,6 +78,42 @@ fn pack_command_prints_markdown_for_existing_task() {
 }
 
 #[test]
+fn brief_command_prints_the_brief_and_pack_is_its_alias() {
+    let dir = assert_fs::TempDir::new().unwrap();
+    let task_id = String::from_utf8(
+        Command::cargo_bin("task-journal")
+            .unwrap()
+            .env("XDG_DATA_HOME", dir.path())
+            .args(["create", "Brief me"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    let tj = |args: &[&str]| {
+        Command::cargo_bin("task-journal")
+            .unwrap()
+            .env("XDG_DATA_HOME", dir.path())
+            .args(args)
+            .assert()
+    };
+
+    tj(&["brief", &task_id])
+        .success()
+        .stdout(contains("# Brief me").and(contains("## More")));
+    tj(&["pack", &task_id])
+        .success()
+        .stdout(contains("# Brief me"));
+    tj(&["brief", &task_id, "--mode", "compact"]).success();
+    tj(&["brief", &task_id, "--mode", "full"]).success();
+    tj(&["brief", &task_id, "--mode", "huge"]).failure();
+}
+
+#[test]
 fn event_command_appends_decision_visible_in_pack() {
     let dir = assert_fs::TempDir::new().unwrap();
     let task_id = String::from_utf8(
@@ -1127,7 +1163,7 @@ fn event_correct_links_to_corrected_event() {
         .args(["pack", &task_id, "--mode", "full"])
         .assert()
         .success()
-        .stdout(contains("Migration was NOT done").and(contains("[correction]")));
+        .stdout(contains("Migration was NOT done").and(contains(" correction ")));
 }
 #[test]
 fn create_with_goal_renders_in_pack() {
@@ -1566,58 +1602,6 @@ fn reopen_command_flips_status_back_to_open() {
         .stdout(contains("[status: open]"));
 }
 
-#[test]
-fn pack_renders_artifacts_block_from_event_text() {
-    // v0.5.0 Phase B: artifacts (commits, PRs, issues) auto-extracted
-    // from event text appear in pack as **Artifacts** block.
-    let dir = assert_fs::TempDir::new().unwrap();
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .args(["create", "FIN-868 host"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "decision",
-            "--why",
-            "because",
-            "--decided-by",
-            "user",
-            "--text",
-            "fixed in abc1234 — see https://github.com/Digital-Threads/Task-Journal/pull/42 — references FIN-868",
-        ])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &task_id, "--mode", "full"])
-        .assert()
-        .success()
-        .stdout(contains("**Artifacts**:"))
-        .stdout(contains("commits: abc1234"))
-        .stdout(contains(
-            "PRs: https://github.com/Digital-Threads/Task-Journal/pull/42",
-        ))
-        .stdout(contains("issues: FIN-868"));
-}
-
 // ---------------------------------------------------------------------------
 // v0.10.3 — search/pack quality fixes (user feedback)
 // ---------------------------------------------------------------------------
@@ -1905,10 +1889,8 @@ fn search_filters_by_event_type() {
 
 #[test]
 fn pack_full_keeps_newest_decision_when_budget_tight() {
-    // B3: the user's complaint was that the LATEST (most-important)
-    // decision was the one cut by FULL_BUDGET. Render order is now
-    // newest-first, so a small pack truncated at the end keeps the
-    // newest decision on top.
+    // The newest decision is the one an agent needs most. Over the budget the
+    // old entries shrink to one line first, so the final one stays whole.
     let dir = assert_fs::TempDir::new().unwrap();
     let workdir = dir.path().join("proj");
     std::fs::create_dir_all(&workdir).unwrap();
@@ -1929,9 +1911,14 @@ fn pack_full_keeps_newest_decision_when_budget_tight() {
     .trim()
     .to_string();
 
-    // Append decisions oldest → newest. The LAST one must be the one
-    // that survives truncation.
-    for i in 0..3 {
+    // Twelve 4000-byte decisions overflow the 32 KiB full pack; the last one
+    // carries the marker.
+    for i in 0..12 {
+        let text = if i == 11 {
+            "FINAL_SUMMARY_MARKER_v0_10_3".to_string()
+        } else {
+            format!("decision number {i} {}", "lorem ".repeat(650))
+        };
         Command::cargo_bin("task-journal")
             .unwrap()
             .env("XDG_DATA_HOME", dir.path())
@@ -1946,29 +1933,11 @@ fn pack_full_keeps_newest_decision_when_budget_tight() {
                 "--decided-by",
                 "user",
                 "--text",
-                &format!("decision number {i}"),
+                &text,
             ])
             .assert()
             .success();
     }
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&workdir)
-        .args([
-            "event",
-            &task_id,
-            "--type",
-            "decision",
-            "--why",
-            "because",
-            "--decided-by",
-            "user",
-            "--text",
-            "FINAL_SUMMARY_MARKER_v0_10_3",
-        ])
-        .assert()
-        .success();
 
     let pack = Command::cargo_bin("task-journal")
         .unwrap()
@@ -1979,18 +1948,14 @@ fn pack_full_keeps_newest_decision_when_budget_tight() {
         .unwrap();
     assert!(pack.status.success(), "pack must succeed");
     let body = String::from_utf8_lossy(&pack.stdout);
-    let idx_final = body.find("FINAL_SUMMARY_MARKER_v0_10_3");
-    let idx_zero = body.find("decision number 0");
+
+    assert!(body.contains("FINAL_SUMMARY_MARKER_v0_10_3"), "{body}");
+    assert!(body.len() <= 32 * 1024, "{} bytes", body.len());
     assert!(
-        idx_final.is_some(),
-        "newest decision must appear in pack output"
+        body.lines()
+            .any(|l| l.starts_with("- ") && l.contains("decision number 0")),
+        "the oldest entry shrinks to a line"
     );
-    if let (Some(a), Some(b)) = (idx_final, idx_zero) {
-        assert!(
-            a < b,
-            "newest decision must render BEFORE the oldest one (newest-first ordering)"
-        );
-    }
 }
 
 /// Read the single events JSONL file under <xdg>/task-journal/events.
@@ -2157,7 +2122,7 @@ fn list_tree_shows_lines_with_their_tasks_then_the_rest() {
 }
 
 #[test]
-fn close_harvests_git_commit_and_branch_into_pack() {
+fn close_harvests_git_commit_and_branch_into_the_log() {
     use std::process::Command as PCommand;
     let dir = assert_fs::TempDir::new().unwrap();
     let proj = dir.path().join("repo");
@@ -2204,16 +2169,12 @@ fn close_harvests_git_commit_and_branch_into_pack() {
         .assert()
         .success();
 
-    // The pack's Artifacts carries the branch (deterministic git harvest).
+    // The close event carries the branch (deterministic git harvest).
     // gh may be absent/unauthed in CI, so we don't assert the PR url.
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .current_dir(&proj)
-        .args(["pack", &task_id, "--mode", "full"])
-        .assert()
-        .success()
-        .stdout(contains("feat/harvest-me"));
+    assert!(
+        read_events_jsonl(dir.path()).contains("feat/harvest-me"),
+        "close must record the branch"
+    );
 }
 
 #[test]

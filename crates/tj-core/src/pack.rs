@@ -1,10 +1,20 @@
-//! Pack assembler: turns events + derived state into compact resume Markdown.
+//! Pack assembler: turns the events and derived state of one task into the
+//! brief an agent reads when it attaches to the task.
+//!
+//! The brief has six sections, in this order: the task, where we are (its
+//! latest checkpoint), the decisions of its line, its history, the tasks of
+//! the line (for a line) and a pointer to more.
 
-use serde::Serialize;
+use crate::db::TaskKind;
+use crate::event::Refs;
+use crate::passport::{self, DecidedBy};
+use anyhow::Context;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PackMode {
-    Compact,
+    Brief,
     Full,
 }
 
@@ -25,271 +35,292 @@ pub struct PackMetadata {
     pub truncated: bool,
 }
 
-use anyhow::Context;
-use rusqlite::Connection;
-use std::collections::HashSet;
+/// Size limit of a brief, in characters.
+pub const BRIEF_BUDGET: usize = 12_000;
+/// Size limit of a full pack, in bytes.
+pub const FULL_BUDGET: usize = 32 * 1024;
 
-fn render_recent_events(conn: &Connection, task_id: &str, limit: usize) -> anyhow::Result<String> {
-    let mut out = format!("## Recent events (last {limit})\n");
-    let mut stmt = conn.prepare(
-        "SELECT ei.timestamp, ei.type, sf.text FROM events_index ei
-         LEFT JOIN search_fts sf ON sf.event_id = ei.event_id
-         WHERE ei.task_id=?1 AND ei.corrected_by IS NULL
-         ORDER BY ei.timestamp DESC LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![task_id, limit as i64], |r| {
-        let ts: String = r.get(0)?;
-        let ty: String = r.get(1)?;
-        let txt: Option<String> = r.get(2)?;
-        Ok((ts, ty, txt.unwrap_or_default()))
-    })?;
-    for row in rows {
-        let (ts, ty, txt) = row?;
-        let one_line = txt
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect::<String>();
-        out.push_str(&format!("- {ts} [{ty}] {one_line}\n"));
-    }
-    out.push('\n');
-    Ok(out)
-}
+/// History entries a brief keeps in full; older ones shrink to one line.
+const FULL_ENTRIES: usize = 15;
+/// Characters of an entry's text on its one-line form.
+const ONE_LINE_CHARS: usize = 120;
+const TRUNC_MARKER: &str = "\n_(truncated)_";
+const MORE: &str =
+    "task_pack(task_id, mode=\"full\") for everything; task_search(query) to find other tasks.";
 
-fn render_evidence(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
-    let mut out = String::from("## Evidence\n");
-    // v0.10.3: newest evidence first (ULID DESC). Matches the
-    // decision-ordering fix so truncation prefers older rows.
-    let mut stmt = conn.prepare(
-        "SELECT e.text, e.strength FROM evidence e
-         JOIN events_index ei ON ei.event_id = e.evidence_id
-         WHERE e.task_id=?1 AND ei.corrected_by IS NULL
-         ORDER BY e.evidence_id DESC",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![task_id], |r| {
-        let t: String = r.get(0)?;
-        let s: String = r.get(1)?;
-        Ok((t, s))
-    })?;
-    let mut count = 0;
-    let mut seen: HashSet<String> = HashSet::new();
-    for row in rows {
-        let (t, s) = row?;
-        // Same repeat filter as Active decisions and Rejected.
-        if !seen.insert(t.trim().to_string()) {
-            continue;
+impl std::str::FromStr for PackMode {
+    type Err = String;
+
+    /// `compact` is the old name of `brief`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "brief" | "compact" => Ok(Self::Brief),
+            "full" => Ok(Self::Full),
+            other => Err(format!("unknown mode `{other}` (expected: brief | full)")),
         }
-        out.push_str(&format!("- {t} ({s})\n"));
-        count += 1;
     }
-    if count == 0 {
-        out.push_str("- (none)\n");
+}
+
+impl PackMode {
+    fn name(self) -> &'static str {
+        match self {
+            PackMode::Brief => "brief",
+            PackMode::Full => "full",
+        }
     }
-    out.push('\n');
-    Ok(out)
+
+    /// The unit the budget counts in: characters for a brief, bytes for full.
+    fn size(self, text: &str) -> usize {
+        match self {
+            PackMode::Brief => text.chars().count(),
+            PackMode::Full => text.len(),
+        }
+    }
+
+    fn budget(self) -> usize {
+        match self {
+            PackMode::Brief => BRIEF_BUDGET,
+            PackMode::Full => FULL_BUDGET,
+        }
+    }
+
+    /// Cut `text` so that, with `TRUNC_MARKER` appended, it is at most `limit`
+    /// in this mode's unit.
+    fn cut(self, text: &mut String, limit: usize) {
+        let keep = limit.saturating_sub(self.size(TRUNC_MARKER));
+        let byte_limit = match self {
+            PackMode::Brief => text.char_indices().nth(keep).map_or(text.len(), |(i, _)| i),
+            PackMode::Full => keep,
+        };
+        truncate_to_budget(text, byte_limit, TRUNC_MARKER);
+    }
 }
 
-/// A decision or rejection as the pack lists it.
-pub struct Choice {
-    pub text: String,
-    /// A decision's `meta.alternatives` JSON; always `None` for a rejection.
-    pub alternatives: Option<String>,
+/// What the index does not hold in columns: the event's `meta`, `refs` and
+/// `supersedes`, stored as one JSON object in `events_index.detail`.
+#[derive(Default, Deserialize)]
+struct Detail {
+    #[serde(default)]
+    meta: serde_json::Value,
+    #[serde(default)]
+    refs: Refs,
+    #[serde(default)]
+    supersedes: Option<String>,
 }
 
-/// Keep the first of each text, so a section reads as crisp choices, not
-/// repeated essays.
-fn dedupe(choices: impl IntoIterator<Item = Choice>) -> Vec<Choice> {
-    let mut seen: HashSet<String> = HashSet::new();
-    choices
-        .into_iter()
-        .filter(|c| seen.insert(c.text.trim().to_string()))
-        .collect()
+fn parse_detail(raw: Option<String>) -> Detail {
+    raw.and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default()
 }
 
-/// The pack's Active decisions, newest first: neither superseded nor
-/// corrected. export-pr lists the same ones.
-pub fn active_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Choice>> {
-    // v0.10.3: newest decision first. `decision_id` is a ULID so DESC
-    // gives reverse-chronological order. The summary/final-decision
-    // event the agent records just before close is now the FIRST line
-    // of this section, surviving end-of-pack truncation.
+/// One History entry, rendered both ways; the budget picks which one is used.
+struct Entry {
+    full: String,
+    line: String,
+}
+
+/// The passport lines of an event, the ones it has.
+fn passport_lines(detail: &Detail) -> String {
+    let p = passport::read(&detail.meta);
+    let mut out = String::new();
+
+    if let Some(why) = &p.why {
+        out.push_str(&format!("Why: {why}\n"));
+    }
+    if let Some(by) = p.decided_by {
+        out.push_str(&format!("Decided by: {}\n", decided_by_name(by)));
+    }
+    for alt in p.alternatives.iter().filter(|a| !a.chosen) {
+        out.push_str(&format!("Rejected: {}{}\n", alt.option, rationale(alt)));
+    }
+    for alt in p
+        .alternatives
+        .iter()
+        .filter(|a| a.chosen && !a.rationale.trim().is_empty())
+    {
+        out.push_str(&format!("Chose: {}{}\n", alt.option, rationale(alt)));
+    }
+    if let Some(from) = &p.grew_from {
+        out.push_str(&format!("Grew from: {from}\n"));
+    }
+
+    let refs = detail
+        .refs
+        .commits
+        .iter()
+        .chain(&detail.refs.prs)
+        .chain(&detail.refs.files)
+        .cloned()
+        .collect::<Vec<_>>();
+    if !refs.is_empty() {
+        out.push_str(&format!("Refs: {}\n", refs.join(", ")));
+    }
+    if let Some(id) = &detail.supersedes {
+        out.push_str(&format!("Replaces: {id}\n"));
+    }
+    if let Some(src) = &p.source {
+        out.push_str(&format!(
+            "Source: {} {}–{}\n",
+            src.session_id, src.from, src.to
+        ));
+    }
+
+    out
+}
+
+fn rationale(alt: &passport::Alternative) -> String {
+    if alt.rationale.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", alt.rationale)
+    }
+}
+
+fn decided_by_name(by: DecidedBy) -> &'static str {
+    match by {
+        DecidedBy::User => "user",
+        DecidedBy::Agent => "agent",
+        DecidedBy::Together => "together",
+    }
+}
+
+/// The task's own events by time, without `open`, and without the ones a
+/// correction retired.
+fn history(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Entry>> {
     let mut stmt = conn.prepare(
-        "SELECT d.text, d.alternatives FROM decisions d
-         JOIN events_index ei ON ei.event_id = d.decision_id
-         WHERE d.task_id=?1 AND d.status='active' AND ei.corrected_by IS NULL
-         ORDER BY d.decision_id DESC",
+        "SELECT event_id, timestamp, type, detail FROM events_index
+         WHERE task_id=?1 AND type NOT IN ('open','amend') AND corrected_by IS NULL
+         ORDER BY timestamp ASC, event_id ASC",
     )?;
     let rows = stmt
         .query_map(rusqlite::params![task_id], |r| {
-            Ok(Choice {
-                text: r.get(0)?,
-                alternatives: r.get(1)?,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(dedupe(rows))
-}
 
-/// The pack's Rejected list, newest first, without corrected rejections.
-/// export-pr lists the same ones.
-pub fn rejections(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Choice>> {
-    // v0.10.3: newest-first so end-of-pack truncation drops the
-    // OLDEST rejections, not the latest decision the agent recorded.
-    let mut id_stmt = conn.prepare(
-        "SELECT event_id FROM events_index
-         WHERE task_id=?1 AND type='rejection' AND corrected_by IS NULL
-         ORDER BY timestamp DESC",
-    )?;
-    let mut text_stmt = conn.prepare("SELECT text FROM search_fts WHERE event_id=?1 LIMIT 1")?;
-    let event_ids: Vec<String> = id_stmt
-        .query_map(rusqlite::params![task_id], |r| r.get(0))?
-        .collect::<Result<_, _>>()?;
-    let mut rows = Vec::new();
-    for eid in event_ids {
-        rows.push(Choice {
-            text: text_stmt.query_row(rusqlite::params![eid], |r| r.get(0))?,
-            alternatives: None,
+    let mut entries = Vec::with_capacity(rows.len());
+    for (id, ts, ty, detail) in rows {
+        let text = event_text(conn, &id)?;
+        let one_line = text
+            .replace('\n', " ")
+            .chars()
+            .take(ONE_LINE_CHARS)
+            .collect::<String>();
+
+        entries.push(Entry {
+            full: format!(
+                "\n### {ts} {ty} {id}\n{text}\n{}",
+                passport_lines(&parse_detail(detail))
+            ),
+            line: format!("- {ts} {ty} {id}: {one_line}\n"),
         });
     }
-    Ok(dedupe(rows))
+
+    Ok(entries)
 }
 
-fn render_rejected(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
-    let mut out = String::from("## Rejected\n");
-    let rejected = rejections(conn, task_id)?;
-    for r in &rejected {
-        out.push_str(&format!("- {}\n", r.text));
+fn event_text(conn: &Connection, event_id: &str) -> anyhow::Result<String> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT text FROM search_fts WHERE rowid=?1",
+            rusqlite::params![crate::db::fts_rowid(event_id)],
+            |r| r.get(0),
+        )
+        .ok();
+
+    Ok(text.unwrap_or_default())
+}
+
+/// Section 2: where the task's own latest checkpoint stopped, and the next step.
+fn render_where_we_are(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+    let latest: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT event_id, detail FROM events_index
+             WHERE task_id=?1 AND type='checkpoint' AND corrected_by IS NULL
+             ORDER BY timestamp DESC, event_id DESC LIMIT 1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((id, detail)) = latest else {
+        return Ok(String::new());
+    };
+
+    let mut out = format!("\n## Where we are\n{}\n", event_text(conn, &id)?);
+    let next = parse_detail(detail)
+        .meta
+        .get("next")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    if let Some(next) = next {
+        out.push_str(&format!("Next: {next}\n"));
     }
-    if rejected.is_empty() {
-        out.push_str("- (none)\n");
-    }
-    out.push('\n');
+
     Ok(out)
 }
 
-fn render_active_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
-    let mut out = String::from("## Active decisions\n");
-    let decisions = active_decisions(conn, task_id)?;
-    for d in &decisions {
-        out.push_str(&format!("- {}\n", d.text));
-        // v0.12.0: structured alternatives render under the decision so the
-        // pack shows "considered A/B/C, chose X" without reconstructing it
-        // from the hypothesis+rejection chain.
-        if let Some(block) = render_alternatives(d.alternatives.as_deref()) {
-            out.push_str(&block);
-        }
-    }
-    if decisions.is_empty() {
-        out.push_str("- (none)\n");
-    }
-    out.push('\n');
-    Ok(out)
-}
+/// Section 3: the decisions of the task's line that still stand.
+fn render_line_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+    let Some((line_id, _)) = crate::lines::line_of(conn, task_id)? else {
+        return Ok(String::new());
+    };
 
-/// Render a decision's `meta.alternatives` JSON as indented bullet lines.
-/// Returns `None` when absent or malformed (the decision still renders
-/// without the block — a bad alternatives payload never hides the choice).
-/// Each entry is `{option, chosen?, rationale?}`; the chosen option is
-/// marked so the final choice is unambiguous.
-fn render_alternatives(raw: Option<&str>) -> Option<String> {
-    let raw = raw?;
-    let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let arr = parsed.as_array()?;
-    let mut block = String::from("  - considered:\n");
-    let header_len = block.len();
-    for entry in arr {
-        // Skip only the entry without an option, not the whole block.
-        let Some(option) = entry.get("option").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let chosen = entry
-            .get("chosen")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let marker = if chosen { "✓ chose" } else { "✗" };
-        let rationale = entry.get("rationale").and_then(|v| v.as_str());
-        match rationale {
-            Some(r) => block.push_str(&format!("    - {marker} {option} — {r}\n")),
-            None => block.push_str(&format!("    - {marker} {option}\n")),
-        }
-    }
-
-    (block.len() > header_len).then_some(block)
-}
-
-fn render_lifecycle(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
-    let mut out = String::from("## Lifecycle\n");
     let mut stmt = conn.prepare(
-        "SELECT timestamp, type FROM events_index
-         WHERE task_id=?1 AND type IN ('open','close','reopen','supersede','redirect')
-         ORDER BY timestamp ASC",
+        "SELECT d.decision_id, d.text, ei.detail FROM decisions d
+         JOIN events_index ei ON ei.event_id = d.decision_id
+         WHERE d.task_id=?1 AND d.status='active' AND ei.corrected_by IS NULL
+         ORDER BY d.decision_id ASC",
     )?;
-    let rows = stmt.query_map(rusqlite::params![task_id], |r| {
-        let ts: String = r.get(0)?;
-        let ty: String = r.get(1)?;
-        Ok((ts, ty))
-    })?;
-    let mut count = 0;
-    for row in rows {
-        let (ts, ty) = row?;
-        let verb = match ty.as_str() {
-            "open" => "opened",
-            "close" => "closed",
-            "reopen" => "reopened",
-            "supersede" => "superseded",
-            "redirect" => "redirected",
-            _ => &ty,
-        };
-        out.push_str(&format!("- {ts} {verb}\n"));
-        count += 1;
+    let rows = stmt
+        .query_map(rusqlite::params![line_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(String::new());
     }
-    if count == 0 {
-        out.push_str("- (none)\n");
+
+    let mut out = String::from("\n## Line decisions\n");
+    for (id, text, detail) in rows {
+        let by = passport::read(&parse_detail(detail).meta)
+            .decided_by
+            .map(|by| format!(" ({})", decided_by_name(by)))
+            .unwrap_or_default();
+        out.push_str(&format!("- {id} {text}{by}\n"));
     }
-    out.push('\n');
+
     Ok(out)
 }
 
-/// Truncate `text` to at most `budget` bytes, cutting at a UTF-8 char
-/// boundary and preferring the last newline within the kept prefix, then
-/// append `marker`. Char-boundary-safe: a raw `text[..budget]` byte slice
-/// panics when `budget` lands inside a multibyte char (Cyrillic/CJK/emoji).
-/// Render a compact one-level roll-up of a task's direct children, or None
-/// when it has no children. Each child: status, id, title. Bounded.
-fn render_subtasks(conn: &Connection, task_id: &str) -> anyhow::Result<Option<String>> {
+/// Section 5: the tasks of a line.
+fn render_line_tasks(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
+    if crate::db::task_kind(conn, task_id)? != Some(TaskKind::Line) {
+        return Ok(String::new());
+    }
     let kids = crate::db::children_of(conn, task_id)?;
     if kids.is_empty() {
-        return Ok(None);
+        return Ok(String::new());
     }
-    let mut s = format!("\n## Subtasks ({})\n", kids.len());
+
+    let mut out = String::from("\n## Tasks in this line\n");
     for k in &kids {
-        s.push_str(&format!("- [{}] {} — {}\n", k.status, k.task_id, k.title));
+        out.push_str(&format!("- [{}] {} — {}\n", k.status, k.task_id, k.title));
     }
-    Ok(Some(s))
+
+    Ok(out)
 }
 
-fn truncate_to_budget(text: &mut String, budget: usize, marker: &str) {
-    if text.len() <= budget {
-        return;
-    }
-    let mut end = budget;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let cutoff = text[..end].rfind('\n').unwrap_or(end);
-    text.truncate(cutoff);
-    text.push_str(marker);
-}
-
-pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Result<TaskPack> {
-    let mode_str = match mode {
-        PackMode::Compact => "compact",
-        PackMode::Full => "full",
-    };
-    let generated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-
+/// Section 1: the task, its goal, its line and, when closed, its outcome.
+fn render_header(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
     let (title, status, goal, outcome, outcome_tag): (
         String,
         String,
@@ -304,101 +335,183 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
         )
         .with_context(|| format!("task not found: {task_id}"))?;
 
-    let mut text = format!("# {title}  [status: {status}]\n\n");
-
-    // v0.4.0 task-as-goal block. Goal renders even when empty so the
-    // shape is consistent and the absence is visible. Outcome only
-    // when closed (avoids "(open)" noise on every active task).
-    let goal_str = goal.as_deref().unwrap_or("(not set)");
-    text.push_str(&format!("**Goal**: {goal_str}\n"));
+    let mut out = format!("# {title}  [status: {status}]\n\n");
+    out.push_str(&format!(
+        "**Goal**: {}\n",
+        goal.as_deref().unwrap_or("(not set)")
+    ));
+    if let Some((line_id, line_title)) = crate::lines::line_of(conn, task_id)? {
+        out.push_str(&format!("**Line**: {line_id} — {line_title}\n"));
+    }
     if status == "closed" {
-        let outcome_str = outcome.as_deref().unwrap_or("(not recorded)");
         let tag = outcome_tag
             .as_deref()
             .map(|t| format!(" [{t}]"))
             .unwrap_or_default();
-        text.push_str(&format!("**Outcome**{tag}: {outcome_str}\n"));
+        out.push_str(&format!(
+            "**Outcome**{tag}: {}\n",
+            outcome.as_deref().unwrap_or("(not recorded)")
+        ));
     }
 
-    // v0.5.0 Phase B: artifacts auto-extracted from event text. Render
-    // only categories that have entries — empty groups are noise on a
-    // 30-event task. Order is stable so packs diff cleanly.
-    let arts = crate::db::task_artifacts(conn, task_id)?;
-    if !arts.is_empty() {
-        text.push_str("**Artifacts**:\n");
-        if !arts.commit_hashes.is_empty() {
-            text.push_str(&format!("- commits: {}\n", arts.commit_hashes.join(", ")));
-        }
-        if !arts.pr_urls.is_empty() {
-            text.push_str(&format!("- PRs: {}\n", arts.pr_urls.join(", ")));
-        }
-        if !arts.linked_issues.is_empty() {
-            text.push_str(&format!("- issues: {}\n", arts.linked_issues.join(", ")));
-        }
-        if !arts.files.is_empty() {
-            text.push_str(&format!("- files: {}\n", arts.files.join(", ")));
-        }
-        if !arts.branch_names.is_empty() {
-            text.push_str(&format!("- branches: {}\n", arts.branch_names.join(", ")));
-        }
-        if !arts.links.is_empty() {
-            // Clickable, typed links for the task card: "[label](url) (kind)".
-            let rendered = arts
-                .links
-                .iter()
-                .map(|l| format!("[{}]({}) ({})", l.label, l.url, l.kind))
-                .collect::<Vec<_>>()
-                .join(", ");
-            text.push_str(&format!("- links: {rendered}\n"));
+    Ok(out)
+}
+
+/// Truncate `text` to at most `budget` bytes, cutting at a UTF-8 char
+/// boundary and preferring the last newline within the kept prefix, then
+/// append `marker`. Char-boundary-safe: a raw `text[..budget]` byte slice
+/// panics when `budget` lands inside a multibyte char (Cyrillic/CJK/emoji).
+fn truncate_to_budget(text: &mut String, budget: usize, marker: &str) {
+    if text.len() <= budget {
+        return;
+    }
+    let mut end = budget;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cutoff = text[..end].rfind('\n').unwrap_or(end);
+    text.truncate(cutoff);
+    text.push_str(marker);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Full,
+    Line,
+    Dropped,
+}
+
+/// Put the sections together within the mode's budget. Over it, full History
+/// entries shrink to one line, oldest first; then the oldest one-liners go;
+/// then the newest entry is cut. The newest entry is the last to shrink: it
+/// is where the work stands. Returns the text and whether anything shrank.
+fn fit(mode: PackMode, head: &str, entries: &[Entry], tail: &str) -> (String, bool) {
+    let budget = mode.budget();
+    let history_head = if entries.is_empty() {
+        ""
+    } else {
+        "\n## History\n"
+    };
+    let first_full = match mode {
+        PackMode::Brief => entries.len().saturating_sub(FULL_ENTRIES),
+        PackMode::Full => 0,
+    };
+    let mut shapes = (0..entries.len())
+        .map(|i| {
+            if i < first_full {
+                Shape::Line
+            } else {
+                Shape::Full
+            }
+        })
+        .collect::<Vec<_>>();
+
+    // Sizes add up, so the steps below adjust a running total instead of
+    // rendering again.
+    let size_of = |i: usize, shape: Shape| match shape {
+        Shape::Full => mode.size(&entries[i].full),
+        Shape::Line => mode.size(&entries[i].line),
+        Shape::Dropped => 0,
+    };
+    let mut total = mode.size(head) + mode.size(history_head) + mode.size(tail);
+    for (i, shape) in shapes.iter().enumerate() {
+        total += size_of(i, *shape);
+    }
+    let mut shrank = total > budget;
+    let spare = entries.len().saturating_sub(1);
+
+    for (from, to) in [(Shape::Full, Shape::Line), (Shape::Line, Shape::Dropped)] {
+        for (i, shape) in shapes.iter_mut().enumerate().take(spare) {
+            if total <= budget {
+                break;
+            }
+            if *shape == from {
+                total = total - size_of(i, from) + size_of(i, to);
+                *shape = to;
+            }
         }
     }
-    text.push('\n');
 
-    // Read-through cache of the body. It changes only with this task's own
-    // events (or a child's), and index_event clears it then.
-    let cached: Option<(String, i64)> = conn
+    // Still over: only the newest entry is left to give. It is cut here and
+    // swapped in below.
+    let mut newest = entries.last().map(|e| e.full.clone());
+    if total > budget {
+        if let Some(cut) = newest.as_mut() {
+            let limit = mode.size(cut).saturating_sub(total - budget);
+            mode.cut(cut, limit);
+        }
+    }
+
+    let mut text = String::from(head);
+    text.push_str(history_head);
+    for (i, shape) in shapes.iter().enumerate() {
+        match shape {
+            Shape::Full if i + 1 == entries.len() => {
+                text.push_str(newest.as_deref().unwrap_or(""));
+            }
+            Shape::Full => text.push_str(&entries[i].full),
+            Shape::Line => text.push_str(&entries[i].line),
+            Shape::Dropped => {}
+        }
+    }
+    text.push_str(tail);
+
+    // The head or the tail alone can be over the budget (a huge goal, a line
+    // with thousands of tasks): the cap holds regardless.
+    if mode.size(&text) > budget {
+        mode.cut(&mut text, budget);
+        shrank = true;
+    }
+
+    (text, shrank)
+}
+
+pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Result<TaskPack> {
+    let generated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    // Read-through cache. A brief changes with the task's own events, a
+    // child's (the line's task list) and, for a task in a line, the line's;
+    // `db::invalidate_pack_cascade` clears it in each case.
+    let cached: Option<(String, i64, bool)> = conn
         .query_row(
-            "SELECT text, source_event_count FROM task_pack_cache WHERE task_id=?1 AND mode=?2",
-            rusqlite::params![task_id, mode_str],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT text, source_event_count, truncated FROM task_pack_cache
+             WHERE task_id=?1 AND mode=?2",
+            rusqlite::params![task_id, mode.name()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
     let cache_hit = cached.is_some();
-    let (body, event_count) = match cached {
-        Some((body, count)) => (body, count as usize),
+
+    let (text, event_count, truncated) = match cached {
+        Some((text, count, truncated)) => (text, count as usize, truncated),
         None => {
-            let body = render_body(conn, task_id, mode)?;
+            let mut head = render_header(conn, task_id)?;
+            head.push_str(&render_where_we_are(conn, task_id)?);
+            head.push_str(&render_line_decisions(conn, task_id)?);
+            let mut tail = render_line_tasks(conn, task_id)?;
+            tail.push_str(&format!("\n## More\n{MORE}\n"));
+
+            let (text, truncated) = fit(mode, &head, &history(conn, task_id)?, &tail);
             let event_count: usize = conn.query_row(
                 "SELECT COUNT(*) FROM events_index WHERE task_id=?1",
                 rusqlite::params![task_id],
                 |r| r.get::<_, i64>(0).map(|n| n as usize),
             )?;
             conn.execute(
-                "INSERT OR REPLACE INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![task_id, mode_str, body, generated_at, event_count as i64],
+                "INSERT OR REPLACE INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count, truncated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    task_id,
+                    mode.name(),
+                    text,
+                    generated_at,
+                    event_count as i64,
+                    truncated
+                ],
             )?;
-            (body, event_count)
+            (text, event_count, truncated)
         }
     };
-    text.push_str(&body);
-
-    // Token-budget truncation: cap pack size so it always fits an LLM context window.
-    // v0.10.3: full bumped 10K → 24K → 32K. Real tasks accumulate 50-100 events
-    // and the prior cap clipped final-summary decisions even after the
-    // ORDER BY DESC reshuffle. 32K still fits comfortably inside any
-    // modern LLM context budget.
-    const FULL_BUDGET: usize = 32 * 1024;
-    const COMPACT_BUDGET: usize = 2 * 1024;
-    const TRUNC_MARKER: &str = "\n\n_(truncated to fit pack budget)_\n";
-    let budget = match mode {
-        PackMode::Full => FULL_BUDGET,
-        PackMode::Compact => COMPACT_BUDGET,
-    };
-    let truncated = text.len() > budget;
-    if truncated {
-        truncate_to_budget(&mut text, budget, TRUNC_MARKER);
-    }
 
     Ok(TaskPack {
         task_id: task_id.to_string(),
@@ -414,164 +527,511 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     })
 }
 
-/// The cacheable part of a pack: every section built from this task's own
-/// events and its children's, in pack order.
-fn render_body(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Result<String> {
-    let mut text = String::new();
-    if matches!(mode, PackMode::Full) {
-        text.push_str(&render_lifecycle(conn, task_id)?);
-    }
-    text.push_str(&render_active_decisions(conn, task_id)?);
-    if matches!(mode, PackMode::Full) {
-        text.push_str(&render_rejected(conn, task_id)?);
-        text.push_str(&render_evidence(conn, task_id)?);
-    }
-    let recent_limit = match mode {
-        PackMode::Compact => 3,
-        PackMode::Full => 10,
-    };
-    text.push_str(&render_recent_events(conn, task_id, recent_limit)?);
-
-    // One-level roll-up of direct children (parents only). Appended before
-    // truncation so it shares the pack budget. Task 5 busts the parent cache
-    // when a child changes, so the next assemble regenerates fresh.
-    if let Some(subtasks) = render_subtasks(conn, task_id)? {
-        text.push_str(&subtasks);
-    }
-
-    Ok(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::EventType;
 
     #[test]
     fn pack_mode_round_trips_via_serde() {
-        let s = serde_json::to_string(&PackMode::Compact).unwrap();
-        assert_eq!(s, "\"Compact\"");
+        let s = serde_json::to_string(&PackMode::Brief).unwrap();
+        assert_eq!(s, "\"Brief\"");
     }
 
     #[test]
-    fn parent_pack_contains_subtasks_section() {
+    fn pack_mode_parses_brief_full_and_the_old_compact() {
+        assert_eq!("brief".parse::<PackMode>(), Ok(PackMode::Brief));
+        assert_eq!("compact".parse::<PackMode>(), Ok(PackMode::Brief));
+        assert_eq!("full".parse::<PackMode>(), Ok(PackMode::Full));
+        assert!("short".parse::<PackMode>().is_err());
+    }
+
+    /// Upsert + index one event, the way the tests do inline.
+    fn put(conn: &Connection, e: &crate::event::Event) {
+        crate::db::upsert_task_from_event(conn, e, "feedface").unwrap();
+        crate::db::index_event(conn, e).unwrap();
+    }
+
+    fn ev(task: &str, ty: EventType, text: &str) -> crate::event::Event {
+        crate::event::Event::new(
+            task,
+            ty,
+            crate::event::Author::Agent,
+            crate::event::Source::Chat,
+            text.into(),
+        )
+    }
+
+    /// An event `minute` minutes into 2026, so entries sort in the order the
+    /// test writes them.
+    fn ev_at(task: &str, ty: EventType, text: &str, minute: usize) -> crate::event::Event {
+        let mut e = ev(task, ty, text);
+        e.timestamp = format!("2026-01-01T{:02}:{:02}:00.000Z", minute / 60, minute % 60);
+        e
+    }
+
+    fn open_task(conn: &Connection, task: &str, title: &str) {
+        let mut e = ev(task, EventType::Open, "x");
+        e.meta = serde_json::json!({ "title": title });
+        put(conn, &e);
+    }
+
+    fn open_line(conn: &Connection, line: &str, title: &str) {
+        let mut e = ev(line, EventType::Open, "x");
+        e.meta = serde_json::json!({ "title": title, "kind": "line" });
+        put(conn, &e);
+    }
+
+    fn open_in_line(conn: &Connection, task: &str, title: &str, line: &str) {
+        let mut e = ev(task, EventType::Open, "x");
+        e.meta = serde_json::json!({ "title": title, "parent_id": line });
+        put(conn, &e);
+    }
+
+    fn db() -> (tempfile::TempDir, Connection) {
         let d = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
+        (d, conn)
+    }
 
-        // Parent + one child, each with an open event.
-        let mut p = crate::event::Event::new(
-            "p",
-            crate::event::EventType::Open,
-            crate::event::Author::User,
-            crate::event::Source::Cli,
-            "Parent".into(),
-        );
-        p.meta = serde_json::json!({"title": "Parent"});
-        crate::db::upsert_task_from_event(&conn, &p, "ph").unwrap();
-        crate::db::index_event(&conn, &p).unwrap();
+    /// The body of the `## {heading}` section, up to the next `## ` heading.
+    fn section<'a>(text: &'a str, heading: &str) -> &'a str {
+        let start = text
+            .find(&format!("## {heading}"))
+            .unwrap_or_else(|| panic!("no {heading} section in:\n{text}"));
+        let end = text[start + 3..]
+            .find("\n## ")
+            .map_or(text.len(), |i| start + 3 + i);
+        &text[start..end]
+    }
 
-        let mut c = crate::event::Event::new(
-            "c",
-            crate::event::EventType::Open,
-            crate::event::Author::User,
-            crate::event::Source::Cli,
-            "Child".into(),
-        );
-        c.meta = serde_json::json!({"title": "Child", "parent_id": "p"});
-        crate::db::upsert_task_from_event(&conn, &c, "ph").unwrap();
-        crate::db::index_event(&conn, &c).unwrap();
-
-        let parent_pack = assemble(&conn, "p", PackMode::Compact).unwrap();
-        assert!(parent_pack.text.contains("Subtasks"));
-        assert!(parent_pack.text.contains("Child"));
-        assert!(parent_pack.text.contains("c")); // child id
-
-        let child_pack = assemble(&conn, "c", PackMode::Compact).unwrap();
-        assert!(!child_pack.text.contains("Subtasks"));
+    fn headings(text: &str) -> Vec<&str> {
+        text.lines().filter_map(|l| l.strip_prefix("## ")).collect()
     }
 
     #[test]
-    fn pack_has_no_completeness_tail() {
-        use crate::event::*;
+    fn brief_sections_come_in_order() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        let mut dec = ev("tj-line", EventType::Decision, "Tokens live 15 minutes");
+        dec.meta = serde_json::json!({"decided_by": "user"});
+        put(&conn, &dec);
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        for (i, text) in ["one", "two", "three"].iter().enumerate() {
+            put(&conn, &ev_at("tj-t", EventType::Finding, text, i));
+        }
+        let mut cp = ev_at("tj-t", EventType::Checkpoint, "Refresh is half done", 10);
+        cp.meta = serde_json::json!({"next": "wire the retry"});
+        put(&conn, &cp);
 
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
 
-        // No goal and a decision without confirming evidence: the old pack
-        // would have appended a Completeness section with an honesty score.
-        let mut open = Event::new(
-            "tj-nc",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "T".into(),
+        assert!(
+            pack.text.starts_with(
+                "# Refresh  [status: open]\n\n**Goal**: (not set)\n**Line**: tj-line — Auth\n"
+            ),
+            "{}",
+            pack.text
         );
-        open.meta = serde_json::json!({"title": "T"});
-        crate::db::upsert_task_from_event(&conn, &open, "ph").unwrap();
-        crate::db::index_event(&conn, &open).unwrap();
-
-        let dec = Event::new(
-            "tj-nc",
-            EventType::Decision,
-            Author::Agent,
-            Source::Chat,
-            "use sqlite".into(),
+        assert_eq!(
+            headings(&pack.text),
+            ["Where we are", "Line decisions", "History", "More"],
+            "{}",
+            pack.text
         );
-        crate::db::index_event(&conn, &dec).unwrap();
+        assert!(section(&pack.text, "Where we are")
+            .contains("Refresh is half done\nNext: wire the retry\n"));
+        assert!(section(&pack.text, "Line decisions").contains(&format!(
+            "- {} Tokens live 15 minutes (user)\n",
+            dec.event_id
+        )));
+        assert!(section(&pack.text, "More").contains(
+            "task_pack(task_id, mode=\"full\") for everything; task_search(query) to find other tasks."
+        ));
+        assert!(!pack.metadata.truncated);
+    }
 
-        for mode in [PackMode::Compact, PackMode::Full] {
-            let pack = assemble(&conn, "tj-nc", mode).unwrap();
-            assert!(pack.text.contains("use sqlite"), "{mode:?}");
-            assert!(
-                !pack.text.contains("Completeness"),
-                "{mode:?}: {}",
-                pack.text
-            );
-            assert!(
-                !pack.text.contains("honesty score"),
-                "{mode:?}: {}",
-                pack.text
+    #[test]
+    fn brief_shows_the_latest_checkpoint_only() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        put(
+            &conn,
+            &ev_at(
+                "tj-line",
+                EventType::Checkpoint,
+                "The line stopped here",
+                30,
+            ),
+        );
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        let mut old = ev_at("tj-t", EventType::Checkpoint, "Stopped at step one", 1);
+        old.meta = serde_json::json!({"next": "step two"});
+        put(&conn, &old);
+        let mut new = ev_at("tj-t", EventType::Checkpoint, "Stopped at step two", 2);
+        new.meta = serde_json::json!({"next": "step three"});
+        put(&conn, &new);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let here = section(&pack.text, "Where we are");
+
+        assert!(here.contains("Stopped at step two"), "{here}");
+        assert!(here.contains("Next: step three"), "{here}");
+        assert!(!here.contains("step one"), "{here}");
+        assert!(!here.contains("Next: step two"), "{here}");
+        assert!(!here.contains("The line stopped here"), "{here}");
+    }
+
+    #[test]
+    fn brief_has_no_where_we_are_without_a_checkpoint() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev("tj-t", EventType::Finding, "something"));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert_eq!(headings(&pack.text), ["History", "More"], "{}", pack.text);
+    }
+
+    #[test]
+    fn brief_shows_live_line_decisions_only() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        let replaced = ev_at("tj-line", EventType::Decision, "Use sessions", 1);
+        let wrong = ev_at("tj-line", EventType::Decision, "Use cookies", 2);
+        let live = ev_at("tj-line", EventType::Decision, "Use JWT", 3);
+        for e in [&replaced, &wrong, &live] {
+            put(&conn, e);
+        }
+        let mut sup = ev_at("tj-line", EventType::Supersede, "sessions replaced", 4);
+        sup.supersedes = Some(replaced.event_id.clone());
+        put(&conn, &sup);
+        let mut fix = ev_at("tj-line", EventType::Correction, "cookies was a mistake", 5);
+        fix.corrects = Some(wrong.event_id.clone());
+        put(&conn, &fix);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&pack.text, "Line decisions");
+
+        assert!(decisions.contains("Use JWT"), "{decisions}");
+        assert!(!decisions.contains("Use sessions"), "{decisions}");
+        assert!(!decisions.contains("Use cookies"), "{decisions}");
+    }
+
+    #[test]
+    fn brief_keeps_the_last_15_in_full() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        for i in 0..20 {
+            put(
+                &conn,
+                &ev_at("tj-t", EventType::Finding, &format!("entry {i:02}"), i),
             );
         }
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let history = section(&pack.text, "History");
+
+        assert_eq!(history.matches("\n### ").count(), 15, "{history}");
+        assert_eq!(
+            history.lines().filter(|l| l.starts_with("- ")).count(),
+            5,
+            "{history}"
+        );
+        assert!(history.contains("finding"), "{history}");
+        assert!(
+            history.contains("2026-01-01T00:00:00.000Z finding"),
+            "{history}"
+        );
+        // The five oldest are the one-liners, in time order, before the blocks.
+        let first_block = history.find("\n### ").unwrap();
+        assert!(history[..first_block].contains(": entry 00\n"), "{history}");
+        assert!(history[..first_block].contains(": entry 04\n"), "{history}");
+        assert!(history[first_block..].contains("\nentry 05\n"), "{history}");
+        assert!(!pack.metadata.truncated);
+    }
+
+    #[test]
+    fn history_entries_show_their_passport() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let old = ev_at("tj-t", EventType::Decision, "Use A", 1);
+        put(&conn, &old);
+        let mut dec = ev_at("tj-t", EventType::Decision, "Use SQLite", 2);
+        dec.meta = serde_json::json!({
+            "why": "one file, no server",
+            "decided_by": "together",
+            "alternatives": [
+                {"option": "SQLite", "chosen": true, "rationale": "ships with the binary"},
+                {"option": "Postgres", "chosen": false, "rationale": "needs a server"},
+                {"option": "Sled", "chosen": false, "rationale": ""}
+            ],
+            "grew_from": "the offline requirement",
+            "source": {"session_id": "s-1", "transcript": "/t.jsonl", "from": "u12", "to": "u19"}
+        });
+        dec.refs.commits = vec!["abc123".into()];
+        dec.refs.prs = vec!["#42".into()];
+        dec.refs.files = vec!["src/db.rs".into()];
+        dec.supersedes = Some(old.event_id.clone());
+        put(&conn, &dec);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let history = section(&pack.text, "History");
+        let expected = format!(
+            "### {} decision {}\nUse SQLite\n\
+             Why: one file, no server\n\
+             Decided by: together\n\
+             Rejected: Postgres — needs a server\n\
+             Rejected: Sled\n\
+             Chose: SQLite — ships with the binary\n\
+             Grew from: the offline requirement\n\
+             Refs: abc123, #42, src/db.rs\n\
+             Replaces: {}\n\
+             Source: s-1 u12–u19\n",
+            dec.timestamp, dec.event_id, old.event_id
+        );
+
+        assert!(history.contains(&expected), "{history}");
+    }
+
+    #[test]
+    fn brief_never_exceeds_the_budget_even_with_one_huge_entry() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev("tj-t", EventType::Finding, &"x".repeat(50_000)));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert!(
+            pack.text.chars().count() <= BRIEF_BUDGET,
+            "{} chars",
+            pack.text.chars().count()
+        );
+        assert!(pack.text.contains("_(truncated)_"));
+        assert!(pack.metadata.truncated);
+        assert!(pack.text.contains("## More"), "the tail survives");
+    }
+
+    #[test]
+    fn brief_budget_counts_characters_not_bytes() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev("tj-t", EventType::Finding, &"я".repeat(10_000)));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert!(pack.text.len() > BRIEF_BUDGET, "more bytes than the budget");
+        assert!(!pack.metadata.truncated);
+        assert!(!pack.text.contains("_(truncated)_"));
+    }
+
+    #[test]
+    fn over_budget_old_entries_shrink_before_the_newest_is_cut() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        for i in 0..14 {
+            let text = format!("entry {i:02} {}", "lorem ipsum ".repeat(100));
+            put(&conn, &ev_at("tj-t", EventType::Finding, &text, i));
+        }
+        let newest = format!("newest {}", "dolor sit ".repeat(100));
+        put(&conn, &ev_at("tj-t", EventType::Finding, &newest, 20));
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let history = section(&pack.text, "History");
+
+        assert!(pack.metadata.truncated);
+        assert!(pack.text.chars().count() <= BRIEF_BUDGET);
+        assert!(history.contains(&newest), "the newest entry stays whole");
+        assert!(!pack.text.contains("_(truncated)_"), "{}", pack.text);
+        assert!(
+            history
+                .lines()
+                .any(|l| l.starts_with("- ") && l.contains(": entry 00")),
+            "{history}"
+        );
+        assert!(
+            history.matches("\n### ").count() < 15,
+            "some full entries became lines"
+        );
+    }
+
+    #[test]
+    fn full_mode_lists_everything_in_full() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        for i in 0..20 {
+            put(
+                &conn,
+                &ev_at("tj-t", EventType::Finding, &format!("entry {i:02}"), i),
+            );
+        }
+
+        let pack = assemble(&conn, "tj-t", PackMode::Full).unwrap();
+        let history = section(&pack.text, "History");
+
+        assert_eq!(history.matches("\n### ").count(), 20, "{history}");
+        assert_eq!(history.lines().filter(|l| l.starts_with("- ")).count(), 0);
+        assert!(!pack.metadata.truncated);
+    }
+
+    #[test]
+    fn full_mode_stays_within_its_byte_budget() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-big", "Big");
+        for i in 0..100 {
+            let text = format!("Evidence #{i}: {}", "lorem ipsum ".repeat(50));
+            put(&conn, &ev_at("tj-big", EventType::Evidence, &text, i));
+        }
+
+        let pack = assemble(&conn, "tj-big", PackMode::Full).unwrap();
+
+        assert!(pack.text.len() <= FULL_BUDGET, "{} bytes", pack.text.len());
+        assert!(pack.metadata.truncated);
+        assert!(pack.text.contains("Evidence #99"), "the newest survives");
+    }
+
+    #[test]
+    fn line_brief_lists_its_tasks() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_in_line(&conn, "tj-a", "Refresh", "tj-line");
+        open_in_line(&conn, "tj-b", "Logout", "tj-line");
+        put(&conn, &ev("tj-b", EventType::Close, "done"));
+
+        let line = assemble(&conn, "tj-line", PackMode::Brief).unwrap();
+        let tasks = section(&line.text, "Tasks in this line");
+
+        assert!(tasks.contains("- [open] tj-a — Refresh\n"), "{tasks}");
+        assert!(tasks.contains("- [closed] tj-b — Logout\n"), "{tasks}");
+        assert!(
+            line.text.find("## Tasks in this line").unwrap() < line.text.find("## More").unwrap()
+        );
+
+        let task = assemble(&conn, "tj-a", PackMode::Brief).unwrap();
+        assert!(!task.text.contains("Tasks in this line"), "{}", task.text);
+    }
+
+    #[test]
+    fn a_closed_task_shows_its_outcome() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        crate::db::set_task_outcome(&conn, "tj-t", "shipped", Some("done")).unwrap();
+        let mut close = ev("tj-t", EventType::Close, "done");
+        close.meta = serde_json::json!({"outcome": "shipped"});
+        put(&conn, &close);
+        crate::db::set_task_outcome(&conn, "tj-t", "shipped", Some("done")).unwrap();
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert!(
+            pack.text.starts_with("# T  [status: closed]\n"),
+            "{}",
+            pack.text
+        );
+        assert!(
+            pack.text.contains("**Outcome** [done]: shipped\n"),
+            "{}",
+            pack.text
+        );
+    }
+
+    #[test]
+    fn a_line_decision_refreshes_its_tasks_briefs() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        let first = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(!first.text.contains("Use JWT"));
+        assert!(
+            assemble(&conn, "tj-t", PackMode::Brief)
+                .unwrap()
+                .metadata
+                .cache_hit
+        );
+
+        put(&conn, &ev("tj-line", EventType::Decision, "Use JWT"));
+
+        let second = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(!second.metadata.cache_hit);
+        assert!(
+            section(&second.text, "Line decisions").contains("Use JWT"),
+            "{}",
+            second.text
+        );
+    }
+
+    #[test]
+    fn superseding_a_line_decision_from_a_task_refreshes_the_brief() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        let old = ev("tj-line", EventType::Decision, "Use sessions");
+        put(&conn, &old);
+        assert!(assemble(&conn, "tj-t", PackMode::Brief)
+            .unwrap()
+            .text
+            .contains("Use sessions"));
+
+        let mut sup = ev("tj-t", EventType::Supersede, "sessions replaced");
+        sup.supersedes = Some(old.event_id.clone());
+        put(&conn, &sup);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(!pack.text.contains("## Line decisions"), "{}", pack.text);
+    }
+
+    #[test]
+    fn moving_a_task_refreshes_its_own_brief() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_task(&conn, "tj-t", "Refresh");
+        assert!(!assemble(&conn, "tj-t", PackMode::Brief)
+            .unwrap()
+            .text
+            .contains("**Line**"));
+
+        crate::db::set_task_parent(&conn, "tj-t", Some("tj-line")).unwrap();
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(
+            pack.text.contains("**Line**: tj-line — Auth\n"),
+            "{}",
+            pack.text
+        );
     }
 
     #[test]
     fn cache_is_invalidated_on_new_event() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
+        let (_d, conn) = db();
+        open_task(&conn, "tj-inv", "Inv");
 
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-inv",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Inv"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let _ = assemble(&conn, "tj-inv", PackMode::Compact).unwrap();
-        let p2 = assemble(&conn, "tj-inv", PackMode::Compact).unwrap();
+        let _ = assemble(&conn, "tj-inv", PackMode::Brief).unwrap();
+        let p2 = assemble(&conn, "tj-inv", PackMode::Brief).unwrap();
         assert!(p2.metadata.cache_hit);
 
-        let dec = Event::new(
-            "tj-inv",
-            EventType::Decision,
-            Author::Agent,
-            Source::Chat,
-            "D".into(),
-        );
-        db::upsert_task_from_event(&conn, &dec, "feedface").unwrap();
-        db::index_event(&conn, &dec).unwrap();
+        put(&conn, &ev("tj-inv", EventType::Decision, "D"));
 
-        let p3 = assemble(&conn, "tj-inv", PackMode::Compact).unwrap();
+        let p3 = assemble(&conn, "tj-inv", PackMode::Brief).unwrap();
         assert!(
             !p3.metadata.cache_hit,
             "new event must invalidate the cache"
         );
+        assert!(p3.text.contains("\nD\n"));
+    }
+
+    #[test]
+    fn a_cache_hit_keeps_the_truncated_flag() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev("tj-t", EventType::Finding, &"x".repeat(50_000)));
+
+        let first = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let second = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        assert!(second.metadata.cache_hit);
+        assert!(second.metadata.truncated);
+        assert_eq!(first.text, second.text);
     }
 
     #[test]
@@ -615,7 +1075,7 @@ mod tests {
 
         // First MCP call: ingest, then pack.
         db::ingest_new_events(&conn, &jsonl, project).unwrap();
-        let first = assemble(&conn, "tj-cmcp", PackMode::Compact).unwrap();
+        let first = assemble(&conn, "tj-cmcp", PackMode::Brief).unwrap();
         assert!(
             !first.metadata.cache_hit,
             "first assemble must populate cache"
@@ -624,127 +1084,12 @@ mod tests {
         // Second MCP call: ingest again (zero new events in JSONL), then pack.
         let n_new = db::ingest_new_events(&conn, &jsonl, project).unwrap();
         assert_eq!(n_new, 0, "no new events should be ingested");
-        let second = assemble(&conn, "tj-cmcp", PackMode::Compact).unwrap();
+        let second = assemble(&conn, "tj-cmcp", PackMode::Brief).unwrap();
         assert!(
             second.metadata.cache_hit,
             "repeat assemble after a no-op ingest must hit the cache"
         );
         assert_eq!(first.text, second.text);
-    }
-
-    #[test]
-    fn pack_cache_returns_cached_text_on_second_call() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-c",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Cache"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let p1 = assemble(&conn, "tj-c", PackMode::Compact).unwrap();
-        assert!(!p1.metadata.cache_hit);
-        let p2 = assemble(&conn, "tj-c", PackMode::Compact).unwrap();
-        assert!(p2.metadata.cache_hit, "second call should hit cache");
-        assert_eq!(p1.text, p2.text);
-    }
-
-    #[test]
-    fn compact_mode_omits_optional_sections() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-cm",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Compact"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-        let dec = Event::new(
-            "tj-cm",
-            EventType::Decision,
-            Author::Agent,
-            Source::Chat,
-            "D1".into(),
-        );
-        db::upsert_task_from_event(&conn, &dec, "feedface").unwrap();
-        db::index_event(&conn, &dec).unwrap();
-
-        let pack = assemble(&conn, "tj-cm", PackMode::Compact).unwrap();
-        assert!(pack.text.contains("# Compact"));
-        assert!(pack.text.contains("Active decisions"));
-        assert!(pack.text.contains("Recent events"));
-        assert!(
-            !pack.text.contains("Lifecycle"),
-            "compact should omit Lifecycle: {}",
-            pack.text
-        );
-        assert!(
-            !pack.text.contains("Rejected"),
-            "compact should omit Rejected: {}",
-            pack.text
-        );
-        assert!(
-            !pack.text.contains("Evidence"),
-            "compact should omit Evidence: {}",
-            pack.text
-        );
-    }
-
-    #[test]
-    fn full_mode_truncates_when_exceeding_budget() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-big",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Big"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-        for i in 0..100 {
-            let ev = Event::new(
-                "tj-big",
-                EventType::Evidence,
-                Author::Agent,
-                Source::Chat,
-                format!("Evidence #{i}: {}", "lorem ipsum ".repeat(50)),
-            );
-            db::upsert_task_from_event(&conn, &ev, "feedface").unwrap();
-            db::index_event(&conn, &ev).unwrap();
-        }
-        let pack = assemble(&conn, "tj-big", PackMode::Full).unwrap();
-        // v0.10.3: FULL_BUDGET bumped 10K → 24K → 32K + truncation slack.
-        assert!(
-            pack.text.len() <= 34 * 1024,
-            "pack must stay under ~34KB; got {} bytes",
-            pack.text.len()
-        );
-        assert!(pack.metadata.truncated, "metadata.truncated must be true");
-        assert!(pack.text.contains("truncated to fit pack budget"));
     }
 
     #[test]
@@ -777,361 +1122,8 @@ mod tests {
     }
 
     #[test]
-    fn corrected_events_appear_with_correction_event_type() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-co",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Corr"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let bad = Event::new(
-            "tj-co",
-            EventType::Finding,
-            Author::Agent,
-            Source::Chat,
-            "Migration done (wrong)".into(),
-        );
-        db::upsert_task_from_event(&conn, &bad, "feedface").unwrap();
-        db::index_event(&conn, &bad).unwrap();
-
-        let mut corr = Event::new(
-            "tj-co",
-            EventType::Correction,
-            Author::User,
-            Source::Cli,
-            "Migration NOT done; finding was wrong".into(),
-        );
-        corr.corrects = Some(bad.event_id.clone());
-        db::upsert_task_from_event(&conn, &corr, "feedface").unwrap();
-        db::index_event(&conn, &corr).unwrap();
-
-        let pack = assemble(&conn, "tj-co", PackMode::Full).unwrap();
-        assert!(pack.text.contains("[correction]"));
-        assert!(pack.text.contains("Migration NOT done"));
-    }
-
-    #[test]
-    fn pack_renders_recent_events_full_mode() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-re",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Recent"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-        for i in 0..6 {
-            let e = Event::new(
-                "tj-re",
-                EventType::Finding,
-                Author::Agent,
-                Source::Chat,
-                format!("finding {i}"),
-            );
-            db::upsert_task_from_event(&conn, &e, "feedface").unwrap();
-            db::index_event(&conn, &e).unwrap();
-        }
-
-        let pack = assemble(&conn, "tj-re", PackMode::Full).unwrap();
-        assert!(pack.text.contains("## Recent events"));
-        let count = pack.text.matches("[finding]").count();
-        assert!(
-            count >= 5,
-            "expected >=5 findings, got {count} in {}",
-            pack.text
-        );
-    }
-
-    #[test]
-    fn pack_renders_evidence_section() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-ev",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Ev"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let mut ev = Event::new(
-            "tj-ev",
-            EventType::Evidence,
-            Author::Agent,
-            Source::Chat,
-            "Hook startup at 12ms vs 380ms node".into(),
-        );
-        ev.evidence_strength = Some(EvidenceStrength::Strong);
-        db::upsert_task_from_event(&conn, &ev, "feedface").unwrap();
-        db::index_event(&conn, &ev).unwrap();
-
-        let pack = assemble(&conn, "tj-ev", PackMode::Full).unwrap();
-        assert!(pack.text.contains("## Evidence"));
-        assert!(pack.text.contains("12ms"));
-        assert!(pack.text.contains("(strong)"));
-    }
-
-    #[test]
-    fn pack_renders_rejected_options() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-r",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Rej"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let rej = Event::new(
-            "tj-r",
-            EventType::Rejection,
-            Author::Agent,
-            Source::Chat,
-            "TypeScript: loses single-binary distribution".into(),
-        );
-        db::upsert_task_from_event(&conn, &rej, "feedface").unwrap();
-        db::index_event(&conn, &rej).unwrap();
-
-        let pack = assemble(&conn, "tj-r", PackMode::Full).unwrap();
-        assert!(pack.text.contains("## Rejected"));
-        assert!(pack.text.contains("TypeScript"));
-    }
-
-    #[test]
-    fn pack_renders_active_decisions() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-ad",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Decisions test"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let dec = Event::new(
-            "tj-ad",
-            EventType::Decision,
-            Author::Agent,
-            Source::Chat,
-            "Adopt Rust".into(),
-        );
-        db::upsert_task_from_event(&conn, &dec, "feedface").unwrap();
-        db::index_event(&conn, &dec).unwrap();
-
-        let pack = assemble(&conn, "tj-ad", PackMode::Full).unwrap();
-        assert!(
-            pack.text.contains("## Active decisions"),
-            "missing section: {}",
-            pack.text
-        );
-        assert!(
-            pack.text.contains("Adopt Rust"),
-            "decision text missing: {}",
-            pack.text
-        );
-    }
-
-    #[test]
-    fn pack_renders_decision_alternatives() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-alt",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Alt test"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let mut dec = Event::new(
-            "tj-alt",
-            EventType::Decision,
-            Author::Agent,
-            Source::Chat,
-            "Use SQLite for storage".into(),
-        );
-        dec.meta = serde_json::json!({
-            "alternatives": [
-                {"option": "SQLite", "chosen": true, "rationale": "embedded, zero-ops"},
-                {"option": "Postgres", "chosen": false, "rationale": "too heavy for a local tool"}
-            ]
-        });
-        db::upsert_task_from_event(&conn, &dec, "feedface").unwrap();
-        db::index_event(&conn, &dec).unwrap();
-
-        let pack = assemble(&conn, "tj-alt", PackMode::Full).unwrap();
-        // The decision itself still renders.
-        assert!(
-            pack.text.contains("Use SQLite for storage"),
-            "decision text missing: {}",
-            pack.text
-        );
-        // Considered alternatives surface, both chosen and rejected, with rationale.
-        assert!(
-            pack.text.contains("considered"),
-            "alternatives header missing: {}",
-            pack.text
-        );
-        assert!(
-            pack.text.contains("SQLite") && pack.text.contains("Postgres"),
-            "both options missing: {}",
-            pack.text
-        );
-        assert!(
-            pack.text.contains("too heavy for a local tool"),
-            "rejected rationale missing: {}",
-            pack.text
-        );
-    }
-
-    #[test]
-    fn assemble_includes_lifecycle_history() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-
-        let mut open_e = Event::new(
-            "tj-l",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Lifecycle"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let close_e = Event::new(
-            "tj-l",
-            EventType::Close,
-            Author::User,
-            Source::Cli,
-            "done".into(),
-        );
-        db::upsert_task_from_event(&conn, &close_e, "feedface").unwrap();
-        db::index_event(&conn, &close_e).unwrap();
-
-        let pack = assemble(&conn, "tj-l", PackMode::Full).unwrap();
-        assert!(pack.text.contains("## Lifecycle"));
-        assert!(pack.text.contains("opened"));
-        assert!(pack.text.contains("closed"));
-    }
-
-    #[test]
-    fn assemble_header_only_compact() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-
-        let mut open_e = Event::new(
-            "tj-h",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Header test"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let pack = assemble(&conn, "tj-h", PackMode::Compact).unwrap();
-        assert!(
-            pack.text.contains("# Header test"),
-            "header missing: {}",
-            pack.text
-        );
-        assert!(
-            pack.text.contains("status: open"),
-            "status missing: {}",
-            pack.text
-        );
-        assert_eq!(pack.metadata.source_event_count, 1);
-        assert!(!pack.metadata.cache_hit);
-    }
-
-    /// Upsert + index one event, the way the tests above do inline.
-    fn put(conn: &Connection, e: &crate::event::Event) {
-        crate::db::upsert_task_from_event(conn, e, "feedface").unwrap();
-        crate::db::index_event(conn, e).unwrap();
-    }
-
-    fn ev(task: &str, ty: crate::event::EventType, text: &str) -> crate::event::Event {
-        crate::event::Event::new(
-            task,
-            ty,
-            crate::event::Author::Agent,
-            crate::event::Source::Chat,
-            text.into(),
-        )
-    }
-
-    fn open_task(conn: &Connection, task: &str, title: &str) {
-        let mut e = ev(task, crate::event::EventType::Open, "x");
-        e.meta = serde_json::json!({ "title": title });
-        put(conn, &e);
-    }
-
-    #[test]
     fn corrected_events_drop_out_of_every_pack_section() {
-        use crate::event::EventType;
-
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
+        let (_d, conn) = db();
         open_task(&conn, "tj-cx", "Corrected");
 
         let wrong = [
@@ -1152,23 +1144,22 @@ mod tests {
         }
         put(&conn, &ev("tj-cx", EventType::Decision, "Use SQLite"));
 
-        let pack = assemble(&conn, "tj-cx", PackMode::Full).unwrap();
-        assert!(!pack.text.contains("Wrong "), "{}", pack.text);
-        assert!(pack.text.contains("Use SQLite"), "{}", pack.text);
-        assert_eq!(
-            pack.text.matches("[correction] That was a mistake").count(),
-            4,
-            "{}",
-            pack.text
-        );
+        for mode in [PackMode::Brief, PackMode::Full] {
+            let pack = assemble(&conn, "tj-cx", mode).unwrap();
+            assert!(!pack.text.contains("Wrong "), "{}", pack.text);
+            assert!(pack.text.contains("Use SQLite"), "{}", pack.text);
+            assert_eq!(
+                pack.text.matches("That was a mistake").count(),
+                4,
+                "{}",
+                pack.text
+            );
+        }
     }
 
     #[test]
     fn correcting_another_tasks_event_refreshes_that_tasks_cached_pack() {
-        use crate::event::EventType;
-
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
+        let (_d, conn) = db();
         open_task(&conn, "tj-a", "A");
         open_task(&conn, "tj-b", "B");
         let wrong = ev("tj-a", EventType::Decision, "Wrong decision in A");
@@ -1184,72 +1175,5 @@ mod tests {
 
         let pack = assemble(&conn, "tj-a", PackMode::Full).unwrap();
         assert!(!pack.text.contains("Wrong decision in A"), "{}", pack.text);
-    }
-
-    /// The body of the `## {heading}` section, up to the next `## ` heading.
-    fn section<'a>(text: &'a str, heading: &str) -> &'a str {
-        let start = text
-            .find(&format!("## {heading}"))
-            .unwrap_or_else(|| panic!("no {heading} section in:\n{text}"));
-        let end = text[start + 3..]
-            .find("\n## ")
-            .map_or(text.len(), |i| start + 3 + i);
-        &text[start..end]
-    }
-
-    #[test]
-    fn long_packs_are_truncated_to_the_budget() {
-        use crate::event::EventType;
-
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        open_task(&conn, "tj-long", "Long");
-        for i in 0..60 {
-            let long = format!("Decision #{i}: {}", "lorem ipsum ".repeat(60));
-            put(&conn, &ev("tj-long", EventType::Decision, &long));
-        }
-
-        for (mode, budget) in [(PackMode::Compact, 2 * 1024), (PackMode::Full, 32 * 1024)] {
-            let pack = assemble(&conn, "tj-long", mode).unwrap();
-            assert!(pack.metadata.truncated, "{mode:?}");
-            assert!(
-                pack.text.len() <= budget + 64,
-                "{mode:?}: {} bytes",
-                pack.text.len()
-            );
-            assert!(
-                pack.text.ends_with("_(truncated to fit pack budget)_\n"),
-                "{mode:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn one_bad_alternative_does_not_hide_the_others() {
-        let raw = r#"[
-            {"chosen": true, "rationale": "no option field"},
-            {"option": "SQLite", "chosen": true},
-            {"option": "Postgres", "rationale": "too heavy"}
-        ]"#;
-        let block = render_alternatives(Some(raw)).expect("good entries still render");
-        assert!(block.contains("✓ chose SQLite"), "{block}");
-        assert!(block.contains("✗ Postgres — too heavy"), "{block}");
-        assert!(!block.contains("no option field"), "{block}");
-    }
-
-    #[test]
-    fn evidence_drops_repeats() {
-        use crate::event::EventType;
-
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        open_task(&conn, "tj-ev2", "Evidence");
-        for text in ["Tests green: 142 passed", "Tests green: 142 passed"] {
-            put(&conn, &ev("tj-ev2", EventType::Evidence, text));
-        }
-
-        let pack = assemble(&conn, "tj-ev2", PackMode::Full).unwrap();
-        let evidence = section(&pack.text, "Evidence");
-        assert_eq!(evidence.matches("Tests green").count(), 1, "{evidence}");
     }
 }
