@@ -62,9 +62,10 @@ The mod runs inside Claude Code and needs no setup. It:
 It never shows a message about a write. If a capture fails, the reason goes to
 the mod's debug log.
 
-The one setting is `userConfig.capture` (on by default). Turn it off in `/config`,
-or with `claude plugin configure task-journal`, and the mod stops writing; the
-brief and the band stay. Each capture is one extra model call on your plan, mostly
+The one setting is `userConfig.capture` (on by default). Turn it off in `/config`
+and the mod stops writing; the brief and the band stay. A script can set it with
+`claude plugin configure task-journal --values-stdin`, which reads the values as a
+JSON object of strings on stdin. Each capture is one extra model call on your plan, mostly
 served from the prompt cache.
 
 The mod calls the `task-journal` CLI, so the binaries must be installed and

@@ -196,7 +196,7 @@ passport, close with an outcome.
 | `close` | The task is done, with an outcome and an outcome tag |
 | `redirect` | The task moved to another task |
 | `rename` | The title changed |
-| `amend` | The task's line or goal changed |
+| `amend` | The task's line changed |
 
 ## CLI
 

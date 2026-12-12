@@ -23,7 +23,9 @@ classifier and everything that only served them are gone.
   other entries alone.
 - **The journal from before 0.33 stays readable.** Nothing is deleted or moved.
   `task_search` with `archive=true` and `task-journal search --archive` search it,
-  and `task_pack` reads an old task id from it. `task-journal archive` packs it
+  the old logs of the project's git worktrees included (`--archive --all-projects`
+  searches every old log), and `task_pack` reads an old task id from it, whichever
+  old log holds it. `task-journal archive` packs it
   into `<data dir>/archive-<date>.tar.gz` and checks the archive. Add `--delete`
   only after you close the Claude Code and Codex sessions that still run an older
   version; it removes the old files only if the check passed.
@@ -63,9 +65,9 @@ classifier and everything that only served them are gone.
   decided, why (`why`), who decided (`decided_by`: `user`, `agent` or `together`),
   and when. It can carry the options weighed (`alternatives`), what it grew out of
   (`grew_from`), files, commits, pull requests (`prs`) and the decision it replaces
-  (`supersedes`). A capture also stores the place in the conversation. `event_add`
-  takes all of these fields; `task-journal event` takes the same ones except
-  `files` and `commits`.
+  (`supersedes`), which it retires as a `supersede` entry does. A capture also
+  stores the place in the conversation. `event_add` takes all of these fields;
+  `task-journal event` takes the same ones except `files` and `commits`.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
 - **A band above the prompt** shows the session's task and its line.
 - **`task-journal archive`** packs the pre-0.33 journal and checks the archive;
@@ -91,7 +93,7 @@ classifier and everything that only served them are gone.
   open a task, record as you go, close with an outcome.
 - **Five MCP tools are left:** `task_search`, `task_pack`, `task_create`,
   `event_add` and `task_close`. `task_search` gets `archive` and loses `module`;
-  `task_create` gets `kind`, and `parent` is now `line`; `event_add` gets the
+  `task_create` gets `kind`, loses `modules`, and `parent` is now `line`; `event_add` gets the
   passport fields, `files` and `commits`; `task_close` loses `module_notes`.
 - **A parent can only be a line,** and a line has no parent.
 - **`state` and `event` lose options.** `state` has no `archive` or `modules`;
