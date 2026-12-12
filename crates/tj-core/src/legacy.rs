@@ -1496,6 +1496,7 @@ mod tests {
         assert_eq!(link_entries, 2);
     }
 
+    #[cfg(unix)]
     #[test]
     fn delete_does_not_go_through_a_directory_swapped_for_a_symlink() {
         let outside = tempfile::tempdir().unwrap();
@@ -1504,17 +1505,13 @@ mod tests {
         let root = dir.path();
         let (_out, report) = archive_in(root);
         fs::remove_dir_all(root.join("events")).unwrap();
-        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.path(), root.join("events")).unwrap();
 
-        #[cfg(unix)]
-        {
-            assert!(delete_sources(root, &report).is_err());
-            assert_eq!(
-                fs::read(outside.path().join("h1.jsonl")).unwrap(),
-                b"outside target"
-            );
-        }
+        assert!(delete_sources(root, &report).is_err());
+        assert_eq!(
+            fs::read(outside.path().join("h1.jsonl")).unwrap(),
+            b"outside target"
+        );
     }
 
     #[test]
