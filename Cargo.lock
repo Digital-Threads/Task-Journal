@@ -1564,9 +1564,7 @@ dependencies = [
  "serde_json",
  "task-journal-core",
  "tempfile",
- "tracing",
  "tracing-subscriber",
- "ulid",
 ]
 
 [[package]]
@@ -1596,7 +1594,6 @@ name = "task-journal-mcp"
 version = "0.32.1"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
  "rmcp",
  "rusqlite",
