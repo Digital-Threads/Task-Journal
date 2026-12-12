@@ -64,7 +64,8 @@ classifier and everything that only served them are gone.
   and when. It can carry the options weighed (`alternatives`), what it grew out of
   (`grew_from`), files, commits, pull requests (`prs`) and the decision it replaces
   (`supersedes`). A capture also stores the place in the conversation. `event_add`
-  and `task-journal event` take the same fields.
+  takes all of these fields; `task-journal event` takes the same ones except
+  `files` and `commits`.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
 - **A band above the prompt** shows the session's task and its line.
 - **`task-journal archive`** packs the pre-0.33 journal and checks the archive;
@@ -126,7 +127,8 @@ classifier and everything that only served them are gone.
   and `manual`.
 - **The Loom binding.**
 - **Dependencies** `ureq`, `model2vec-rs` (and the `embed` feature), `mockito`,
-  `fd-lock`, `ratatui` and `crossterm`, and the CI jobs for `--no-default-features`.
+  `ratatui` and `crossterm`, `fd-lock` from the CLI, and the CI jobs for
+  `--no-default-features`.
 
 ### Fixed
 - **Auto mode no longer refuses the journal's writes.** The mod used to add
