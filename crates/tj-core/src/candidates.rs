@@ -245,15 +245,16 @@ impl Probe {
         }
 
         if !self.files.is_empty() {
-            let theirs: Vec<String> = crate::db::task_artifacts(conn, &row.task_id)?
+            // Each distinct file of the task counts once, however many of the
+            // signs point at it.
+            let theirs: HashSet<String> = crate::db::task_artifacts(conn, &row.task_id)?
                 .files
                 .iter()
                 .map(|f| normalize_path(f))
                 .collect();
-            let shared = self
-                .files
+            let shared = theirs
                 .iter()
-                .filter(|mine| theirs.iter().any(|t| same_file(mine, t)))
+                .filter(|t| self.files.iter().any(|mine| same_file(mine, t)))
                 .count() as u32;
             score += shared.min(MAX_SHARED_FILES) * SHARED_FILE;
         }
@@ -295,22 +296,28 @@ fn names_id(branch: &str, task_id: &str) -> bool {
     })
 }
 
+/// Forward slashes, no leading `./`.
 fn normalize_path(path: &str) -> String {
-    let mut p = path.trim();
+    let path = path.trim().replace('\\', "/");
+    let mut p = path.as_str();
     while let Some(rest) = p.strip_prefix("./") {
         p = rest;
     }
     p.to_string()
 }
 
-/// Two normalized paths name the same file when they are equal, or when their
-/// file names are (one side may be absolute and the other relative).
+/// Two normalized paths name the same file when they are equal, or when one
+/// ends with `/` plus the other (an absolute path against a relative or a
+/// partial one). A bare name, with no `/`, meets only an equal bare name: the
+/// same name in another folder is another file.
 fn same_file(a: &str, b: &str) -> bool {
-    a == b || file_name(a) == file_name(b)
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+    if a == b {
+        return true;
+    }
+    if !a.contains('/') || !b.contains('/') {
+        return false;
+    }
+    a.ends_with(&format!("/{b}")) || b.ends_with(&format!("/{a}"))
 }
 
 #[cfg(test)]
@@ -449,7 +456,7 @@ mod tests {
         note_with_files(&conn, "tj-a", &["crates/tj-core/src/db.rs"], "03");
         note_with_files(&conn, "tj-b", &["docs/readme.md"], "04");
 
-        // A leading "./" and an absolute path still meet by file name.
+        // A leading "./" and an absolute path still meet at a folder boundary.
         let s = signs(None, None, &["./crates/tj-core/src/db.rs"]);
         let c = candidates(&conn, "p", None, None, &s).unwrap();
         assert_eq!(ids(&c)[0], "tj-a");
@@ -457,6 +464,108 @@ mod tests {
         let s = signs(None, None, &["/home/me/proj/docs/readme.md"]);
         let c = candidates(&conn, "p", None, None, &s).unwrap();
         assert_eq!(ids(&c)[0], "tj-b");
+    }
+
+    #[test]
+    fn common_file_names_in_other_folders_do_not_match() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-a", "Alpha", None, "01");
+        open(&conn, "tj-b", "Beta", None, "02");
+        note_with_files(&conn, "tj-a", &["crates/a/src/mod.rs"], "03");
+        note(&conn, "tj-b", "later", None, "04");
+
+        // A different folder is not the same file; with no file score the
+        // newer task stays first.
+        let s = signs(None, None, &["crates/b/src/mod.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(ids(&c), ["tj-b", "tj-a"]);
+
+        // A bare name never matches a path with directories.
+        let s = signs(None, None, &["mod.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(ids(&c), ["tj-b", "tj-a"]);
+
+        // The same path matches.
+        let s = signs(None, None, &["crates/a/src/mod.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(ids(&c), ["tj-a", "tj-b"]);
+
+        // Two bare names meet when equal, and not a path with directories.
+        note_with_files(&conn, "tj-b", &["mod.rs"], "05");
+        note(&conn, "tj-a", "latest", None, "06");
+        let s = signs(None, None, &["./mod.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(ids(&c), ["tj-b", "tj-a"]);
+    }
+
+    #[test]
+    fn a_relative_path_matches_its_absolute_form() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-c", "Gamma", None, "00");
+        open(&conn, "tj-a", "Alpha", None, "01");
+        open(&conn, "tj-b", "Beta", None, "02");
+        note_with_files(&conn, "tj-a", &["src/lib.rs"], "03");
+        note_with_files(&conn, "tj-c", &["/home/x/repo/cache/foo/main.rs"], "00");
+
+        let s = signs(None, None, &["/home/x/repo/src/lib.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(ids(&c)[0], "tj-a");
+
+        // A partial path against an absolute task file meets at a folder
+        // boundary; mid-name it does not.
+        let s = signs(None, None, &["foo/main.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(
+            ids(&c)[0],
+            "tj-c",
+            "tj-c is the oldest, so only a match lifts it"
+        );
+        let s = signs(None, None, &["oo/main.rs"]);
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+        assert_eq!(ids(&c), ["tj-a", "tj-b", "tj-c"]);
+    }
+
+    #[test]
+    fn repeated_sign_files_count_once() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-one", "Alpha", None, "01");
+        open(&conn, "tj-two", "Beta", None, "02");
+        note_with_files(&conn, "tj-one", &["src/lib.rs"], "03");
+        note_with_files(&conn, "tj-two", &["x/a.rs", "x/b.rs"], "04");
+
+        // Three signs hit the one file of tj-one: that is 1, not 3, so the
+        // task sharing two distinct files wins.
+        let s = signs(
+            None,
+            None,
+            &[
+                "src/lib.rs",
+                "./src/lib.rs",
+                "/r/src/lib.rs",
+                "x/a.rs",
+                "x/b.rs",
+            ],
+        );
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+
+        assert_eq!(ids(&c), ["tj-two", "tj-one"]);
+    }
+
+    #[test]
+    fn a_title_match_beats_a_shared_common_file_name() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-title", "Billing export", None, "01");
+        open(&conn, "tj-log", "Unrelated", None, "02");
+        note_with_files(&conn, "tj-log", &["docs/CHANGELOG.md"], "03");
+
+        let s = signs(
+            Some("fix the billing export"),
+            None,
+            &["crates/x/CHANGELOG.md"],
+        );
+        let c = candidates(&conn, "p", None, None, &s).unwrap();
+
+        assert_eq!(ids(&c)[0], "tj-title");
     }
 
     #[test]
