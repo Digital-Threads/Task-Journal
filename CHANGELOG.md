@@ -84,10 +84,11 @@ classifier and everything that only served them are gone.
   History in the new store starts fresh.
 - **A linked git worktree uses its main checkout's journal,** so one task is not
   split in two when the work moves to a worktree.
-- **The server's instructions depend on the client.** Claude Code 2.1.346 and newer
-  is told the journal keeps itself: read it when you ask why, write only on
-  request. Every other client gets the manual flow: open a task, record as you go,
-  close with an outcome.
+- **The server's instructions depend on the client.** The server the plugin starts
+  (the plugin sets `TASK_JOURNAL_MOD=1` on it), on Claude Code 2.1.346 and newer,
+  tells the agent the journal keeps itself: read it when you ask why, write only on
+  request. A server added by hand, and every other client, gets the manual flow:
+  open a task, record as you go, close with an outcome.
 - **Five MCP tools are left:** `task_search`, `task_pack`, `task_create`,
   `event_add` and `task_close`. `task_search` gets `archive` and loses `module`;
   `task_create` gets `kind`, and `parent` is now `line`; `event_add` gets the

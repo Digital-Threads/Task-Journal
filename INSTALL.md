@@ -85,7 +85,8 @@ claude mcp add task-journal -- task-journal-mcp
 This is for the current project only. Add `--scope user` to use it in every project.
 
 There is no mod this way: the agent gets the five tools and keeps the journal by
-hand. On a Claude Code older than 2.1.346 the server tells it so.
+hand, and the server tells it to. Only the server the plugin starts tells the agent
+to leave the writing to the mod.
 
 ## Codex and other MCP clients
 

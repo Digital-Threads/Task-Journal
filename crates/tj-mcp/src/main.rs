@@ -162,10 +162,21 @@ fn claude_code_has_mod(version: &str) -> bool {
     }
 }
 
+/// Set to `1` by the plugin on the server it starts (`mcpServers` in
+/// `plugin.json`): the mod rides with this server. A server added by hand
+/// (`claude mcp add`) has no mod, so its agent keeps the journal itself.
+const MOD_ENV: &str = "TASK_JOURNAL_MOD";
+
+/// Whether the plugin started this server, see [`MOD_ENV`].
+fn started_by_the_plugin() -> bool {
+    std::env::var_os(MOD_ENV).is_some_and(|v| v == "1")
+}
+
 /// The instructions for the client that sent `initialize`. Only Claude Code
-/// (client name `claude-code`) with the mod gets the read-only text.
-fn instructions_for(client: &Implementation) -> &'static str {
-    if client.name == "claude-code" && claude_code_has_mod(&client.version) {
+/// (client name `claude-code`) new enough for the mod, with the server
+/// started by the plugin (`plugin`), gets the read-only text.
+fn instructions_for(client: &Implementation, plugin: bool) -> &'static str {
+    if plugin && client.name == "claude-code" && claude_code_has_mod(&client.version) {
         INSTRUCTIONS_WITH_MOD
     } else {
         INSTRUCTIONS_MANUAL
@@ -873,7 +884,8 @@ impl ServerHandler for TaskJournalServer {
         context.peer.set_peer_info(request.clone());
 
         let mut result = self.negotiate_initialize(&request)?;
-        result.instructions = Some(instructions_for(&request.client_info).to_string());
+        let text = instructions_for(&request.client_info, started_by_the_plugin());
+        result.instructions = Some(text.to_string());
 
         Ok(result)
     }
@@ -2441,16 +2453,61 @@ mod tests {
         text
     }
 
+    /// The tests that set or clear `TASK_JOURNAL_MOD`, one at a time: the
+    /// variable is process-wide.
+    fn mod_env(value: Option<&str>) -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match value {
+            Some(v) => std::env::set_var(MOD_ENV, v),
+            None => std::env::remove_var(MOD_ENV),
+        }
+
+        guard
+    }
+
     #[tokio::test]
-    async fn claude_code_gets_read_only_instructions() {
+    async fn claude_code_with_the_plugin_gets_read_only_instructions() {
         // Claude Code 2.1.346 names itself exactly this in `initialize`:
         // clientInfo {"name":"claude-code","title":"Claude Code","version":"2.1.346"},
         // protocolVersion "2025-11-25" (checked live on 2026-12-12).
+        let _env = mod_env(Some("1"));
         let text = instructions_sent_to("claude-code", "2.1.346").await;
 
         assert_eq!(text, INSTRUCTIONS_WITH_MOD);
         assert!(!text.contains("Record as it happens"));
         assert!(text.contains("do not write to it while you work"));
+    }
+
+    #[tokio::test]
+    async fn claude_code_without_the_plugin_gets_manual_instructions() {
+        // A server added by hand (`claude mcp add`) has no mod beside it.
+        let _env = mod_env(None);
+        let text = instructions_sent_to("claude-code", "2.1.346").await;
+
+        assert_eq!(text, INSTRUCTIONS_MANUAL);
+    }
+
+    #[test]
+    fn only_the_plugin_on_a_new_claude_code_gets_the_read_only_text() {
+        let claude = |version| Implementation::new("claude-code", version);
+
+        assert_eq!(
+            instructions_for(&claude("2.1.346"), true),
+            INSTRUCTIONS_WITH_MOD
+        );
+        assert_eq!(
+            instructions_for(&claude("2.1.346"), false),
+            INSTRUCTIONS_MANUAL
+        );
+        assert_eq!(
+            instructions_for(&claude("2.1.300"), true),
+            INSTRUCTIONS_MANUAL
+        );
+        assert_eq!(
+            instructions_for(&Implementation::new("codex", "2.1.346"), true),
+            INSTRUCTIONS_MANUAL
+        );
     }
 
     #[tokio::test]

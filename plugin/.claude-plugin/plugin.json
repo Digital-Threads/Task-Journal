@@ -15,7 +15,10 @@
   ],
   "mcpServers": {
     "task-journal": {
-      "command": "task-journal-mcp"
+      "command": "task-journal-mcp",
+      "env": {
+        "TASK_JOURNAL_MOD": "1"
+      }
     }
   },
   "skills": "./skills/",

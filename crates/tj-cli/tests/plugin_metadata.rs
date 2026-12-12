@@ -89,6 +89,23 @@ fn the_mcp_server_is_declared_exactly_once() {
     );
 }
 
+/// The server the plugin starts is told that the mod rides with it: only
+/// then does it tell the agent not to write. A server added by hand gets no
+/// such variable, and the agent keeps the journal itself.
+#[test]
+fn the_plugin_server_says_the_mod_is_on() {
+    for rel in ["plugin/.claude-plugin/plugin.json", "plugin/package.json"] {
+        let server = &json_at(rel)["mcpServers"]["task-journal"];
+
+        assert_eq!(server["command"], "task-journal-mcp", "{rel}");
+        assert_eq!(
+            server["env"],
+            serde_json::json!({"TASK_JOURNAL_MOD": "1"}),
+            "{rel}"
+        );
+    }
+}
+
 /// Hooks are gone: the mod does the work. `hooks.json` only registers it, so
 /// an install never runs `task-journal` from a classic hook entry.
 #[test]

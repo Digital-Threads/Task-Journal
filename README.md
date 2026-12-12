@@ -174,9 +174,10 @@ The server `task-journal-mcp` has five tools.
 `task_search` with `archive=true` searches the journal from before 0.33; it takes
 no `status` or `event_type`.
 
-Claude Code 2.1.346 and newer gets read-only server instructions: read when asked,
-write only on request. Every other client gets the manual flow: open a task, record
-as you go with the passport, close with an outcome.
+The server the plugin starts, on Claude Code 2.1.346 and newer, gives read-only
+instructions: read when asked, write only on request. A server added by hand, and
+every other client, gets the manual flow: open a task, record as you go with the
+passport, close with an outcome.
 
 ## Event types
 
