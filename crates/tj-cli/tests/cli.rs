@@ -584,7 +584,9 @@ fn doctor_codex_home_replaces_the_default_codex_dir() {
 #[test]
 fn doctor_notes_the_old_journal() {
     let sb = DoctorSandbox::new();
-    std::fs::create_dir_all(sb.xdg.path().join("task-journal/events")).unwrap();
+    let events = sb.xdg.path().join("task-journal/events");
+    std::fs::create_dir_all(&events).unwrap();
+    std::fs::write(events.join("0123456789abcdef.jsonl"), "{}").unwrap();
 
     let (code, v) = sb.json_report(&[]);
 
@@ -598,6 +600,32 @@ fn doctor_notes_the_old_journal() {
 #[test]
 fn doctor_has_no_note_without_an_old_journal() {
     let sb = DoctorSandbox::new();
+
+    let (code, v) = sb.json_report(&[]);
+
+    assert_eq!(code, 0, "{v}");
+    assert!(v.get("notes").is_none(), "{v}");
+}
+
+/// A dir laid out like `~/.local`: other programs' `state/`, `bin/` and
+/// `share/`, and empty `events/` and `state/` dirs, but no journal file.
+fn local_like_dir(root: &std::path::Path) {
+    for (rel, body) in [
+        ("state/nvim/shada/main.shada", "nvim"),
+        ("bin/tool", "#!/bin/sh"),
+        ("share/app/data.json", "{}"),
+    ] {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+    std::fs::create_dir_all(root.join("events")).unwrap();
+}
+
+#[test]
+fn doctor_does_not_take_a_local_like_dir_for_an_old_journal() {
+    let sb = DoctorSandbox::new();
+    local_like_dir(&sb.xdg.path().join("task-journal"));
 
     let (code, v) = sb.json_report(&[]);
 
@@ -3789,4 +3817,22 @@ fn archive_refuses_a_data_dir_that_is_not_an_old_journal() {
     assert!(archives_in(data.path()).is_empty());
     assert!(data.path().join("Documents/thesis.txt").is_file());
     assert!(data.path().join(".bashrc").is_file());
+}
+
+#[test]
+fn archive_refuses_a_local_like_dir() {
+    let data = assert_fs::TempDir::new().unwrap();
+    local_like_dir(data.path());
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .args(["archive", "--delete"])
+        .assert()
+        .failure()
+        .stderr(contains("does not look like a journal"));
+
+    assert!(archives_in(data.path()).is_empty());
+    assert!(data.path().join("bin/tool").is_file());
+    assert!(data.path().join("state/nvim/shada/main.shada").is_file());
 }

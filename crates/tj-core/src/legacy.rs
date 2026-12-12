@@ -743,12 +743,23 @@ fn refuse_if_open(_root: &Path, _files: &[&PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `root` holds a journal kept before 0.33: `events/`, `state/` or
-/// `memory.sqlite`. The one marker test for the archive commands and
-/// `doctor`, so a change to it lands in both.
+/// Whether `root` holds a journal kept before 0.33: an `events/*.jsonl`, a
+/// `state/*.sqlite` or a `memory.sqlite` file. A bare `events/` or `state/`
+/// dir is not enough: `~/.local` has a `state/` of other programs. The one
+/// marker test for the archive commands and `doctor`, so a change to it
+/// lands in both.
 pub fn looks_like_old_journal(root: &Path) -> bool {
-    root.join("events").is_dir()
-        || root.join("state").is_dir()
+    let holds_file_ending = |dir: &str, ending: &str| {
+        fs::read_dir(root.join(dir)).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                e.file_name().to_string_lossy().ends_with(ending)
+                    && e.file_type().is_ok_and(|t| t.is_file())
+            })
+        })
+    };
+
+    holds_file_ending("events", ".jsonl")
+        || holds_file_ending("state", ".sqlite")
         || root.join("memory.sqlite").is_file()
 }
 
@@ -773,8 +784,9 @@ fn check_root_against(root: &Path, home: Option<&Path>) -> anyhow::Result<()> {
 
     if !looks_like_old_journal(&canonical) {
         bail!(
-            "refusing to use {root:?}: it holds none of events/, state/ or memory.sqlite, \
-             so it does not look like a journal kept before 0.33 (is TASK_JOURNAL_DATA_DIR right?)"
+            "refusing to use {root:?}: it holds none of events/*.jsonl, state/*.sqlite or \
+             memory.sqlite, so it does not look like a journal kept before 0.33 \
+             (is TASK_JOURNAL_DATA_DIR right?)"
         );
     }
 
@@ -820,6 +832,24 @@ pub fn archive(root: &Path, delete: bool) -> anyhow::Result<Option<ArchiveOutcom
     archive_with(root, delete, |_| Ok(()))
 }
 
+/// Whether `root` is gone or holds only what this version keeps there:
+/// `v2/` and archives. Reads the root's own entries, nothing below them.
+fn holds_nothing_old(root: &Path) -> anyhow::Result<bool> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e).with_context(|| format!("read {root:?}")),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {root:?}"))?;
+        if !is_not_old_data(&entry.file_name()) {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
+}
+
 /// [`archive`] with a hook between writing and verifying, so a test can
 /// damage the archive and prove that nothing is deleted.
 fn archive_with(
@@ -827,6 +857,13 @@ fn archive_with(
     delete: bool,
     between: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<ArchiveOutcome>> {
+    // Only the root's own entries are read before the root check: a misset
+    // root such as `$HOME` or `/` is refused before any walk.
+    if holds_nothing_old(root)? {
+        return Ok(None);
+    }
+    check_root(root)?;
+
     let has_files = collect(root)?
         .iter()
         .any(|(_, kind)| matches!(kind, Kind::File(_)));
@@ -1621,6 +1658,48 @@ mod tests {
         };
         assert!(delete_sources(root, &fake).is_err());
         assert!(root.join(".bashrc").exists());
+    }
+
+    #[test]
+    fn a_local_dir_with_state_but_no_journal_files_is_not_an_old_journal() {
+        // Like `~/.local`: a `state/` of other programs, `bin/`, `share/`,
+        // and even empty `events/` and `state/` dirs hold no journal.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "state/nvim/shada/main.shada", b"nvim");
+        write(root, "state/notes.db", b"not sqlite by name");
+        write(root, "bin/tool", b"#!/bin/sh");
+        write(root, "share/app/data.json", b"{}");
+        fs::create_dir_all(root.join("events")).unwrap();
+
+        assert!(!looks_like_old_journal(root));
+        let err = archive(root, true).unwrap_err().to_string();
+        assert!(err.contains("does not look like a journal"), "{err}");
+        assert!(archive_path_free(root), "nothing written");
+        assert!(root.join("bin/tool").is_file());
+
+        // One file of a real journal is enough.
+        for marker in ["events/h.jsonl", "state/h.sqlite", "memory.sqlite"] {
+            let real = tempfile::tempdir().unwrap();
+            write(real.path(), marker, b"x");
+            assert!(looks_like_old_journal(real.path()), "{marker}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_root_check_comes_before_any_walk() {
+        // An unreadable subdirectory fails a walk; the refusal must come first.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Documents/thesis.txt", b"my thesis");
+        let locked = root.join("Documents");
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+
+        let err = archive(root, true).unwrap_err().to_string();
+        fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+        assert!(err.contains("does not look like a journal"), "{err}");
     }
 
     fn archive_path_free(root: &Path) -> bool {
