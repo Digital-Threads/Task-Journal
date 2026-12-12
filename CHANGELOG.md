@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-12
+
 ### Fixed
 - **Auto mode no longer refuses the journal's writes.** The mod added
   `session_id` to `task_create`, `event_add`, `artifact_add` and `task_close`
