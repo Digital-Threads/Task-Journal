@@ -573,6 +573,19 @@ enum Commands {
         #[arg(long)]
         prefer: Option<String>,
     },
+    /// Print the open tasks and lines a session could attach to, as one line
+    /// of JSON: the session's current task with its recent entries, then up to
+    /// 8 candidates, best match first. Reads the signs (`prompt`, `cwd`,
+    /// `branch`, `files`) as JSON on stdin; empty stdin means no signs. Read
+    /// by the Claude Code mod; schema `tj-candidates/1`.
+    Candidates {
+        /// Session id; defaults to the live session id.
+        #[arg(long)]
+        session: Option<String>,
+        /// Treat this task as the session's current one while it is open.
+        #[arg(long)]
+        prefer: Option<String>,
+    },
     /// Close a task (writes a `close` event).
     Close {
         task_id: String,
@@ -994,6 +1007,43 @@ fn real_main() -> Result<()> {
             };
 
             println!("{}", serde_json::to_string(&state)?);
+        }
+        Commands::Candidates { session, prefer } => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            let signs: tj_core::candidates::Signs = if input.trim().is_empty() {
+                tj_core::candidates::Signs::default()
+            } else {
+                serde_json::from_str(&input)
+                    .map_err(|e| anyhow::anyhow!("signs on stdin are not valid JSON: {e}"))?
+            };
+
+            let cwd = std::env::current_dir()?;
+            let project_hash = tj_core::project_hash::from_path(&cwd)?;
+            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
+            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
+            let session = session.or_else(tj_core::session_id::session_id_from_env);
+
+            // No journal yet: an empty answer, and no state DB created for it.
+            let answer = if events_path.exists() {
+                let conn = tj_core::db::open(&state_path)?;
+                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+                tj_core::candidates::candidates(
+                    &conn,
+                    &project_hash,
+                    session.as_deref(),
+                    prefer.as_deref(),
+                    &signs,
+                )?
+            } else {
+                tj_core::candidates::Candidates {
+                    schema: tj_core::candidates::SCHEMA,
+                    current: None,
+                    candidates: Vec::new(),
+                }
+            };
+
+            println!("{}", serde_json::to_string(&answer)?);
         }
         Commands::Close {
             task_id,

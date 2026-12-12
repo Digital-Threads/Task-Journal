@@ -72,6 +72,27 @@ pub fn session_state(
         |r| r.get::<_, i64>(0),
     )?;
 
+    let active_id = current_task_id(conn, project_hash, session_id, prefer)?;
+    let active = active_id.map(|id| active_task(conn, &id)).transpose()?;
+
+    Ok(SessionState {
+        schema: SCHEMA,
+        project: project_hash.to_string(),
+        session_id: session_id.map(str::to_string),
+        open_tasks,
+        active,
+    })
+}
+
+/// The task a session works on, by the one rule every reader shares: the
+/// preferred task while it is open (a line is refused as preferred), else the
+/// open task this session wrote to last (`db::active_task_for_session`).
+pub fn current_task_id(
+    conn: &Connection,
+    project_hash: &str,
+    session_id: Option<&str>,
+    prefer: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     let preferred = match prefer {
         Some(id) => conn
             .query_row(
@@ -83,20 +104,12 @@ pub fn session_state(
             .optional()?,
         None => None,
     };
-    let active_id = match (preferred, session_id) {
-        (Some(id), _) => Some(id),
-        (None, Some(sid)) => crate::db::active_task_for_session(conn, project_hash, sid)?,
-        (None, None) => None,
-    };
-    let active = active_id.map(|id| active_task(conn, &id)).transpose()?;
 
-    Ok(SessionState {
-        schema: SCHEMA,
-        project: project_hash.to_string(),
-        session_id: session_id.map(str::to_string),
-        open_tasks,
-        active,
-    })
+    match (preferred, session_id) {
+        (Some(id), _) => Ok(Some(id)),
+        (None, Some(sid)) => crate::db::active_task_for_session(conn, project_hash, sid),
+        (None, None) => Ok(None),
+    }
 }
 
 fn active_task(conn: &Connection, task_id: &str) -> anyhow::Result<ActiveTask> {

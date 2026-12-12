@@ -2518,6 +2518,107 @@ fn state_v2_names_the_line() {
     assert_eq!(state["active"]["line"]["title"], "Auth");
 }
 
+/// `task-journal candidates` with `stdin` as input; returns the output
+/// when it succeeds.
+fn candidates_out(
+    xdg: &std::path::Path,
+    proj: &std::path::Path,
+    args: &[&str],
+    stdin: &str,
+) -> String {
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg)
+        .current_dir(proj)
+        .arg("candidates")
+        .args(args)
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn candidates_reads_signs_from_stdin() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    // No journal yet: an empty answer, one line, and no state DB.
+    let empty = candidates_out(xdg.path(), proj.path(), &[], "");
+    assert_eq!(
+        empty,
+        "{\"schema\":\"tj-candidates/1\",\"current\":null,\"candidates\":[]}\n"
+    );
+    assert!(!xdg
+        .path()
+        .join("task-journal")
+        .join("v2")
+        .join("state")
+        .exists());
+
+    let billing = tj_out(xdg.path(), proj.path(), &["create", "Billing export"]);
+    let token = tj_out(xdg.path(), proj.path(), &["create", "Token refresh"]);
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &billing,
+            "--type",
+            "finding",
+            "--text",
+            "f",
+            "--session",
+            "s1",
+        ],
+    );
+
+    // The prompt names the older task; the session's own task is current.
+    let raw = candidates_out(
+        xdg.path(),
+        proj.path(),
+        &["--session", "s1"],
+        r#"{"prompt":"fix the token refresh","branch":"main","files":[]}"#,
+    );
+    assert_eq!(raw.lines().count(), 1, "exactly one line: {raw:?}");
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["schema"], "tj-candidates/1");
+    assert_eq!(v["current"]["task_id"], billing.as_str());
+    assert_eq!(v["candidates"][0]["task_id"], token.as_str());
+    assert_eq!(v["candidates"][0]["kind"], "task");
+
+    // --prefer pins the other task as current.
+    let raw = candidates_out(
+        xdg.path(),
+        proj.path(),
+        &["--session", "s1", "--prefer", &token],
+        "   \n",
+    );
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["current"]["task_id"], token.as_str());
+    assert_eq!(v["candidates"][0]["task_id"], billing.as_str());
+}
+
+#[test]
+fn candidates_rejects_invalid_signs() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    tj_out(xdg.path(), proj.path(), &["create", "Something"]);
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .current_dir(proj.path())
+        .arg("candidates")
+        .write_stdin("not json")
+        .assert()
+        .failure()
+        .stderr(contains("signs"));
+}
+
 #[test]
 fn event_on_an_unknown_task_fails_and_writes_nothing() {
     let dir = assert_fs::TempDir::new().unwrap();

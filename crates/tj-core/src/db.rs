@@ -393,7 +393,8 @@ pub fn set_task_outcome(
 }
 
 /// What a task row is: an ordinary task, or a line that groups tasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TaskKind {
     Task,
     Line,
