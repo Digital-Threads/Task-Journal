@@ -152,7 +152,16 @@ describe('an older CLI', () => {
   })
 })
 
-const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: false, anchor: null }
+const FRESH: SessionMemory = {
+  pinned: null,
+  capturedTo: null,
+  prompts: 0,
+  workDone: false,
+  failing: [],
+  briefDue: false,
+  anchor: null,
+  hasActivity: false,
+}
 
 const candidate = (task_id: string, kind: 'task' | 'line' = 'task') => ({
   task_id,
@@ -282,6 +291,7 @@ function attach(on: On, beneath: Beneath = {}) {
   on('session.model', () => ({ value: 'sonnet' }))
   on('fs.exists', (_$, e) => ({ value: !(beneath.missing ?? []).includes(e.path) }))
   on('session.usage', () => ({ value: { startedAt: Date.parse(STARTED), context: {}, rateLimits: [] } }) as never)
+  on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('vcs.detect', () => ({ vcs: 'git', root: '/work', mainRoot: '/work', revision: null, branch: 'feat/refresh', defaultBranch: 'main', remote: null }))
   on('prompt.submit', (_$, e) => {
@@ -329,8 +339,11 @@ function attach(on: On, beneath: Beneath = {}) {
   return seen
 }
 
-const submit = ($: Engine, text = 'Fix the refresh bug', origin: { kind: string } = { kind: 'composer' }) =>
-  $.prompt.submit({ text, wait: false, origin } as never)
+// A prompt sent to an idle session: it enters, then the engine starts its turn.
+async function submit($: Engine, text = 'Fix the refresh bug', origin: { kind: string } = { kind: 'composer' }) {
+  await $.prompt.submit({ text, wait: false, origin } as never)
+  await $.turn.start({ text, turnId: 'turn-1' } as never)
+}
 
 const contextOf = (seen: { sent: Record<string, unknown>[] }, i: number) => seen.sent[i]?.context as string[] | undefined
 
@@ -552,7 +565,8 @@ describe('attaching a session to its task', () => {
     expect(commandsOf(seen)).toEqual(['state'])
     expect(seen.asked).toHaveLength(0)
     expect(contextOf(seen, 0)).toBe(undefined)
-    expect(seen.memory).toBe(undefined)
+    // Its turn is no prompt of the user's own, but it is something to capture.
+    expect(seen.memory).toMatchObject({ prompts: 0, hasActivity: true, anchor: 'A background task finished' })
   })
 })
 
@@ -994,7 +1008,7 @@ describe('capturing the conversation', () => {
     isLate = true
     await endTurn($)
     await seen.clock.settle()
-    expect(String(seen.forks[1]?.prompt)).toContain(`the user's message that begins "${'x'.repeat(200)}"`)
+    expect(String(seen.forks[1]?.prompt)).toContain(`the message that begins "${'x'.repeat(200)}"`)
 
     // A prompt that lands while the capture runs starts the next segment.
     await submit($, 'Then the retry')
@@ -1067,6 +1081,55 @@ describe('capturing the conversation', () => {
     expect(seen.memory?.failing).toHaveLength(20)
     expect(seen.memory?.failing[0]).toBe('cargo test case_6')
     expect(seen.memory?.failing[19]).toBe('cargo test case_25')
+  })
+
+  test('a notification turn after the mark anchors the next capture, not the prompt after it', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, anchor: null })
+
+    await submit($, 'Background build finished with 2 failing tests', { kind: 'task-notification' })
+    await endTurn($)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(2)
+    expect(String(seen.forks[1]?.prompt)).toContain('from the message that begins "Background build finished with 2 failing tests"')
+  })
+
+  test('a compaction inside a turn leaves the rest of that turn unanchored', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await submit($, 'Request 1')
+
+    // The context fills up while the turn works: the mark falls inside it.
+    await $.session.compact(COMPACT)
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, anchor: null })
+
+    await endTurn($)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    const prompt = String(seen.forks[1]?.prompt)
+    expect(prompt).toContain(`Read the conversation above from ${NOW} on;`)
+    expect(prompt).not.toContain('the message that begins')
+  })
+
+  test('a compaction captures a segment of notification turns alone', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await submit($, 'Background build finished with 2 failing tests', { kind: 'task-notification' })
+    await endTurn($)
+
+    await $.session.compact(COMPACT)
+
+    expect(seen.forks).toHaveLength(1)
+    expect(captures(seen)).toHaveLength(1)
   })
 })
 
@@ -1370,6 +1433,17 @@ describe("a session's tail", () => {
 
     expect(captures(seen).map((a) => a[3])).toEqual(['session-b'])
     expect(seen.logged.some((l) => l.includes('putting a tail back failed'))).toBe(true)
+  })
+
+  test('a session of notification turns alone leaves a tail', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await submit($, 'Background build finished with 2 failing tests', { kind: 'task-notification' })
+    await endTurn($)
+
+    await $.session.end({ reason: 'clear', sessionId: seen.id } as never)
+
+    expect(storedTails(seen)).toMatchObject([{ session: 'session-1', from: null }])
   })
 
   test('the session\'s own tail is forgotten, not captured', async ($, on) => {

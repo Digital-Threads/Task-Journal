@@ -343,10 +343,11 @@ describe('capturePrompt', () => {
     expect(text.split('Keep the pin')).toHaveLength(2)
   })
 
-  test("the mark is the user's message the segment starts with", () => {
+  test('the mark is the message the segment starts with, whoever sent it', () => {
     const text = capturePrompt({ candidates, lastAnswer: '', from: '2026-12-12T10:00:00.000Z', anchor: 'Now make the "refresh" retry' })
 
-    expect(text).toContain('the user\'s message that begins "Now make the \\"refresh\\" retry"')
+    expect(text).toContain('from the message that begins "Now make the \\"refresh\\" retry"')
+    expect(text).not.toContain("the user's message")
     expect(text).toContain('2026-12-12T10:00:00.000Z')
   })
 })
@@ -367,7 +368,16 @@ describe('parseCaptured', () => {
 })
 
 describe('tails', () => {
-  const memory = { pinned: null, capturedTo: '2026-12-12T10:00:00.000Z', prompts: 0, workDone: false, failing: [], briefDue: false, anchor: null }
+  const memory = {
+    pinned: null,
+    capturedTo: '2026-12-12T10:00:00.000Z',
+    prompts: 0,
+    workDone: false,
+    failing: [],
+    briefDue: false,
+    anchor: null,
+    hasActivity: false,
+  }
   const where = { session: 's1', transcript: '/t/s1.jsonl', project: 'shop', cwd: '/work', at: 1_000 }
 
   test('a session with prompts or work since its last capture leaves a tail from its mark', () => {
@@ -375,6 +385,8 @@ describe('tails', () => {
 
     expect(tailOf({ ...where, memory: { ...memory, prompts: 1 } })).toEqual(expected)
     expect(tailOf({ ...where, memory: { ...memory, workDone: true } })).toEqual(expected)
+    // A turn a notification or a schedule started counts as much as a prompt.
+    expect(tailOf({ ...where, memory: { ...memory, hasActivity: true } })).toEqual(expected)
     expect(tailOf({ ...where, memory: { ...memory, prompts: 2, capturedTo: null } })).toEqual({ ...expected, from: null })
     expect(tailOf({ ...where, memory: { ...memory, prompts: 1, pinned: 'tj-abc' } })).toEqual({ ...expected, pinned: 'tj-abc' })
   })

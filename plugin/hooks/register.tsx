@@ -116,9 +116,13 @@ const mod = {
   lastAnswer: '',
   // One capture at a time.
   capturing: null as Capture | null,
-  // The start of the first own prompt sent while a capture ran: the anchor
-  // of the segment after that capture's mark, once it is written.
-  nextAnchor: null as string | null,
+  // Whether a turn of the main thread is under way: a capture that starts
+  // then puts its mark inside that turn.
+  isTurnRunning: false,
+  // The anchor of the first main-thread turn that started while a capture
+  // ran (null when it had no text): it opens the segment after that
+  // capture's mark, once the capture is written. Undefined while none started.
+  nextAnchor: undefined as string | null | undefined,
   // The user's own prompts and the work moments (a commit, a PR, a fix) the
   // process has seen, as running counts.
   prompts: 0,
@@ -133,7 +137,16 @@ const mod = {
 // is due a brief.
 const MEMORY = { plugin: 'task-journal', key: 'session' } as const
 
-const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: true, anchor: null }
+const FRESH: SessionMemory = {
+  pinned: null,
+  capturedTo: null,
+  prompts: 0,
+  workDone: false,
+  failing: [],
+  briefDue: true,
+  anchor: null,
+  hasActivity: false,
+}
 
 async function recall($: EngineInterface): Promise<SessionMemory> {
   const { value } = await $.state.get(MEMORY)
@@ -379,7 +392,7 @@ function startCapture($: EngineInterface): Capture {
 
   const stop = new AbortController()
   const timer = $.clock.after(CAPTURE_TIMEOUT_MS, () => stop.abort())
-  mod.nextAnchor = null
+  mod.nextAnchor = undefined
   const done = capture($, stop.signal)
     .catch((err: unknown): Outcome => {
       $.ui.log(`task-journal: the capture failed (${String(err)})`)
@@ -416,6 +429,9 @@ function within($: EngineInterface, work: Promise<void>, ms: number): Promise<bo
 // one log line and the memory as it was, so the next capture covers this
 // segment too.
 async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome> {
+  // A mark inside a turn (a compaction's): the rest of that turn opens the
+  // next segment, and no message marks where.
+  const isMidTurn = mod.isTurnRunning
   const to = new Date(await $.clock.now()).toISOString()
   const moments = mod.moments
   const session = await $.session.id()
@@ -477,13 +493,14 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
   // The task the capture wrote to last is the session's now. Only a write
   // tells: with none, the CLI names the session's task by its other rules.
-  // Only what the capture saw at its start is spent: prompts, work and files
-  // that came in while it ran count toward the next one, and the first such
-  // prompt anchors the next segment.
+  // Only what the capture saw at its start is spent: prompts, work, turns and
+  // files that came in while it ran count toward the next one, and the first
+  // such turn anchors the next segment.
   const active = report.written > 0 ? report.state.active?.task_id : undefined
   await remember($, m => ({
     capturedTo: to,
-    anchor: mod.nextAnchor,
+    anchor: isMidTurn ? null : (mod.nextAnchor ?? null),
+    hasActivity: isMidTurn || mod.nextAnchor !== undefined,
     prompts: Math.max(0, m.prompts - memory.prompts),
     workDone: m.workDone && mod.moments !== moments,
     ...(active !== undefined && active !== m.pinned ? { pinned: active, briefDue: true } : {}),
@@ -512,7 +529,7 @@ async function captureFirst($: EngineInterface, budgetMs: number): Promise<void>
   }
 
   const memory = await recall($)
-  if ((memory.prompts === 0 && !memory.workDone) || (await current($)) === null) return
+  if ((!memory.hasActivity && memory.prompts === 0 && !memory.workDone) || (await current($)) === null) return
 
   const started = startCapture($)
   if (!(await within($, started.done, COMPACT_WAIT_MS))) started.stop.abort()
@@ -556,7 +573,8 @@ export const register: Register = (on, options) => {
     mod.files.clear()
     mod.lastAnswer = ''
     mod.pausedUntil = 0
-    mod.nextAnchor = null
+    mod.isTurnRunning = false
+    mod.nextAnchor = undefined
 
     return next(e)
   })
@@ -604,17 +622,12 @@ export const register: Register = (on, options) => {
     // prompt that finds no prompt and no capture before it is the session's
     // first (a capture takes the count back down), so two prompts sent together
     // cannot both pick a task and attach a brief.
-    // The first own prompt after the mark anchors where the next capture's
-    // fork starts to read; one sent while a capture runs is past that
-    // capture's mark, so it anchors the segment after it.
     mod.prompts += 1
-    const anchor = anchorOf(e.text)
-    if (mod.capturing !== null) mod.nextAnchor ??= anchor
     let isFirst = false
     let memory = await remember($, m => {
       isFirst = m.prompts === 0 && m.capturedTo === null
 
-      return { prompts: m.prompts + 1, ...(m.anchor === null ? { anchor } : {}) }
+      return { prompts: m.prompts + 1 }
     })
 
     // Only the first request of a session with no task is matched to one; from
@@ -691,6 +704,24 @@ export const register: Register = (on, options) => {
     return ran
   })
 
+  // Every turn of the main thread, whatever started it (the user, a
+  // notification, a schedule, a peer), is something the next capture reads,
+  // and the first one after the mark anchors where its fork starts to read.
+  // It is taken here, not at prompt.submit: a prompt typed while a turn runs
+  // is submitted then, before that turn's end puts the mark, though its own
+  // turn starts after it. One that starts while a capture runs is past that
+  // capture's mark: it opens the segment after it.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined) return next(e)
+
+    mod.isTurnRunning = true
+    const anchor = anchorOf(e.text)
+    if (mod.capturing !== null && mod.nextAnchor === undefined) mod.nextAnchor = anchor
+    if (!(await recall($)).hasActivity) await remember($, m => (m.hasActivity ? {} : { hasActivity: true, anchor }))
+
+    return next(e)
+  })
+
   // At the end of an answered turn of the main thread a capture starts in the
   // background once one is due: work done (a commit, a PR, a fix) or
   // CAPTURE_EVERY prompts of the user's own since the last. The turn does not
@@ -698,6 +729,7 @@ export const register: Register = (on, options) => {
   // after a failed capture none is due until CAPTURE_EVERY more prompts came
   // (a compaction does not wait: it is the last chance to read the conversation).
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) mod.isTurnRunning = false
     if (!isCaptureOn || e.agentId !== undefined || e.reason !== 'answer') return next(e)
 
     mod.lastAnswer = e.answer

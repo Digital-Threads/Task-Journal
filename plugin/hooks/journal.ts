@@ -346,9 +346,9 @@ const goalOf = (goal: string | null) => (goal === null ? '' : ` - ${goal.slice(0
 /**
  * What the fork of the main thread is asked: the conversation since `from`
  * (all of it when null) turned into the JSON `task-journal capture` takes.
- * `anchor` is the start of the user's first message after `from`, a place
- * the fork can see (the conversation carries no times). It rides on every
- * capture, so it stays short.
+ * `anchor` is the start of the first message after `from`, of any origin:
+ * a place the fork can see (the conversation carries no times). It rides on
+ * every capture, so it stays short.
  */
 export function capturePrompt(input: {
   candidates: Candidates
@@ -379,7 +379,7 @@ export function capturePrompt(input: {
       ? 'Read the whole conversation above.'
       : input.anchor === null
         ? `Read the conversation above from ${input.from} on; what came before it is captured already.`
-        : `Read the conversation above from the user's message that begins ${JSON.stringify(input.anchor)} on (sent after ${input.from}); what came before it is captured already.`,
+        : `Read the conversation above from the message that begins ${JSON.stringify(input.anchor)} on (sent after ${input.from}); what came before it is captured already.`,
     'Keep what someone needs months later to see why the work went this way: decisions, rejected approaches (rejection), findings (facts checked in code or logs), evidence (what a test or run showed), constraints (outside limits). Leave out chatter, routine steps and what is recorded already.',
     '',
     'Answer with one JSON object:',
@@ -497,7 +497,7 @@ export function tailOf(input: {
   at: number
 }): Tail | null {
   const { memory } = input
-  if (memory.prompts === 0 && !memory.workDone) return null
+  if (!memory.hasActivity && memory.prompts === 0 && !memory.workDone) return null
 
   return {
     session: input.session,

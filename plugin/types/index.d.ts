@@ -18,10 +18,16 @@ export type SessionMemory = {
   failing: string[]
   // Whether a fresh brief of the task is due for the model.
   briefDue: boolean
-  // The start (at most 200 characters) of the user's first own prompt after
-  // the last capture's mark: where the next capture's fork starts to read.
-  // Null until such a prompt came.
+  // The start (at most 200 characters) of the message that began the first
+  // main-thread turn after the last capture's mark, of any origin (the user,
+  // a notification, a schedule, a peer): where the next capture's fork starts
+  // to read. Null until such a turn started, when it had no text, or when the
+  // mark fell inside a turn (the rest of that turn comes first).
   anchor: string | null
+  // Whether the main thread ran a turn, of any origin, after the last
+  // capture's mark, or the mark fell inside one: the segment holds something
+  // to capture even with no prompt of the user's own and no work done.
+  hasActivity: boolean
 }
 
 // What a session left uncaptured, kept in `$.store` (key `task-journal.tails`,
