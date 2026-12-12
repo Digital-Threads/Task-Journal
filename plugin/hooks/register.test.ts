@@ -804,4 +804,95 @@ describe('capturing the conversation', () => {
     expect(seen.forks).toHaveLength(0)
     expect(seen.compacted).toHaveLength(1)
   })
+
+  test('a commit and a prompt that land while a capture runs survive it and trigger the next', async ($, on) => {
+    let answer = () => {}
+    const seen = attach(on, {
+      active: () => TASK,
+      forked: () => new Promise((resolve) => (answer = () => resolve({ isAnswered: true, text: '{"tasks": []}', usage: {} }))),
+    })
+    bash(on)
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    await submit($, 'Request 4')
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix refresh"' } as never)
+    answer()
+    await seen.clock.settle()
+
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 1, workDone: true })
+
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.forks).toHaveLength(2)
+
+    answer()
+    await seen.clock.settle()
+    expect(seen.memory).toMatchObject({ prompts: 0, workDone: false })
+  })
+
+  test('after a failed capture the turn ends wait for three more prompts', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, forked: 'Nothing worth keeping.' })
+    bash(on)
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.forks).toHaveLength(1)
+
+    // Work does not end the pause.
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix refresh"' } as never)
+    await endTurn($)
+    await seen.clock.settle()
+    await submit($, 'Request 4')
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.memory).toMatchObject({ workDone: true })
+    expect(seen.forks).toHaveLength(1)
+
+    await submit($, 'Request 5')
+    await submit($, 'Request 6')
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(2)
+  })
+
+  test('a compaction captures even while turn ends wait after a failure', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, forked: 'Nothing worth keeping.' })
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    await $.session.compact(COMPACT)
+
+    expect(seen.forks).toHaveLength(2)
+    expect(seen.compacted).toEqual([{ instructions: expect.stringContaining('tj-abc'), forks: 2 }])
+  })
+
+  test('a command moved to the background is no moment', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    let isMoved = false
+    on('tool.call', () =>
+      (isMoved
+        ? { result: { stdout: '', stderr: '', interrupted: false, backgroundTaskId: 'bash-7', backgroundedByUser: true } }
+        : { isError: true, result: undefined, text: 'Exit code 101' }) as never,
+    )
+    await $.session.start(START)
+    await submit($)
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace' } as never)
+    expect(seen.memory).toMatchObject({ failing: ['cargo test --workspace'] })
+
+    isMoved = true
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace' } as never)
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix refresh"' } as never)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.memory).toMatchObject({ failing: ['cargo test --workspace'], workDone: false })
+    expect(seen.forks).toHaveLength(0)
+  })
 })

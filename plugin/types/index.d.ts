@@ -7,10 +7,11 @@ export type SessionMemory = {
   // Where the last capture's segment ended (ISO-8601, UTC): the next one
   // starts there. Null before the first capture.
   capturedTo: string | null
-  // The user's own prompts since the last capture.
+  // The user's own prompts no capture has read yet (those that came while a
+  // capture ran count toward the next).
   prompts: number
-  // Whether work was done since the last capture: a commit, a pull request,
-  // or a check that failed and then passed.
+  // Whether work was done that no capture has read yet: a commit, a pull
+  // request, or a check that failed and then passed.
   workDone: boolean
   // Check commands (tests, builds) that failed and have not passed since, as
   // normalized; one passing again is a fix.

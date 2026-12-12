@@ -65,6 +65,11 @@ const BUDGET_SPARE_MS = 1_000
 // A capture under way, and how to abort its fork.
 type Capture = { done: Promise<void>; stop: AbortController }
 
+// How a capture ended: it wrote (the mark moved), it failed (one log line, the
+// memory as it was), or there was nothing to do (nothing to fork, or a /clear
+// started another session meanwhile).
+type Outcome = 'written' | 'failed' | 'none'
+
 // What the mod knows about the session it runs in. A module variable: it
 // lives as long as the process, which can outlast the session (a /clear
 // ends it with session.end and goes on), so session.end resets it. What must
@@ -86,6 +91,13 @@ const mod = {
   lastAnswer: '',
   // One capture at a time.
   capturing: null as Capture | null,
+  // The user's own prompts and the work moments (a commit, a PR, a fix) the
+  // process has seen, as running counts.
+  prompts: 0,
+  moments: 0,
+  // After a failed capture, turn ends wait until `prompts` reaches this, so
+  // a failure that lasts costs a fork every few prompts, not every turn.
+  pausedUntil: 0,
 }
 
 // The session's memory in `$.state`, kept with the conversation. A session
@@ -282,6 +294,7 @@ async function noteCommand($: EngineInterface, raw: string, isError: boolean): P
   const hasFailed = isCheck && isError && !wasFailing
   if (!isDone && !isFixed && !hasFailed) return
 
+  if (isDone || isFixed) mod.moments += 1
   await remember($, m => {
     const others = m.failing.filter(c => c !== command)
 
@@ -295,8 +308,14 @@ function startCapture($: EngineInterface): Capture {
 
   const stop = new AbortController()
   const done = capture($, stop.signal)
-    .catch((err: unknown) => {
+    .catch((err: unknown): Outcome => {
       $.ui.log(`task-journal: the capture failed (${String(err)})`)
+
+      return 'failed'
+    })
+    .then(outcome => {
+      // A work moment does not end the pause: only CAPTURE_EVERY more prompts do.
+      if (outcome === 'failed') mod.pausedUntil = mod.prompts + CAPTURE_EVERY
     })
     .finally(() => {
       mod.capturing = null
@@ -322,8 +341,9 @@ function within($: EngineInterface, work: Promise<void>, ms: number): Promise<bo
 // counts and the pin move only once the write went through; a failure leaves
 // one log line and the memory as it was, so the next capture covers this
 // segment too.
-async function capture($: EngineInterface, signal: AbortSignal): Promise<void> {
+async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome> {
   const to = new Date(await $.clock.now()).toISOString()
+  const moments = mod.moments
   const session = await $.session.id()
   const memory = await recall($)
   const from = memory.capturedTo ?? new Date((await $.session.usage()).startedAt).toISOString()
@@ -332,13 +352,13 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<void> {
 
   const listed = await cli($, ['candidates', '--session', session], JSON.stringify(signs))
   logFailure($, 'listing the candidate tasks', listed)
-  if (listed.kind !== 'ok') return
+  if (listed.kind !== 'ok') return 'failed'
 
   const candidates = parseCandidates(listed.stdout)
   if (candidates === null) {
     $.ui.log('task-journal: the capture failed (the candidate tasks came in another schema)')
 
-    return
+    return 'failed'
   }
 
   const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo })
@@ -346,47 +366,53 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<void> {
   if (!reply.isAnswered) {
     // Nothing to fork before the first turn and right after a /clear: there
     // is no conversation to read, which is no failure.
-    if (reply.reason !== 'nothing-to-fork') $.ui.log(`task-journal: the capture got no reply (${reply.reason})`)
+    if (reply.reason === 'nothing-to-fork') return 'none'
 
-    return
+    $.ui.log(`task-journal: the capture got no reply (${reply.reason})`)
+
+    return 'failed'
   }
 
   const input = parseCapture(reply.text)
   if (input === null) {
     $.ui.log('task-journal: the capture failed (the reply held no capture JSON)')
 
-    return
+    return 'failed'
   }
 
   const { transcriptPath } = await $.session.info()
   const argv = ['capture', '--session', session, '--transcript', transcriptPath, '--from', from, '--to', to]
   const written = await cli($, argv, JSON.stringify(input))
   logFailure($, 'writing the capture', written)
-  if (written.kind !== 'ok') return
+  if (written.kind !== 'ok') return 'failed'
 
   const report = parseCaptured(written.stdout)
   if (report === null) {
     $.ui.log('task-journal: the capture failed (its report came in another schema)')
 
-    return
+    return 'failed'
   }
 
   // A /clear while the capture ran started another session, whose memory this is not.
-  if ((await $.session.id()) !== session) return
+  if ((await $.session.id()) !== session) return 'none'
 
   // The task the capture wrote to last is the session's now. Only a write
   // tells: with none, the CLI names the session's task by its other rules.
+  // Only what the capture saw at its start is spent: prompts, work and files
+  // that came in while it ran count toward the next one.
   const active = report.written > 0 ? report.state.active?.task_id : undefined
   await remember($, m => ({
     capturedTo: to,
-    prompts: 0,
-    workDone: false,
+    prompts: Math.max(0, m.prompts - memory.prompts),
+    workDone: m.workDone && mod.moments !== moments,
     ...(active !== undefined && active !== m.pinned ? { pinned: active, briefDue: true } : {}),
   }))
-  mod.files.clear()
+  for (const file of signs.files) mod.files.delete(file)
 
   // The band follows the task the CLI reads under the pin.
   if (report.written > 0) await refresh($)
+
+  return 'written'
 }
 
 // Before a compaction replaces the conversation with its summary, a capture
@@ -429,6 +455,7 @@ export const register: Register = (on, options) => {
     mod.retryAt = 0
     mod.files.clear()
     mod.lastAnswer = ''
+    mod.pausedUntil = 0
 
     return next(e)
   })
@@ -474,8 +501,9 @@ export const register: Register = (on, options) => {
 
     // Take this prompt's place in the count before anything slow runs: only the
     // prompt that finds no prompt and no capture before it is the session's
-    // first (a capture sets the count back to 0), so two prompts sent together
+    // first (a capture takes the count back down), so two prompts sent together
     // cannot both pick a task and attach a brief.
+    mod.prompts += 1
     let isFirst = false
     let memory = await remember($, m => {
       isFirst = m.prompts === 0 && m.capturedTo === null
@@ -528,9 +556,13 @@ export const register: Register = (on, options) => {
       // The capture's moments come from the main thread's own calls.
       if (!isCaptureOn || e.agentId !== undefined || ran.deny !== undefined) return ran
 
-      // A command sent to the background answers before it ends: no outcome yet.
-      if (e.tool === 'Bash' && e.run_in_background !== true) await noteCommand($, e.command, ran.isError === true)
-      else if (e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write') mod.files.add(e.file_path)
+      // A command in the background answers before it ends, so it has no
+      // outcome yet: one sent there, and one moved there while it ran (by the
+      // user, its timeout or a queued message), whose result names the task.
+      if (e.tool === 'Bash') {
+        const movedTo = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
+        if (e.run_in_background !== true && movedTo === undefined) await noteCommand($, e.command, ran.isError === true)
+      } else if (e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write') mod.files.add(e.file_path)
       else if (e.tool === 'NotebookEdit') mod.files.add(e.notebook_path)
 
       return ran
@@ -556,13 +588,15 @@ export const register: Register = (on, options) => {
   // At the end of an answered turn of the main thread a capture starts in the
   // background once one is due: work done (a commit, a PR, a fix) or
   // CAPTURE_EVERY prompts of the user's own since the last. The turn does not
-  // wait for it. One due while another runs waits for a later moment.
+  // wait for it. One due while another runs waits for a later moment, and
+  // after a failed capture none is due until CAPTURE_EVERY more prompts came
+  // (a compaction does not wait: it is the last chance to read the conversation).
   on('turn.complete', async ($, e, next) => {
     if (!isCaptureOn || e.agentId !== undefined || e.reason !== 'answer') return next(e)
 
     mod.lastAnswer = e.answer
     const memory = await recall($)
-    const isDue = memory.workDone || memory.prompts >= CAPTURE_EVERY
+    const isDue = (memory.workDone || memory.prompts >= CAPTURE_EVERY) && mod.prompts >= mod.pausedUntil
     if (isDue && mod.capturing === null && (await current($)) !== null) startCapture($)
 
     return next(e)
