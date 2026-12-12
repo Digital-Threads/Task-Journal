@@ -7,7 +7,8 @@ use clap::Parser;
 use rmcp::{
     handler::server::wrapper::{Json, Parameters},
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, Implementation, InitializeRequestParams,
+        InitializeResult, ServerCapabilities, ServerConfig,
     },
     tool, tool_handler, tool_router,
     transport::io::stdio,
@@ -126,15 +127,50 @@ fn cached_open(state_path: &Path) -> anyhow::Result<Arc<Mutex<Connection>>> {
     Ok(arc)
 }
 
-/// MCP instructions delivered to every Claude Code session where this plugin is installed.
-/// This is the primary mechanism for self-contained plugin behavior — no manual CLAUDE.md edits needed.
-const MCP_INSTRUCTIONS: &str = r#"Task Journal keeps why the work went the way it did; the code only shows what changed.
-When real work starts, resume an open task (task_search status="open", then task_pack) or open one with task_create and a one-sentence goal.
-Record as it happens with event_add: decision (pass the alternatives you weighed), rejection (an approach ruled out, and why), finding (a fact checked in code or logs), evidence (what a test or run proved), constraint (an outside limit).
+/// Instructions for Claude Code with the plugin's mod: the mod records the
+/// journal by itself, so the agent only reads it.
+const INSTRUCTIONS_WITH_MOD: &str = r#"Task Journal records this project's decisions by itself: do not write to it while you work.
+When the user asks why something is the way it is, where a decision came from, or what happened before, read it: task_pack(task_id) for a task, task_search(query) to find one (archive=true for the old journal).
+Write only when the user asks you to: event_add, with why and decided_by for a decision.
+"#;
+
+/// Instructions for every other client (Codex and the rest have no mod), where
+/// the agent keeps the journal by hand.
+const INSTRUCTIONS_MANUAL: &str = r#"Task Journal keeps why the work went the way it did; the code only shows what changed.
+When real work starts, resume an open task (task_search status="open", then task_pack) or open one with task_create and a one-sentence goal (line=<id> joins an open line of work).
+Record as it happens with event_add: decision (pass the alternatives you weighed), rejection (an approach ruled out, and why), finding (a fact checked in code or logs), evidence (what a test or run proved), constraint (an outside limit). A decision or rejection also needs why and decided_by (user, agent or together).
 Write in the user's language, short and specific: files, lines, ids, numbers.
 One task per objective. The journal is append-only: fix an entry with a correction event (corrects=<event_id>).
 When the work is done, close the task with task_close(reason, outcome).
 "#;
+
+/// The first Claude Code version that loads the plugin's mod (the mod's
+/// `engines["claude-code"]` floor). An older one loads this server but not
+/// the mod, so nothing would record the journal.
+const MOD_MIN_VERSION: (u64, u64, u64) = (2, 1, 346);
+
+/// Whether a `MAJOR.MINOR.PATCH` version is at least `MOD_MIN_VERSION`. A
+/// trailing `-pre-release` or `+build` suffix is ignored; anything that does
+/// not parse counts as too old.
+fn claude_code_has_mod(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<Option<u64>> = core.split('.').map(|p| p.parse().ok()).collect();
+
+    match parts.as_slice() {
+        [Some(major), Some(minor), Some(patch)] => (*major, *minor, *patch) >= MOD_MIN_VERSION,
+        _ => false,
+    }
+}
+
+/// The instructions for the client that sent `initialize`. Only Claude Code
+/// (client name `claude-code`) with the mod gets the read-only text.
+fn instructions_for(client: &Implementation) -> &'static str {
+    if client.name == "claude-code" && claude_code_has_mod(&client.version) {
+        INSTRUCTIONS_WITH_MOD
+    } else {
+        INSTRUCTIONS_MANUAL
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct TaskJournalServer;
@@ -819,7 +855,22 @@ impl ServerHandler for TaskJournalServer {
                 "task-journal",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(MCP_INSTRUCTIONS)
+            .with_instructions(INSTRUCTIONS_MANUAL)
+    }
+
+    /// The default `initialize`, except that the instructions depend on the
+    /// client: `get_info` has no client, so it carries the manual text.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+
+        let mut result = self.negotiate_initialize(&request)?;
+        result.instructions = Some(instructions_for(&request.client_info).to_string());
+
+        Ok(result)
     }
 
     async fn call_tool(
@@ -997,10 +1048,6 @@ mod tests {
         keys
     }
 
-    /// Claude Code truncates MCP server instructions and tool descriptions at
-    /// 2,048 characters (`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`, 2.1.280).
-    /// The ritual only works if the agent reads all of it, so the instructions
-    /// must stay under the cap — with room to breathe before the next edit.
     #[test]
     fn the_server_exposes_exactly_the_five_journal_tools() {
         let mut names: Vec<String> = TaskJournalServer::tool_router()
@@ -1022,14 +1069,21 @@ mod tests {
         );
     }
 
+    /// Claude Code truncates MCP server instructions and tool descriptions at
+    /// 2,048 characters (`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH`, 2.1.280).
+    /// The ritual only works if the agent reads all of it, so the instructions
+    /// must stay under the cap — with room to breathe before the next edit.
     #[test]
-    fn mcp_instructions_fit_the_client_cap() {
+    fn both_instruction_texts_fit_the_client_cap() {
         const CAP: usize = 2048;
-        let len = MCP_INSTRUCTIONS.chars().count();
-        assert!(
-            len <= CAP,
-            "MCP instructions are {len} chars, over the {CAP}-char cap — clients would truncate them"
-        );
+
+        for text in [INSTRUCTIONS_WITH_MOD, INSTRUCTIONS_MANUAL] {
+            let len = text.chars().count();
+            assert!(
+                len <= CAP,
+                "instructions are {len} chars, over the {CAP}-char cap — clients would truncate them"
+            );
+        }
     }
 
     #[test]
@@ -2199,13 +2253,108 @@ mod tests {
     /// "NON-NEGOTIABLE") and length only crowd the context.
     #[test]
     fn instructions_are_short_and_plain() {
-        assert!(MCP_INSTRUCTIONS.lines().count() <= 7, "{MCP_INSTRUCTIONS}");
-        assert!(!MCP_INSTRUCTIONS.contains("NON-NEGOTIABLE"));
-        let shouted = MCP_INSTRUCTIONS
-            .split(|c: char| !c.is_alphabetic())
-            .filter(|w| w.chars().count() > 3 && w.chars().all(|c| c.is_uppercase()))
-            .collect::<Vec<_>>();
-        assert!(shouted.is_empty(), "{shouted:?}");
+        for text in [INSTRUCTIONS_WITH_MOD, INSTRUCTIONS_MANUAL] {
+            assert!(text.lines().count() <= 7, "{text}");
+            assert!(!text.contains("NON-NEGOTIABLE"));
+            let shouted = text
+                .split(|c: char| !c.is_alphabetic())
+                .filter(|w| w.chars().count() > 3 && w.chars().all(|c| c.is_uppercase()))
+                .collect::<Vec<_>>();
+            assert!(shouted.is_empty(), "{shouted:?}");
+        }
+    }
+
+    #[test]
+    fn the_mod_floor_is_2_1_346_and_junk_counts_as_too_old() {
+        assert!(claude_code_has_mod("2.1.346"));
+        assert!(!claude_code_has_mod("2.1.345"));
+        assert!(claude_code_has_mod("2.2.0"));
+        assert!(claude_code_has_mod("3.0.0"));
+        assert!(claude_code_has_mod("2.1.346-beta"));
+        assert!(claude_code_has_mod("2.1.346+build.7"));
+        assert!(!claude_code_has_mod("2.1.345-beta"));
+        assert!(!claude_code_has_mod("garbage"));
+        assert!(!claude_code_has_mod(""));
+        assert!(!claude_code_has_mod("2.1"));
+        assert!(!claude_code_has_mod("2.1.346.1"));
+        assert!(!claude_code_has_mod("2.1.x"));
+    }
+
+    /// A client that only introduces itself, as `initialize` carries it.
+    struct NamedClient {
+        name: &'static str,
+        version: &'static str,
+    }
+
+    impl rmcp::ClientHandler for NamedClient {
+        fn get_info(&self) -> rmcp::model::ClientConfig {
+            rmcp::model::ClientConfig::new(
+                rmcp::model::ClientCapabilities::default(),
+                Implementation::new(self.name, self.version),
+            )
+        }
+    }
+
+    /// The instructions the server answers a real `initialize` with, over an
+    /// in-memory pipe, for a client that names itself `name` / `version`.
+    async fn instructions_sent_to(name: &'static str, version: &'static str) -> String {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(running) = TaskJournalServer.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+
+        let client = NamedClient { name, version }
+            .serve(client_io)
+            .await
+            .unwrap();
+        let text = client
+            .peer_info()
+            .and_then(|info| info.instructions.clone())
+            .expect("the server sends instructions");
+        let _ = client.cancel().await;
+
+        text
+    }
+
+    #[tokio::test]
+    async fn claude_code_gets_read_only_instructions() {
+        // Claude Code 2.1.346 names itself exactly this in `initialize`:
+        // clientInfo {"name":"claude-code","title":"Claude Code","version":"2.1.346"},
+        // protocolVersion "2025-11-25" (checked live on 2026-12-12).
+        let text = instructions_sent_to("claude-code", "2.1.346").await;
+
+        assert_eq!(text, INSTRUCTIONS_WITH_MOD);
+        assert!(!text.contains("Record as it happens"));
+        assert!(text.contains("do not write to it while you work"));
+    }
+
+    #[tokio::test]
+    async fn other_clients_get_manual_instructions() {
+        let text = instructions_sent_to("codex", "0.1.0").await;
+
+        assert_eq!(text, INSTRUCTIONS_MANUAL);
+        assert!(text.contains("event_add"));
+        assert!(text.contains("task_create"));
+        assert!(text.contains("decided_by"));
+        assert!(text.contains("line="));
+    }
+
+    #[tokio::test]
+    async fn old_claude_code_gets_manual_instructions() {
+        // An older Claude Code loads this server but not the mod, so nothing
+        // would record the journal unless the agent does.
+        let text = instructions_sent_to("claude-code", "2.1.300").await;
+
+        assert_eq!(text, INSTRUCTIONS_MANUAL);
+    }
+
+    #[test]
+    fn get_info_without_a_client_carries_the_manual_instructions() {
+        let info = TaskJournalServer.get_info();
+
+        assert_eq!(info.instructions.as_deref(), Some(INSTRUCTIONS_MANUAL));
     }
 
     #[tokio::test]
