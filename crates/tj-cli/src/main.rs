@@ -30,6 +30,15 @@ struct DoctorReport {
     notes: Vec<String>,
 }
 
+/// What `task-journal capture` prints: schema `tj-capture/1`.
+#[derive(Serialize)]
+struct CaptureReport<'a> {
+    schema: &'static str,
+    written: usize,
+    dropped: &'a [tj_core::capture::Dropped],
+    state: tj_core::session_state::SessionState,
+}
+
 impl DoctorReport {
     fn print_human(&self) {
         println!("task-journal doctor");
@@ -586,6 +595,24 @@ enum Commands {
         #[arg(long)]
         prefer: Option<String>,
     },
+    /// Write the mod's analysis of a conversation segment: the JSON on stdin
+    /// (`{"tasks": [...]}`) becomes journal events. Prints one line of JSON:
+    /// how many events were written, the entries dropped and why, and the
+    /// session's state after it. Schema `tj-capture/1`.
+    Capture {
+        /// The session the segment belongs to.
+        #[arg(long)]
+        session: String,
+        /// Path of the session's transcript file.
+        #[arg(long)]
+        transcript: String,
+        /// Start of the analysed segment.
+        #[arg(long)]
+        from: String,
+        /// End of the analysed segment.
+        #[arg(long)]
+        to: String,
+    },
     /// Close a task (writes a `close` event).
     Close {
         task_id: String,
@@ -920,12 +947,6 @@ fn real_main() -> Result<()> {
             // Same guards as the MCP tool: nothing is written for a bad
             // passport, and a mistyped id must not leave an orphan event.
             let event_type = parse_event_type(&r#type)?;
-            if alternatives.is_some() && event_type != tj_core::event::EventType::Decision {
-                anyhow::bail!(
-                    "`--alternatives` is only valid on a `decision` event (got `{}`)",
-                    r#type
-                );
-            }
             if next.is_some() && event_type != tj_core::event::EventType::Checkpoint {
                 anyhow::bail!(
                     "`--next` is only valid on a `checkpoint` event (got `{}`)",
@@ -1044,6 +1065,64 @@ fn real_main() -> Result<()> {
             };
 
             println!("{}", serde_json::to_string(&answer)?);
+        }
+        Commands::Capture {
+            session,
+            transcript,
+            from,
+            to,
+        } => {
+            // Parsed before the journal is touched: a bad answer writes nothing.
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            let input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
+                .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
+
+            let cwd = std::env::current_dir()?;
+            let project_hash = tj_core::project_hash::from_path(&cwd)?;
+            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
+            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
+            let conn = tj_core::db::open(&state_path)?;
+            tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+
+            let ctx = tj_core::capture::CaptureContext {
+                project_hash: project_hash.clone(),
+                session_id: session.clone(),
+                transcript,
+                from,
+                to,
+            };
+            let mut plan = tj_core::capture::plan(&conn, &ctx, &input)?;
+
+            // The same close harvest as `close`: the commit, branch and PR of
+            // this checkout, so the closed brief shows what shipped.
+            let close = tj_core::event::EventType::Close;
+            if plan.events.iter().any(|e| e.event_type == close) {
+                let artifacts = tj_core::harvest::harvest(&cwd);
+                for event in plan.events.iter_mut().filter(|e| e.event_type == close) {
+                    tj_core::harvest::stamp(event, &artifacts);
+                }
+            }
+
+            // One block under one lock: a concurrent capture can't interleave.
+            if !plan.events.is_empty() {
+                tj_core::storage::JsonlWriter::open(&events_path)?.append_all(&plan.events)?;
+                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+            }
+
+            let state = tj_core::session_state::session_state(
+                &conn,
+                &project_hash,
+                Some(&session),
+                plan.current_task.as_deref(),
+            )?;
+            let report = CaptureReport {
+                schema: tj_core::capture::SCHEMA,
+                written: plan.events.len(),
+                dropped: &plan.dropped,
+                state,
+            };
+            println!("{}", serde_json::to_string(&report)?);
         }
         Commands::Close {
             task_id,

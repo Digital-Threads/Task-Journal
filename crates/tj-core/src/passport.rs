@@ -120,8 +120,20 @@ fn filled(field: &Option<String>) -> bool {
 /// Checks `p` against the rules for `kind`. A `decision` and a `rejection`
 /// need `why` and `decided_by`; with `strict` (written by capture, which
 /// parses a conversation) they also need `grew_from` and `source`.
-/// `alternatives` belong to a `decision` only. Other kinds pass.
+/// `alternatives` belong to a `decision` only, on every kind. Other kinds
+/// pass.
 pub fn check(kind: EventType, p: &Passport, strict: bool) -> Result<(), String> {
+    if kind != EventType::Decision && !p.alternatives.is_empty() {
+        let hint = if kind == EventType::Rejection {
+            "; for a rejection put the reason in `why`"
+        } else {
+            ""
+        };
+        return Err(format!(
+            "`alternatives` is only valid on a `decision` (got `{}`){hint}",
+            format!("{kind:?}").to_lowercase()
+        ));
+    }
     if !matches!(kind, EventType::Decision | EventType::Rejection) {
         return Ok(());
     }
@@ -138,12 +150,6 @@ pub fn check(kind: EventType, p: &Passport, strict: bool) -> Result<(), String> 
         return Err(format!(
             "a {name} needs `decided_by`: user, agent or together"
         ));
-    }
-    if kind == EventType::Rejection && !p.alternatives.is_empty() {
-        return Err(
-            "`alternatives` is only valid on a `decision`; for a rejection put the reason in `why`"
-                .into(),
-        );
     }
     if strict {
         if !filled(&p.grew_from) {
@@ -231,6 +237,23 @@ mod tests {
         assert!(err.contains("alternatives"), "{err}");
 
         assert!(check(EventType::Decision, &with_alts, false).is_ok());
+    }
+
+    #[test]
+    fn alternatives_on_any_other_kind_are_refused() {
+        let with_alts = Passport {
+            alternatives: full().alternatives,
+            ..Passport::default()
+        };
+
+        for kind in [EventType::Finding, EventType::Checkpoint, EventType::Open] {
+            let err = check(kind, &with_alts, false).unwrap_err();
+            assert!(
+                err.contains("alternatives") && err.contains("decision"),
+                "{kind:?}: {err}"
+            );
+        }
+        assert!(check(EventType::Finding, &Passport::default(), true).is_ok());
     }
 
     #[test]

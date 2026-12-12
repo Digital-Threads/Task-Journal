@@ -611,15 +611,6 @@ impl TaskJournalServer {
                 std::fs::create_dir_all(events_path.parent().unwrap())?;
 
                 let event_type = parse_event_type(&p.event_type)?;
-                // Structured alternatives are decision-only. Reject them on
-                // any other type with a clear error rather than silently
-                // dropping the payload.
-                if p.alternatives.is_some() && event_type != tj_core::event::EventType::Decision {
-                    anyhow::bail!(
-                        "`alternatives` is only valid on a `decision` event (got `{}`)",
-                        p.event_type
-                    );
-                }
                 if p.next.is_some() && event_type != tj_core::event::EventType::Checkpoint {
                     anyhow::bail!(
                         "`next` is only valid on a `checkpoint` event (got `{}`)",
@@ -1396,7 +1387,9 @@ mod tests {
                 text: "some finding".into(),
                 corrects: None,
                 supersedes: None,
-                alternatives: Some(serde_json::json!([{"option": "x", "chosen": true}])),
+                alternatives: Some(serde_json::json!([
+                    {"option": "x", "chosen": true, "rationale": "r"}
+                ])),
                 session_id: None,
                 ..Default::default()
             }))

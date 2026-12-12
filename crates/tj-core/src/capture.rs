@@ -1,0 +1,1078 @@
+//! Capture: the mod's analysis of a conversation segment, turned into journal
+//! events. [`plan`] checks the analysis against the journal and returns the
+//! events to write, plus every entry it dropped and why; the CLI writes them.
+//! The input is the JSON the mod's model returns (spec, "Что делает разбор",
+//! step 2).
+
+use std::collections::{hash_map, HashMap, HashSet};
+
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::db::TaskKind;
+use crate::event::{Author, Event, EventType, Source};
+use crate::passport::{self, DecidedBy, Passport, SourcePlace};
+
+/// Bumped when a field of the printed result changes meaning.
+pub const SCHEMA: &str = "tj-capture/1";
+
+/// The entry types a capture writes, by their journal names. `checkpoint`
+/// and `close` have fields of their own; lifecycle types and `correction`
+/// are not entries.
+const ACCEPTED: &[(&str, EventType)] = &[
+    ("decision", EventType::Decision),
+    ("rejection", EventType::Rejection),
+    ("finding", EventType::Finding),
+    ("evidence", EventType::Evidence),
+    ("constraint", EventType::Constraint),
+];
+
+/// The analysis: one group per task the segment worked on, in time order.
+#[derive(Debug, Deserialize)]
+pub struct CaptureInput {
+    pub tasks: Vec<Group>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Group {
+    pub task: TaskRef,
+    #[serde(default, deserialize_with = "nullable")]
+    pub entries: Vec<Entry>,
+    #[serde(default)]
+    pub checkpoint: Option<Checkpoint>,
+    #[serde(default)]
+    pub close: Option<Close>,
+}
+
+/// `{"id": "tj-…"}`, or `{"new": {"title", "goal", "line"}}`.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "RefShape<NewTask>")]
+pub enum TaskRef {
+    Existing {
+        id: String,
+    },
+    New {
+        title: String,
+        goal: Option<String>,
+        line: Option<LineRef>,
+    },
+}
+
+/// `{"id": "tj-…"}`, or `{"new": {"title", "goal"}}`.
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "RefShape<NewLine>")]
+pub enum LineRef {
+    Existing { id: String },
+    New { title: String, goal: Option<String> },
+}
+
+/// One entry. `type` and `text` are what it needs; every other field defaults.
+#[derive(Debug, Default, Deserialize)]
+pub struct Entry {
+    #[serde(default, deserialize_with = "nullable")]
+    pub r#type: String,
+    #[serde(default, deserialize_with = "nullable")]
+    pub text: String,
+    pub why: Option<String>,
+    /// `user`, `agent` or `together`; anything else drops the entry.
+    pub decided_by: Option<String>,
+    /// `[{option, chosen, rationale}]`; a malformed list drops the entry.
+    pub alternatives: Option<serde_json::Value>,
+    pub grew_from: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub files: Vec<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub commits: Vec<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub prs: Vec<String>,
+    pub supersedes: Option<String>,
+    /// The entry is about the whole line: it goes to the task's line.
+    #[serde(default, deserialize_with = "nullable")]
+    pub for_line: bool,
+}
+
+/// Where the work stopped (`now`) and the next step.
+#[derive(Debug, Deserialize)]
+pub struct Checkpoint {
+    #[serde(default, deserialize_with = "nullable")]
+    pub now: String,
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Close {
+    #[serde(default, deserialize_with = "nullable")]
+    pub outcome: String,
+}
+
+#[derive(Deserialize)]
+struct RefShape<N> {
+    id: Option<String>,
+    new: Option<N>,
+}
+
+#[derive(Deserialize)]
+struct NewTask {
+    title: String,
+    goal: Option<String>,
+    line: Option<LineRef>,
+}
+
+#[derive(Deserialize)]
+struct NewLine {
+    title: String,
+    goal: Option<String>,
+}
+
+impl TryFrom<RefShape<NewTask>> for TaskRef {
+    type Error = String;
+
+    fn try_from(shape: RefShape<NewTask>) -> Result<Self, String> {
+        match (shape.id, shape.new) {
+            (Some(id), None) => Ok(Self::Existing { id }),
+            (None, Some(new)) => Ok(Self::New {
+                title: new.title,
+                goal: new.goal,
+                line: new.line,
+            }),
+            _ => Err("a group's `task` needs either `id` or `new`".into()),
+        }
+    }
+}
+
+impl TryFrom<RefShape<NewLine>> for LineRef {
+    type Error = String;
+
+    fn try_from(shape: RefShape<NewLine>) -> Result<Self, String> {
+        match (shape.id, shape.new) {
+            (Some(id), None) => Ok(Self::Existing { id }),
+            (None, Some(new)) => Ok(Self::New {
+                title: new.title,
+                goal: new.goal,
+            }),
+            _ => Err("a task's `line` needs either `id` or `new`".into()),
+        }
+    }
+}
+
+/// `null` reads as the field's default, like a missing key.
+fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Where the analysis came from; it rides on every event as `meta.source`.
+#[derive(Debug, Clone)]
+pub struct CaptureContext {
+    pub project_hash: String,
+    pub session_id: String,
+    pub transcript: String,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Default)]
+pub struct CapturePlan {
+    /// In write order.
+    pub events: Vec<Event>,
+    pub dropped: Vec<Dropped>,
+    /// The session's task after the capture: the task of the last group that
+    /// carried anything and was not dropped.
+    pub current_task: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Dropped {
+    pub text: String,
+    pub reason: String,
+}
+
+/// Plans the events for `input`. Reads the journal through `conn` and writes
+/// nothing.
+///
+/// Within a group the order is: the new line's open, the new task's open,
+/// the line's entries, the task's entries, the checkpoint, the close. A
+/// group naming a task that is unknown, closed or a line is dropped whole;
+/// an entry is dropped when its type is not an entry type, its passport
+/// fails the strict check, it supersedes an unknown event, it is `for_line`
+/// on a task outside any line, or it repeats an entry of the same type in
+/// the same task (journal or input; case and spacing ignored).
+pub fn plan(
+    conn: &Connection,
+    ctx: &CaptureContext,
+    input: &CaptureInput,
+) -> anyhow::Result<CapturePlan> {
+    let mut planner = Planner {
+        conn,
+        ctx,
+        seen: HashMap::new(),
+        plan: CapturePlan::default(),
+    };
+    for group in &input.tasks {
+        planner.group(group)?;
+    }
+
+    Ok(planner.plan)
+}
+
+struct Planner<'a> {
+    conn: &'a Connection,
+    ctx: &'a CaptureContext,
+    /// Normalized entry texts per (task, type): the journal's, loaded on
+    /// first use, plus every entry accepted so far.
+    seen: HashMap<(String, &'static str), HashSet<String>>,
+    plan: CapturePlan,
+}
+
+/// The task a group writes to, its line, and the opens of whichever is new.
+struct Target {
+    task_id: String,
+    line_id: Option<String>,
+    opens: Vec<Event>,
+}
+
+impl Planner<'_> {
+    fn group(&mut self, group: &Group) -> anyhow::Result<()> {
+        let target = match self.target(&group.task)? {
+            Ok(target) => target,
+            Err(dropped) => {
+                self.plan.dropped.push(dropped);
+                return Ok(());
+            }
+        };
+
+        let mut line_entries = Vec::new();
+        let mut task_entries = Vec::new();
+        for entry in &group.entries {
+            match self.entry(entry, &target)? {
+                Ok(event) if entry.for_line => line_entries.push(event),
+                Ok(event) => task_entries.push(event),
+                Err(reason) => self.discard(&entry.text, reason),
+            }
+        }
+        let checkpoint = group
+            .checkpoint
+            .as_ref()
+            .and_then(|c| self.checkpoint(c, &target.task_id));
+        let close = group
+            .close
+            .as_ref()
+            .and_then(|c| self.close(c, &target.task_id));
+
+        // A group that carries nothing does not move the session.
+        if !target.opens.is_empty()
+            || !group.entries.is_empty()
+            || group.checkpoint.is_some()
+            || group.close.is_some()
+        {
+            self.plan.current_task = Some(target.task_id);
+        }
+
+        let events = &mut self.plan.events;
+        events.extend(target.opens);
+        events.extend(line_entries);
+        events.extend(task_entries);
+        events.extend(checkpoint);
+        events.extend(close);
+
+        Ok(())
+    }
+
+    /// Resolves a group's task; `Err` drops the whole group.
+    fn target(&self, task: &TaskRef) -> anyhow::Result<Result<Target, Dropped>> {
+        let dropped = |text: &str, reason: String| Dropped {
+            text: text.to_string(),
+            reason: format!("{reason}; the group is dropped"),
+        };
+
+        match task {
+            TaskRef::Existing { id } => {
+                let row: Option<(String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT kind, status FROM tasks WHERE task_id = ?1 AND project_hash = ?2",
+                        [id, &self.ctx.project_hash],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let reason = match row.as_ref().map(|(k, s)| (k.as_str(), s.as_str())) {
+                    None => format!("task {id} does not exist"),
+                    Some(("line", _)) => format!("{id} is a line, not a task"),
+                    Some((_, "closed")) => format!("task {id} is closed"),
+                    Some(_) => {
+                        let line_id = crate::lines::line_of(self.conn, id)?.map(|(line, _)| line);
+                        return Ok(Ok(Target {
+                            task_id: id.clone(),
+                            line_id,
+                            opens: Vec::new(),
+                        }));
+                    }
+                };
+
+                Ok(Err(dropped(id, reason)))
+            }
+            TaskRef::New { title, goal, line } => {
+                let mut opens = Vec::new();
+                let line_id = match line {
+                    None => None,
+                    Some(LineRef::Existing { id }) => {
+                        if let Err(e) = crate::lines::check_line(self.conn, id) {
+                            return Ok(Err(dropped(title, e.to_string())));
+                        }
+                        Some(id.clone())
+                    }
+                    Some(LineRef::New { title, goal }) => {
+                        let open = self.open(TaskKind::Line, title, goal.as_deref(), None);
+                        let id = open.task_id.clone();
+                        opens.push(open);
+                        Some(id)
+                    }
+                };
+                let open = self.open(TaskKind::Task, title, goal.as_deref(), line_id.as_deref());
+                let task_id = open.task_id.clone();
+                opens.push(open);
+
+                Ok(Ok(Target {
+                    task_id,
+                    line_id,
+                    opens,
+                }))
+            }
+        }
+    }
+
+    /// Checks one entry and builds its event; `Err` is why it is dropped.
+    fn entry(&mut self, entry: &Entry, target: &Target) -> anyhow::Result<Result<Event, String>> {
+        let Some(&(type_name, kind)) = ACCEPTED.iter().find(|(name, _)| *name == entry.r#type)
+        else {
+            return Ok(Err(format!(
+                "entry type `{}` is not accepted (expected decision, rejection, finding, \
+                 evidence or constraint)",
+                entry.r#type
+            )));
+        };
+        if entry.text.trim().is_empty() {
+            return Ok(Err("an entry needs `text`".into()));
+        }
+        let task_id = match (entry.for_line, &target.line_id) {
+            (false, _) => &target.task_id,
+            (true, Some(line)) => line,
+            (true, None) => {
+                return Ok(Err(format!(
+                    "`for_line` on {}, which is in no line",
+                    target.task_id
+                )))
+            }
+        };
+
+        let passport = match self.passport(entry) {
+            Ok(p) => p,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Err(reason) = passport::check(kind, &passport, true) {
+            return Ok(Err(reason));
+        }
+        if let Some(id) = &entry.supersedes {
+            if !event_exists(self.conn, id)? {
+                return Ok(Err(format!("supersedes {id}, which does not exist")));
+            }
+        }
+        if self.repeats(task_id, type_name, &entry.text)? {
+            return Ok(Err(format!("repeats a {type_name} already in {task_id}")));
+        }
+
+        let mut event = self.event(
+            task_id,
+            kind,
+            entry.text.clone(),
+            &passport,
+            !entry.for_line,
+        );
+        event.refs.files = entry.files.clone();
+        event.refs.commits = entry.commits.clone();
+        event.refs.prs = entry.prs.clone();
+        event.supersedes = entry.supersedes.clone();
+
+        Ok(Ok(event))
+    }
+
+    fn checkpoint(&mut self, checkpoint: &Checkpoint, task_id: &str) -> Option<Event> {
+        if checkpoint.now.trim().is_empty() {
+            self.discard(&checkpoint.now, "a checkpoint needs `now`".into());
+            return None;
+        }
+
+        let mut event = self.event(
+            task_id,
+            EventType::Checkpoint,
+            checkpoint.now.clone(),
+            &self.source_only(),
+            true,
+        );
+        if let Some(next) = checkpoint.next.as_deref().filter(|n| !n.trim().is_empty()) {
+            event.meta["next"] = serde_json::json!(next);
+        }
+
+        Some(event)
+    }
+
+    fn close(&mut self, close: &Close, task_id: &str) -> Option<Event> {
+        if close.outcome.trim().is_empty() {
+            self.discard(&close.outcome, "a close needs `outcome`".into());
+            return None;
+        }
+
+        let mut event = self.event(
+            task_id,
+            EventType::Close,
+            close.outcome.clone(),
+            &self.source_only(),
+            true,
+        );
+        event.meta["outcome"] = serde_json::json!(close.outcome);
+
+        Some(event)
+    }
+
+    /// The open event of a new task or line. A line's carries no session: a
+    /// line never becomes the session's task.
+    fn open(&self, kind: TaskKind, title: &str, goal: Option<&str>, line: Option<&str>) -> Event {
+        let is_line = kind == TaskKind::Line;
+        let mut event = self.event(
+            &crate::new_task_id(),
+            EventType::Open,
+            title.to_string(),
+            &self.source_only(),
+            !is_line,
+        );
+
+        event.meta["title"] = serde_json::json!(title);
+        if let Some(goal) = goal {
+            event.meta["goal"] = serde_json::json!(goal);
+        }
+        if let Some(line) = line {
+            event.meta["parent_id"] = serde_json::json!(line);
+        }
+        if is_line {
+            event.meta["kind"] = serde_json::json!("line");
+        }
+
+        event
+    }
+
+    /// A capture event with `passport`; `bind` stamps the session.
+    fn event(
+        &self,
+        task_id: &str,
+        kind: EventType,
+        text: String,
+        passport: &Passport,
+        bind: bool,
+    ) -> Event {
+        let mut event = Event::new(task_id, kind, Author::Agent, Source::Capture, text);
+        passport::write(&mut event.meta, passport);
+        if bind {
+            crate::session_id::stamp_session_id(&mut event.meta, Some(&self.ctx.session_id));
+        }
+
+        event
+    }
+
+    fn passport(&self, entry: &Entry) -> Result<Passport, String> {
+        let decided_by = entry
+            .decided_by
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::parse::<DecidedBy>)
+            .transpose()?;
+        let alternatives = match &entry.alternatives {
+            Some(value) => passport::parse_alternatives(value)?,
+            None => Vec::new(),
+        };
+
+        Ok(Passport {
+            why: entry.why.clone(),
+            decided_by,
+            alternatives,
+            grew_from: entry.grew_from.clone(),
+            ..self.source_only()
+        })
+    }
+
+    fn source_only(&self) -> Passport {
+        Passport {
+            source: Some(SourcePlace {
+                session_id: self.ctx.session_id.clone(),
+                transcript: self.ctx.transcript.clone(),
+                from: self.ctx.from.clone(),
+                to: self.ctx.to.clone(),
+            }),
+            ..Passport::default()
+        }
+    }
+
+    /// Whether `text` repeats an entry of `type_name` in `task_id`; when it
+    /// does not, it is remembered, so a later repeat in the input is caught.
+    fn repeats(
+        &mut self,
+        task_id: &str,
+        type_name: &'static str,
+        text: &str,
+    ) -> anyhow::Result<bool> {
+        let seen = match self.seen.entry((task_id.to_string(), type_name)) {
+            hash_map::Entry::Occupied(slot) => slot.into_mut(),
+            hash_map::Entry::Vacant(slot) => slot.insert(recorded(self.conn, task_id, type_name)?),
+        };
+
+        Ok(!seen.insert(normalize(text)))
+    }
+
+    fn discard(&mut self, text: &str, reason: String) {
+        self.plan.dropped.push(Dropped {
+            text: text.to_string(),
+            reason,
+        });
+    }
+}
+
+/// The normalized texts of `task_id`'s entries of `type_name` that no
+/// correction retired. Each text is read from the search index by rowid:
+/// `search_fts.event_id` is unindexed, so a join on it scans the table.
+fn recorded(conn: &Connection, task_id: &str, type_name: &str) -> anyhow::Result<HashSet<String>> {
+    let mut ids = conn.prepare(
+        "SELECT event_id FROM events_index
+         WHERE task_id = ?1 AND type = ?2 AND corrected_by IS NULL",
+    )?;
+    let mut text = conn.prepare("SELECT text FROM search_fts WHERE rowid = ?1")?;
+
+    let mut texts = HashSet::new();
+    for id in ids.query_map([task_id, type_name], |r| r.get::<_, String>(0))? {
+        let found: Option<String> = text
+            .query_row([crate::db::fts_rowid(&id?)], |r| r.get(0))
+            .optional()?;
+        texts.extend(found.as_deref().map(normalize));
+    }
+
+    Ok(texts)
+}
+
+fn event_exists(conn: &Connection, event_id: &str) -> anyhow::Result<bool> {
+    let found = conn
+        .query_row(
+            "SELECT 1 FROM events_index WHERE event_id = ?1",
+            [event_id],
+            |_| Ok(()),
+        )
+        .optional()?;
+
+    Ok(found.is_some())
+}
+
+/// Lowercase, whitespace runs collapsed to one space, edges trimmed.
+fn normalize(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Author, EventType, Source};
+    use serde_json::json;
+
+    // The TempDir rides along so the database outlives the test body.
+    fn conn() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = crate::db::open(dir.path().join("s.sqlite")).unwrap();
+        (dir, conn)
+    }
+
+    fn ctx() -> CaptureContext {
+        CaptureContext {
+            project_hash: "p".into(),
+            session_id: "s1".into(),
+            transcript: "/t/s1.jsonl".into(),
+            from: "2026-12-12T10:00:00Z".into(),
+            to: "2026-12-12T10:05:00Z".into(),
+        }
+    }
+
+    fn run(conn: &Connection, input: serde_json::Value) -> CapturePlan {
+        let input: CaptureInput = serde_json::from_value(input).unwrap();
+        plan(conn, &ctx(), &input).unwrap()
+    }
+
+    /// Index `events` the way ingest does.
+    fn apply(conn: &Connection, events: &[Event]) {
+        for event in events {
+            crate::db::upsert_task_from_event(conn, event, "p").unwrap();
+            crate::db::index_event(conn, event).unwrap();
+        }
+    }
+
+    fn write(conn: &Connection, task: &str, kind: EventType, text: &str, meta: serde_json::Value) {
+        let mut event = Event::new(task, kind, Author::User, Source::Cli, text.into());
+        event.meta = meta;
+        apply(conn, &[event]);
+    }
+
+    fn open(conn: &Connection, task: &str, meta: serde_json::Value) {
+        write(conn, task, EventType::Open, task, meta);
+    }
+
+    /// A decision entry with a full capture passport.
+    fn decision(text: &str, for_line: bool) -> serde_json::Value {
+        json!({
+            "type": "decision", "text": text, "why": "it is simpler", "decided_by": "user",
+            "alternatives": [{"option": "this", "chosen": true, "rationale": "simple"}],
+            "grew_from": "the user asked for it", "files": [], "commits": [], "prs": [],
+            "supersedes": null, "for_line": for_line
+        })
+    }
+
+    fn finding(text: &str) -> serde_json::Value {
+        json!({"type": "finding", "text": text})
+    }
+
+    fn types(plan: &CapturePlan) -> Vec<EventType> {
+        plan.events.iter().map(|e| e.event_type).collect()
+    }
+
+    fn event<'a>(plan: &'a CapturePlan, text: &str) -> &'a Event {
+        plan.events
+            .iter()
+            .find(|e| e.text == text)
+            .unwrap_or_else(|| panic!("no event `{text}` in {:?}", plan.events))
+    }
+
+    #[test]
+    fn input_takes_the_spec_shape() {
+        let input: CaptureInput = serde_json::from_value(json!({"tasks": [
+            {"task": {"id": "tj-1", "title": "echoed back"},
+             "entries": [{"type": "decision", "text": "t", "why": "w", "decided_by": "user",
+                          "alternatives": [{"option": "o", "chosen": false, "rationale": "r"}],
+                          "grew_from": "g", "files": null, "commits": [], "prs": [],
+                          "supersedes": null, "for_line": false, "extra": 1}],
+             "checkpoint": {"now": "n", "next": "x"}, "close": null},
+            {"task": {"new": {"title": "T", "goal": "G",
+                              "line": {"new": {"title": "L", "goal": "LG"}}}}},
+            {"task": {"new": {"title": "T", "goal": "G", "line": {"id": "tj-l"}}},
+             "entries": null},
+            {"task": {"new": {"title": "T", "goal": "G", "line": null}}}
+        ]}))
+        .unwrap();
+
+        assert_eq!(input.tasks.len(), 4);
+        assert!(matches!(&input.tasks[0].task, TaskRef::Existing { id } if id == "tj-1"));
+        assert_eq!(input.tasks[0].entries[0].r#type, "decision");
+        assert!(input.tasks[0].entries[0].files.is_empty());
+        assert!(input.tasks[0].close.is_none());
+        assert!(matches!(
+            &input.tasks[1].task,
+            TaskRef::New { line: Some(LineRef::New { title, .. }), .. } if title == "L"
+        ));
+        assert!(input.tasks[1].checkpoint.is_none());
+        assert!(matches!(
+            &input.tasks[2].task,
+            TaskRef::New { line: Some(LineRef::Existing { id }), .. } if id == "tj-l"
+        ));
+        assert!(matches!(
+            &input.tasks[3].task,
+            TaskRef::New { line: None, .. }
+        ));
+
+        let bad = serde_json::from_value::<CaptureInput>(json!({"tasks": [{"task": {}}]}));
+        assert!(bad.unwrap_err().to_string().contains("`id` or `new`"));
+    }
+
+    #[test]
+    fn capture_opens_a_task_inside_a_new_line() {
+        let (_dir, conn) = conn();
+        let plan = run(
+            &conn,
+            json!({"tasks": [{
+                "task": {"new": {"title": "Fix refresh", "goal": "Tokens refresh in time",
+                                 "line": {"new": {"title": "Auth", "goal": "Login works"}}}},
+                "entries": [finding("The refresh token expires after 5 minutes")],
+                "checkpoint": null, "close": null
+            }]}),
+        );
+
+        assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
+        assert_eq!(
+            types(&plan),
+            [EventType::Open, EventType::Open, EventType::Finding]
+        );
+        let (line, task) = (&plan.events[0], &plan.events[1]);
+        assert_eq!(line.meta["kind"], "line");
+        assert_eq!(line.meta["title"], "Auth");
+        assert_eq!(line.meta["goal"], "Login works");
+        assert_eq!(task.meta["title"], "Fix refresh");
+        assert_eq!(task.meta["goal"], "Tokens refresh in time");
+        assert_eq!(task.meta["parent_id"], line.task_id.as_str());
+        assert_eq!(task.meta["session_id"], "s1");
+        assert_eq!(plan.events[2].task_id, task.task_id);
+        assert_eq!(plan.current_task.as_deref(), Some(task.task_id.as_str()));
+        for e in &plan.events {
+            assert_eq!(e.author, Author::Agent);
+            assert_eq!(e.source, Source::Capture);
+            assert_eq!(e.meta["source"]["session_id"], "s1");
+            assert_eq!(e.meta["source"]["transcript"], "/t/s1.jsonl");
+            assert_eq!(e.meta["source"]["to"], "2026-12-12T10:05:00Z");
+        }
+
+        apply(&conn, &plan.events);
+        assert_eq!(
+            crate::lines::line_of(&conn, &task.task_id).unwrap(),
+            Some((line.task_id.clone(), "Auth".to_string()))
+        );
+    }
+
+    #[test]
+    fn capture_writes_line_decisions_to_the_line() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-line", json!({"title": "Auth", "kind": "line"}));
+        open(
+            &conn,
+            "tj-task",
+            json!({"title": "Fix refresh", "parent_id": "tj-line"}),
+        );
+        open(&conn, "tj-loose", json!({"title": "Loose"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"id": "tj-task"}, "entries": [
+                    decision("Keep tokens in memory", false),
+                    decision("Every service uses one auth client", true)]},
+                {"task": {"id": "tj-loose"}, "entries": [decision("Drop the cache", true)]}
+            ]}),
+        );
+
+        assert_eq!(
+            event(&plan, "Every service uses one auth client").task_id,
+            "tj-line"
+        );
+        assert_eq!(event(&plan, "Keep tokens in memory").task_id, "tj-task");
+        // Line entries come first, though the input listed the task's first.
+        assert_eq!(plan.events[0].task_id, "tj-line");
+
+        // A task outside any line has no line to write to.
+        assert_eq!(plan.dropped.len(), 1, "{:?}", plan.dropped);
+        assert_eq!(plan.dropped[0].text, "Drop the cache");
+        assert!(
+            plan.dropped[0].reason.contains("no line"),
+            "{:?}",
+            plan.dropped
+        );
+    }
+
+    #[test]
+    fn line_entries_do_not_bind_the_session() {
+        let (_dir, conn) = conn();
+        let plan = run(
+            &conn,
+            json!({"tasks": [{
+                "task": {"new": {"title": "Fix refresh", "goal": "g",
+                                 "line": {"new": {"title": "Auth", "goal": "lg"}}}},
+                "entries": [decision("Every service uses one auth client", true)]
+            }]}),
+        );
+        let line_id = plan.events[0].task_id.clone();
+        let task_id = plan.events[1].task_id.clone();
+
+        let on_line: Vec<&Event> = plan
+            .events
+            .iter()
+            .filter(|e| e.task_id == line_id)
+            .collect();
+        assert_eq!(on_line.len(), 2, "the line's open and its decision");
+        for e in on_line {
+            assert!(e.meta.get("session_id").is_none(), "{}", e.meta);
+        }
+
+        apply(&conn, &plan.events);
+        let state = crate::session_state::session_state(&conn, "p", Some("s1"), None).unwrap();
+        assert_eq!(state.active.expect("an active task").task_id, task_id);
+    }
+
+    #[test]
+    fn incomplete_passport_is_dropped_with_a_reason() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-task", json!({"title": "T"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"}, "entries": [
+                {"type": "decision", "text": "Use SQLite", "why": "embedded", "decided_by": "user"},
+                {"type": "rejection", "text": "No Postgres", "decided_by": "user", "grew_from": "g"},
+                finding("WAL is on")
+            ]}]}),
+        );
+
+        assert_eq!(types(&plan), [EventType::Finding]);
+        let reasons: Vec<(&str, &str)> = plan
+            .dropped
+            .iter()
+            .map(|d| (d.text.as_str(), d.reason.as_str()))
+            .collect();
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        assert_eq!(reasons[0].0, "Use SQLite");
+        assert!(reasons[0].1.contains("grew_from"), "{reasons:?}");
+        assert_eq!(reasons[1].0, "No Postgres");
+        assert!(reasons[1].1.contains("why"), "{reasons:?}");
+    }
+
+    #[test]
+    fn duplicates_are_dropped_ignoring_case_and_spacing() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-task", json!({"title": "T"}));
+        write(
+            &conn,
+            "tj-task",
+            EventType::Decision,
+            "Решили  взять X",
+            json!({}),
+        );
+        // A corrected entry is no longer part of the task: repeating it is new.
+        write(&conn, "tj-task", EventType::Finding, "Old port", json!({}));
+        let old = Event::new(
+            "tj-task",
+            EventType::Correction,
+            Author::User,
+            Source::Cli,
+            "wrong".into(),
+        );
+        let old_id = conn
+            .query_row(
+                "SELECT event_id FROM events_index WHERE type = 'finding'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+        apply(
+            &conn,
+            &[Event {
+                corrects: Some(old_id),
+                ..old
+            }],
+        );
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"}, "entries": [
+                decision("решили взять x", false),
+                finding(" Порт  8080 "),
+                finding("порт 8080"),
+                finding("Решили взять X"),
+                finding("old port")
+            ]}]}),
+        );
+
+        let texts: Vec<&str> = plan.events.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, [" Порт  8080 ", "Решили взять X", "old port"]);
+        let dropped: Vec<&str> = plan.dropped.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(dropped, ["решили взять x", "порт 8080"]);
+        assert!(
+            plan.dropped.iter().all(|d| d.reason.contains("repeats")),
+            "{:?}",
+            plan.dropped
+        );
+    }
+
+    #[test]
+    fn two_groups_switch_the_session_task() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-a", json!({"title": "A"}));
+        open(&conn, "tj-b", json!({"title": "B"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"id": "tj-a"}, "entries": [finding("a found")]},
+                {"task": {"id": "tj-b"}, "entries": [finding("b found")]},
+                {"task": {"id": "tj-a"}, "entries": [], "checkpoint": null, "close": null}
+            ]}),
+        );
+        assert_eq!(
+            plan.current_task.as_deref(),
+            Some("tj-b"),
+            "an empty group does not switch"
+        );
+
+        apply(&conn, &plan.events);
+        let state = crate::session_state::session_state(
+            &conn,
+            "p",
+            Some("s1"),
+            plan.current_task.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(state.active.unwrap().task_id, "tj-b");
+
+        let unpinned = crate::session_state::session_state(&conn, "p", Some("s1"), None).unwrap();
+        assert_eq!(unpinned.active.unwrap().task_id, "tj-b");
+    }
+
+    #[test]
+    fn unknown_task_drops_the_group() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-real", json!({"title": "Real"}));
+        open(&conn, "tj-done", json!({"title": "Done"}));
+        write(&conn, "tj-done", EventType::Close, "shipped", json!({}));
+        open(&conn, "tj-line", json!({"title": "Line", "kind": "line"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"id": "tj-nope"}, "entries": [finding("lost 1")],
+                 "checkpoint": {"now": "n", "next": "x"}},
+                {"task": {"id": "tj-done"}, "entries": [finding("lost 2")]},
+                {"task": {"id": "tj-line"}, "entries": [finding("lost 3")]},
+                {"task": {"id": "tj-real"}, "entries": [finding("kept")]},
+                {"task": {"new": {"title": "Inside", "goal": "g", "line": {"id": "tj-real"}}},
+                 "entries": [finding("lost 4")]}
+            ]}),
+        );
+
+        assert_eq!(types(&plan), [EventType::Finding]);
+        assert_eq!(plan.events[0].text, "kept");
+        assert_eq!(plan.current_task.as_deref(), Some("tj-real"));
+
+        let dropped: Vec<(&str, &str)> = plan
+            .dropped
+            .iter()
+            .map(|d| (d.text.as_str(), d.reason.as_str()))
+            .collect();
+        assert_eq!(dropped.len(), 4, "{dropped:?}");
+        assert_eq!(dropped[0].0, "tj-nope");
+        assert!(dropped[0].1.contains("does not exist"), "{dropped:?}");
+        assert!(dropped[1].1.contains("closed"), "{dropped:?}");
+        assert!(dropped[2].1.contains("is a line"), "{dropped:?}");
+        assert_eq!(dropped[3].0, "Inside");
+        assert!(dropped[3].1.contains("not a line"), "{dropped:?}");
+    }
+
+    #[test]
+    fn close_closes_with_the_outcome() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-task", json!({"title": "T"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"},
+                "entries": [finding("all green")],
+                "checkpoint": {"now": "Released", "next": "nothing"},
+                "close": {"outcome": "Shipped in v0.33"}}]}),
+        );
+
+        assert_eq!(
+            types(&plan),
+            [EventType::Finding, EventType::Checkpoint, EventType::Close]
+        );
+        let close = &plan.events[2];
+        assert_eq!(close.text, "Shipped in v0.33");
+        assert_eq!(close.meta["outcome"], "Shipped in v0.33");
+        assert_eq!(close.meta["session_id"], "s1");
+
+        apply(&conn, &plan.events);
+        assert_eq!(
+            crate::db::task_status(&conn, "tj-task").unwrap().as_deref(),
+            Some("closed")
+        );
+        let outcome: String = conn
+            .query_row(
+                "SELECT outcome FROM tasks WHERE task_id = 'tj-task'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome, "Shipped in v0.33");
+    }
+
+    #[test]
+    fn checkpoint_is_written_last() {
+        let (_dir, conn) = conn();
+        let plan = run(
+            &conn,
+            json!({"tasks": [{
+                "task": {"new": {"title": "Parser", "goal": "g",
+                                 "line": {"new": {"title": "Capture", "goal": "lg"}}}},
+                "checkpoint": {"now": "Parser done", "next": "Wire the CLI"},
+                "entries": [finding("The input is one JSON object"),
+                            decision("Captures write through one lock", true)]
+            }]}),
+        );
+
+        assert_eq!(
+            types(&plan),
+            [
+                EventType::Open,
+                EventType::Open,
+                EventType::Decision,
+                EventType::Finding,
+                EventType::Checkpoint
+            ]
+        );
+        let task_id = &plan.events[1].task_id;
+        let last = plan.events.last().unwrap();
+        assert_eq!(&last.task_id, task_id);
+        assert_eq!(last.text, "Parser done");
+        assert_eq!(last.meta["next"], "Wire the CLI");
+        assert_eq!(last.meta["session_id"], "s1");
+    }
+
+    #[test]
+    fn entries_capture_does_not_accept_are_dropped_with_a_reason() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-task", json!({"title": "T"}));
+        write(&conn, "tj-task", EventType::Decision, "Old call", json!({}));
+        let old_id = conn
+            .query_row(
+                "SELECT event_id FROM events_index WHERE type = 'decision'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap();
+
+        let mut replaces = decision("New call", false);
+        replaces["supersedes"] = json!(old_id);
+        let mut dangling = decision("Dangling call", false);
+        dangling["supersedes"] = json!("01NOPE");
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"}, "entries": [
+                {"type": "hypothesis", "text": "maybe"},
+                {"type": "correction", "text": "fix"},
+                {"type": "checkpoint", "text": "here"},
+                {"type": "finding", "text": "  "},
+                {"type": "finding", "text": "with options",
+                 "alternatives": [{"option": "a", "chosen": true, "rationale": "r"}]},
+                {"type": "finding", "text": "by a robot", "decided_by": "robot"},
+                dangling,
+                replaces
+            ]}]}),
+        );
+
+        assert_eq!(types(&plan), [EventType::Decision]);
+        assert_eq!(plan.events[0].supersedes.as_deref(), Some(old_id.as_str()));
+        let reasons: Vec<&str> = plan.dropped.iter().map(|d| d.reason.as_str()).collect();
+        assert_eq!(reasons.len(), 7, "{reasons:?}");
+        assert!(reasons[0].contains("`hypothesis`"), "{reasons:?}");
+        assert!(reasons[1].contains("`correction`"), "{reasons:?}");
+        assert!(reasons[2].contains("`checkpoint`"), "{reasons:?}");
+        assert!(reasons[3].contains("text"), "{reasons:?}");
+        assert!(
+            reasons[4].contains("alternatives") && reasons[4].contains("decision"),
+            "{reasons:?}"
+        );
+        assert!(reasons[5].contains("decided_by"), "{reasons:?}");
+        assert!(reasons[6].contains("01NOPE"), "{reasons:?}");
+    }
+}

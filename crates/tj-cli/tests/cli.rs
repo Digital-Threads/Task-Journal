@@ -2834,3 +2834,147 @@ fn checkpoint_event_stores_next() {
     );
     assert!(err.contains("next") && err.contains("checkpoint"), "{err}");
 }
+
+/// `task-journal capture` for session `session` with `input` on stdin.
+fn capture_cmd(
+    xdg: &std::path::Path,
+    proj: &std::path::Path,
+    session: &str,
+    input: &str,
+) -> assert_cmd::assert::Assert {
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg)
+        .current_dir(proj)
+        .args([
+            "capture",
+            "--session",
+            session,
+            "--transcript",
+            "/t/session.jsonl",
+            "--from",
+            "2026-12-12T10:00:00Z",
+            "--to",
+            "2026-12-12T10:05:00Z",
+        ])
+        .write_stdin(input)
+        .assert()
+}
+
+/// The single line `capture` printed, parsed.
+fn capture_out(
+    xdg: &std::path::Path,
+    proj: &std::path::Path,
+    session: &str,
+    input: &str,
+) -> serde_json::Value {
+    let out = capture_cmd(xdg, proj, session, input)
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out.lines().count(), 1, "{out}");
+
+    serde_json::from_str(&out).unwrap()
+}
+
+#[test]
+fn capture_prints_state_v2() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    let input = serde_json::json!({"tasks": [{
+        "task": {"new": {"title": "Fix refresh", "goal": "Tokens refresh in time", "line": null}},
+        "entries": [
+            {"type": "finding", "text": "The token expires after 5 minutes"},
+            {"type": "decision", "text": "Refresh one minute early"}
+        ],
+        "checkpoint": {"now": "Timer written", "next": "Test it"},
+        "close": null
+    }]});
+    let out = capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+
+    assert_eq!(out["schema"], "tj-capture/1");
+    assert_eq!(out["written"], 3, "{out}");
+    assert_eq!(out["dropped"][0]["text"], "Refresh one minute early");
+    assert!(out["dropped"][0]["reason"]
+        .as_str()
+        .is_some_and(|r| r.contains("why")));
+    assert_eq!(out["state"]["schema"], "tj-state/2");
+    assert_eq!(out["state"]["session_id"], "s1");
+    assert_eq!(out["state"]["active"]["title"], "Fix refresh");
+    assert_eq!(out["state"]["active"]["counts"]["finding"], 1);
+    let task_id = out["state"]["active"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let journal = read_events_jsonl(xdg.path());
+
+    // Nothing worth keeping: nothing written, the session keeps its task.
+    let empty = capture_out(xdg.path(), proj.path(), "s1", r#"{"tasks": []}"#);
+    assert_eq!(empty["written"], 0);
+    assert_eq!(empty["dropped"], serde_json::json!([]));
+    assert_eq!(empty["state"]["active"]["task_id"], task_id.as_str());
+
+    // Not JSON, or not the shape: exit 1, a clear message, nothing written.
+    for bad in [
+        "not json",
+        r#"{"task": []}"#,
+        r#"{"tasks": [{"task": {}}]}"#,
+    ] {
+        let err = capture_cmd(xdg.path(), proj.path(), "s1", bad)
+            .failure()
+            .get_output()
+            .stderr
+            .clone();
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("capture input"), "{bad}: {err}");
+    }
+    assert_eq!(read_events_jsonl(xdg.path()), journal);
+}
+
+#[test]
+fn concurrent_captures_lose_nothing() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Shared"]);
+
+    let captures: Vec<_> = ["s-a", "s-b"]
+        .into_iter()
+        .map(|session| {
+            let entries: Vec<serde_json::Value> = (0..50)
+                .map(|i| serde_json::json!({"type": "finding", "text": format!("{session} finding {i}")}))
+                .collect();
+            let input = serde_json::json!({"tasks": [{"task": {"id": task}, "entries": entries}]});
+            let (xdg, proj) = (xdg.path().to_path_buf(), proj.path().to_path_buf());
+
+            std::thread::spawn(move || capture_out(&xdg, &proj, session, &input.to_string()))
+        })
+        .collect();
+    for capture in captures {
+        assert_eq!(capture.join().unwrap()["written"], 50);
+    }
+
+    let rebuilt = tj_out(xdg.path(), proj.path(), &["rebuild-state"]);
+    assert!(rebuilt.starts_with("rebuilt 101 events"), "{rebuilt}");
+
+    // Every line parses, and each capture's lines form one unbroken run.
+    let journal = read_events_jsonl(xdg.path());
+    let sessions: Vec<String> = journal
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["type"] == "finding")
+        .map(|v| v["meta"]["session_id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(sessions.len(), 100);
+    assert_eq!(sessions.windows(2).filter(|w| w[0] != w[1]).count(), 1);
+
+    let state = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["state", "--session", "s-a", "--prefer", &task],
+    );
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(state["active"]["counts"]["finding"], 100);
+}
