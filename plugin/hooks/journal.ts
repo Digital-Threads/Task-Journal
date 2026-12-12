@@ -20,6 +20,7 @@ export type JournalState = {
 
 export const STATE_SCHEMA = 'tj-state/2'
 export const CANDIDATES_SCHEMA = 'tj-candidates/1'
+export const CAPTURE_SCHEMA = 'tj-capture/1'
 
 // The `task-journal candidates` output: open tasks and lines that may be the
 // work a new session is about, and the task the session is on already.
@@ -41,6 +42,48 @@ export type Current = {
 
 export type Candidates = { current: Current | null; candidates: Candidate[] }
 
+// The `task-journal capture` input, the JSON the capture's model answers
+// (`CaptureInput` in crates/tj-core/src/capture.rs). Typed as the core keeps
+// it: the core reads looser input (a null for any optional field, an unknown
+// `type` or `decided_by`) and drops the entry instead of failing the input.
+// One group per task the segment worked on, in time order.
+export type CaptureInput = { tasks: CaptureGroup[] }
+
+// A task or line by its id, or a new one.
+export type CaptureRef<New> = { id: string } | { new: New }
+
+export type CaptureLine = { title: string; goal?: string | null }
+
+export type CaptureTask = { title: string; goal?: string | null; line?: CaptureRef<CaptureLine> | null }
+
+export type CaptureGroup = {
+  task: CaptureRef<CaptureTask>
+  entries?: CaptureEntry[] | null
+  checkpoint?: { now: string; next?: string | null } | null
+  close?: { outcome: string } | null
+}
+
+export type CaptureEntry = {
+  type: 'decision' | 'rejection' | 'finding' | 'evidence' | 'constraint'
+  text: string
+  why?: string | null
+  decided_by?: 'user' | 'agent' | 'together' | null
+  // On a decision only.
+  alternatives?: { option: string; chosen: boolean; rationale: string }[] | null
+  grew_from?: string | null
+  files?: string[] | null
+  commits?: string[] | null
+  prs?: string[] | null
+  // The id of an earlier entry this one replaces.
+  supersedes?: string | null
+  // The entry holds for the task's whole line, and is written there.
+  for_line?: boolean | null
+}
+
+// What `task-journal capture` prints: how many events it wrote, and the
+// session's state after them.
+export type Captured = { written: number; state: JournalState }
+
 // `mcp__plugin_task-journal_task-journal__event_add` when the server comes
 // with the plugin, `mcp__task-journal__event_add` when it was wired by hand.
 const JOURNAL_TOOL = /^mcp__(?:plugin_task-journal_)?task-journal__([a-z_]+)$/
@@ -60,6 +103,11 @@ export function parseState(stdout: string): JournalState | null {
     return null
   }
 
+  return stateOf(raw)
+}
+
+// A parsed state, alone or inside another output; null when it is not this schema.
+function stateOf(raw: unknown): JournalState | null {
   if (typeof raw !== 'object' || raw === null) return null
   const v = raw as Record<string, unknown>
   if (v.schema !== STATE_SCHEMA) return null
@@ -217,4 +265,158 @@ export function parsePick(reply: string, candidates: Candidate[]): string | null
 /** Whether a prompt is the user's own: typed, or sent from a phone. No origin counts as typed. */
 export function isOwnPrompt(origin: string | undefined): boolean {
   return origin === undefined || origin === 'composer' || origin === 'bridge'
+}
+
+// A commit, or a pull request opened or merged: a piece of work done. Git may
+// take options before its command (`git -C dir commit`).
+const WORK_DONE = [/\bgit(?:\s+-[Cc]\s+\S+|\s+--?[\w-]+(?:=\S+)?)*\s+commit\b/, /\bgh\s+pr\s+(?:create|merge)\b/]
+
+// Commands that test or build: one that failed and later passes is a fix.
+const CHECKS = [
+  /\bcargo\s+(?:\+\S+\s+)?(?:test|nextest|build|check|clippy)\b/,
+  /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|check|lint|typecheck)\b/,
+  /\b(?:pytest|jest|vitest|tsc|phpunit|rspec)\b/,
+  /\bpython3?\s+-m\s+(?:pytest|unittest)\b/,
+  /\bgo\s+(?:test|build|vet)\b/,
+  /\bmake\s+(?:test|check|build)\b/,
+  /\b(?:mvn|gradle|gradlew|dotnet)\s+(?:test|build|verify|check)\b/,
+  /\bclaude\s+plugin\s+(?:test|validate)\b/,
+]
+
+/** A command as `failing` keeps it: trimmed, each run of whitespace one space. */
+export function normalizeCommand(command: string): string {
+  return command.trim().replace(/\s+/g, ' ')
+}
+
+/** Whether a Bash command commits, or opens or merges a pull request. */
+export function isWorkDone(command: string): boolean {
+  return WORK_DONE.some((pattern) => pattern.test(command))
+}
+
+/** Whether a Bash command runs tests or a build. */
+export function isCheckCommand(command: string): boolean {
+  return CHECKS.some((pattern) => pattern.test(command))
+}
+
+// How much of the agent's last answer, and of an entry already recorded, the
+// capture prompt carries.
+const ANSWER_CHARS = 8_000
+const ENTRY_CHARS = 300
+
+const goalOf = (goal: string | null) => (goal === null ? '' : ` - ${goal.slice(0, GOAL_CHARS)}`)
+
+/**
+ * What the fork of the main thread is asked: the conversation since `from`
+ * (all of it when null) turned into the JSON `task-journal capture` takes.
+ * It rides on every capture, so it stays short.
+ */
+export function capturePrompt(input: { candidates: Candidates; lastAnswer: string; from: string | null }): string {
+  const { current, candidates } = input.candidates
+  const recorded =
+    current === null
+      ? ['(no task yet)']
+      : [
+          `${current.task_id}${current.line === null ? '' : ` (in line ${current.line})`}: ${current.title}${goalOf(current.goal)}`,
+          ...current.recent.map((r) => `- ${r.event_id} ${r.type}: ${r.text.slice(0, ENTRY_CHARS)}`),
+        ]
+  const others = candidates.map(
+    (c) => `- ${c.task_id} (${c.kind}${c.line === null ? '' : ` in line ${c.line}`}): ${c.title}${goalOf(c.goal)}`,
+  )
+  const answer = input.lastAnswer.trim()
+
+  return [
+    'Task Journal capture. You have no tools here: answer at once, with the JSON alone.',
+    '',
+    input.from === null
+      ? 'Read the whole conversation above.'
+      : `Read the conversation above from ${input.from} on; what came before it is captured already.`,
+    'Keep what someone needs months later to see why the work went this way: decisions, rejected approaches (rejection), findings (facts checked in code or logs), evidence (what a test or run showed), constraints (outside limits). Leave out chatter, routine steps and what is recorded already.',
+    '',
+    'Answer with one JSON object:',
+    '{"tasks": [{"task": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…", "line": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…"}} | null}},',
+    '  "entries": [{"type": "decision|rejection|finding|evidence|constraint", "text": "…", "why": "…", "decided_by": "user|agent|together",',
+    '    "alternatives": [{"option": "…", "chosen": false, "rationale": "…"}], "grew_from": "…", "files": [], "commits": [], "prs": [], "supersedes": null, "for_line": false}],',
+    '  "checkpoint": {"now": "…", "next": "…"} | null, "close": {"outcome": "…"} | null}]}',
+    '',
+    '- One group per task the work was on, in time order. Work on a task or line listed below goes under its id; other work gets a new task, in a listed line when it belongs to one.',
+    '- A decision or a rejection needs why, decided_by (who decided) and grew_from (the request or problem it came from). alternatives (what else was weighed, and why not) go on a decision only; a rejection gives its reason in why.',
+    '- files, commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line. supersedes: the id of an entry this one replaces.',
+    "- Write the meaning, not the words: short, in the user's language. Each text reads on its own, without this conversation: full file paths, ids, numbers; never \"this\", \"as above\" or \"that option\".",
+    '- checkpoint: where the work stopped and the next step. close: only when the user said the task is done.',
+    '- Nothing worth keeping: {"tasks": []}.',
+    '',
+    "The session's task and what it has recorded:",
+    ...recorded,
+    '',
+    'Other open tasks and lines:',
+    ...(others.length === 0 ? ['(none)'] : others),
+    '',
+    "The agent's last answer, which the conversation above may not show yet:",
+    answer === '' ? '(none)' : answer.slice(0, ANSWER_CHARS),
+  ].join('\n')
+}
+
+/**
+ * The capture in the model's reply: the first whole JSON object with a
+ * `tasks` list, bare, inside a ```json fence or among prose. Null when there
+ * is none, as in a reply cut short.
+ */
+export function parseCapture(reply: string): CaptureInput | null {
+  for (let start = reply.indexOf('{'); start !== -1; start = reply.indexOf('{', start + 1)) {
+    const end = objectEnd(reply, start)
+    if (end === -1) continue
+
+    let raw: unknown
+    try {
+      raw = JSON.parse(reply.slice(start, end + 1))
+    } catch {
+      continue
+    }
+
+    const tasks = (raw as { tasks?: unknown } | null)?.tasks
+    if (Array.isArray(tasks)) return { tasks: tasks as CaptureGroup[] }
+  }
+
+  return null
+}
+
+// Where the object that opens at `start` closes: the index of its `}`, or -1
+// when the text ends first. Braces inside strings do not count.
+function objectEnd(text: string, start: number): number {
+  let depth = 0
+  let isInString = false
+
+  for (let i = start; i < text.length; i++) {
+    const c = text[i]
+    if (isInString) {
+      if (c === '\\') i++
+      else if (c === '"') isInString = false
+    } else if (c === '"') {
+      isInString = true
+    } else if (c === '{') {
+      depth++
+    } else if (c === '}' && --depth === 0) {
+      return i
+    }
+  }
+
+  return -1
+}
+
+/** The `task-journal capture` output, or null when it is not this schema. */
+export function parseCaptured(stdout: string): Captured | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout)
+  } catch {
+    return null
+  }
+
+  if (typeof raw !== 'object' || raw === null) return null
+  const v = raw as Record<string, unknown>
+  if (v.schema !== CAPTURE_SCHEMA) return null
+
+  const state = stateOf(v.state)
+
+  return state === null ? null : { written: typeof v.written === 'number' ? v.written : 0, state }
 }

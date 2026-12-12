@@ -4,13 +4,16 @@
 export type SessionMemory = {
   // The task the session is on.
   pinned: string | null
-  // The task the last capture was written to.
+  // Where the last capture's segment ended (ISO-8601, UTC): the next one
+  // starts there. Null before the first capture.
   capturedTo: string | null
-  // User prompts seen so far in the session.
+  // The user's own prompts since the last capture.
   prompts: number
-  // Whether work (an edit or a command) happened since the last capture.
+  // Whether work was done since the last capture: a commit, a pull request,
+  // or a check that failed and then passed.
   workDone: boolean
-  // Commands that failed since the last capture, for the next one to look at.
+  // Check commands (tests, builds) that failed and have not passed since, as
+  // normalized; one passing again is a fix.
   failing: string[]
   // Whether a fresh brief of the task is due for the model.
   briefDue: boolean

@@ -175,16 +175,30 @@ type Beneath = {
   active?: () => unknown
   // What `$.state` holds for the mod when the session starts (a resume).
   memory?: SessionMemory
+  // What the fork of the main thread answers (`{"tasks": []}` when not
+  // given); a function stands for one that answers late or not at all.
+  forked?: string | ((next: { signal: AbortSignal }) => Promise<unknown>)
+  // `task-journal capture` fails as a CLI that refuses the input does.
+  isCaptureFailing?: boolean
 }
 
+// The session began at STARTED, and the mocked clock stands at NOW.
+const STARTED = '2026-12-12T10:00:00.000Z'
+const NOW = '2026-12-12T10:30:00.000Z'
+const TRANSCRIPT = '/home/me/.claude/projects/work/session-1.jsonl'
+
 // The CLI answers by its subcommand: `state` holds a task named by `--prefer`
-// (or `active`), `candidates` lists `candidates`, `brief` says whose it is.
+// (or `active`), `candidates` lists `candidates`, `brief` says whose it is,
+// `capture` makes the last group's task the session's (`tj-new` for a new one).
 function attach(on: On, beneath: Beneath = {}) {
-  const clock = mock.clock(on)
+  const clock = mock.clock(on, { now: Date.parse(NOW) })
   const seen = {
     argv: [] as string[][],
     stdin: [] as (string | undefined)[],
     asked: [] as Record<string, unknown>[],
+    forks: [] as Record<string, unknown>[],
+    // Each compaction's input, and how many forks had run by then.
+    compacted: [] as { instructions: unknown; forks: number }[],
     sent: [] as Record<string, unknown>[],
     logged: [] as string[],
     // The mod's `$.state` value and how every write to it was asked to last.
@@ -211,6 +225,17 @@ function attach(on: On, beneath: Beneath = {}) {
 
     if (command === 'brief') return { value: ran(`# brief of ${arg}`) }
 
+    if (command === 'capture') {
+      if (beneath.isCaptureFailing) return { value: { ...ran(''), exitCode: 1, stderr: 'Error: capture input is not valid' } }
+
+      const groups = (JSON.parse(e.init?.stdin ?? '{}') as { tasks: { task: { id?: string } }[] }).tasks
+      const last = groups.at(-1)
+      const active = last === undefined ? (beneath.active?.() ?? null) : { ...TASK, task_id: last.task.id ?? 'tj-new', line: null }
+      const report = { schema: 'tj-capture/1', written: groups.length, dropped: [], state: JSON.parse(state(active)) }
+
+      return { value: ran(JSON.stringify(report)) }
+    }
+
     const active = prefer !== undefined ? { ...TASK, task_id: prefer, line: null } : (beneath.active?.() ?? null)
 
     return { value: ran(state(active)) }
@@ -221,6 +246,15 @@ function attach(on: On, beneath: Beneath = {}) {
 
     return { value: { isAnswered: true, text: beneath.reply ?? 'none', usage: {} } } as never
   })
+  on('model.fork', (_$, e, next) => {
+    seen.forks.push(e as unknown as Record<string, unknown>)
+    if (typeof beneath.forked === 'function') return beneath.forked(next as never).then((value) => ({ value }) as never)
+
+    return { value: { isAnswered: true, text: beneath.forked ?? '{"tasks": []}', usage: {} } } as never
+  })
+  on('session.info', () => ({ value: { transcriptPath: TRANSCRIPT } }) as never)
+  on('session.usage', () => ({ value: { startedAt: Date.parse(STARTED), context: {}, rateLimits: [] } }) as never)
+  on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('vcs.detect', () => ({ vcs: 'git', root: '/work', mainRoot: '/work', revision: null, branch: 'feat/refresh', defaultBranch: 'main', remote: null }))
   on('prompt.submit', (_$, e) => {
     seen.sent.push(e as unknown as Record<string, unknown>)
@@ -228,7 +262,11 @@ function attach(on: On, beneath: Beneath = {}) {
     return { text: e.text, context: e.context } as never
   })
   on('prompt.compose', () => ({ sections: [] }))
-  on('session.compact', () => ({ messages: [{ role: 'assistant', text: 'summary', toolUses: [] }] }) as never)
+  on('session.compact', (_$, e) => {
+    seen.compacted.push({ instructions: e.instructions, forks: seen.forks.length })
+
+    return { messages: [{ role: 'assistant', text: 'summary', toolUses: [] }] } as never
+  })
   on('state.get', () => ({ value: { value: seen.memory, version: seen.version } }) as never)
   on('state.set', (_$, e) => {
     // A write that names a version only lands while the value stands at it.
@@ -460,5 +498,310 @@ describe('attaching a session to its task', () => {
     expect(seen.asked).toHaveLength(0)
     expect(contextOf(seen, 0)).toBe(undefined)
     expect(seen.memory).toBe(undefined)
+  })
+})
+
+const TURN = { durationMs: 1_000, isAborted: false, turnId: 'turn-1', reason: 'answer' } as const
+
+// The end of a main-thread turn that answered, or of a subagent's with `agentId`.
+const endTurn = ($: Engine, answer = 'Done.', loop: { agentId?: string } = {}) =>
+  $.turn.complete({ ...TURN, answer, ...loop } as never)
+
+// Bash answers as the tool does: a result, or an error for a failed command.
+const bash = (on: On, passes: (command: string) => boolean = () => true) =>
+  on('tool.call', (_$, e) => {
+    const { command } = e as unknown as { command: string }
+
+    return (passes(command) ? { result: { stdout: 'ok', stderr: '' } } : { isError: true, result: undefined, text: 'Exit code 1' }) as never
+  })
+
+const COMPACT = { trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never
+
+// The user's own prompts, three by default: enough for a capture at the turn end.
+async function prompts($: Engine, count = 3) {
+  for (let i = 1; i <= count; i++) await submit($, `Request ${i}`)
+}
+
+const captures = (seen: { argv: string[][] }) => seen.argv.filter((a) => a[1] === 'capture')
+
+describe('capturing the conversation', () => {
+  test('three prompts then a turn end run one capture', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(1)
+    expect(captures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-1', '--transcript', TRANSCRIPT, '--from', STARTED, '--to', NOW],
+    ])
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0, workDone: false })
+    expect(seen.logged).toEqual([])
+  })
+
+  test('two prompts do not', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await prompts($, 2)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(0)
+    expect(captures(seen)).toHaveLength(0)
+    expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 2 })
+  })
+
+  test('a commit triggers a capture at the turn end', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    let reached: Record<string, unknown> | undefined
+    on('tool.call', (_$, e) => {
+      reached = e as unknown as Record<string, unknown>
+
+      return { result: { stdout: '[main 1a2b3c] Fix refresh', stderr: '' } } as never
+    })
+    await $.session.start(START)
+    await submit($)
+
+    const ran = await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix refresh"' } as never)
+
+    // The call and its result pass the mod as they are.
+    expect(reached?.command).toBe('git commit -m "Fix refresh"')
+    expect(ran.result).toEqual({ stdout: '[main 1a2b3c] Fix refresh', stderr: '' })
+    expect(seen.memory).toMatchObject({ workDone: true })
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ workDone: false, capturedTo: NOW })
+  })
+
+  test('a failing then passing test run triggers a capture', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    let isFixed = false
+    bash(on, () => isFixed)
+    await $.session.start(START)
+    await submit($)
+
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace' } as never)
+    expect(seen.memory).toMatchObject({ failing: ['cargo test --workspace'], workDone: false })
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.forks).toHaveLength(0)
+
+    isFixed = true
+    await $.tool.call({ tool: 'Bash', command: '  cargo test   --workspace' } as never)
+    expect(seen.memory).toMatchObject({ failing: [], workDone: true })
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(1)
+  })
+
+  test('subagent turns never capture', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    bash(on)
+    await $.session.start(START)
+    await prompts($)
+
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m "From a subagent"', agentId: 'agent-1' } as never)
+    await endTurn($, 'The subagent report', { agentId: 'agent-1' })
+    await seen.clock.settle()
+
+    expect(seen.memory).toMatchObject({ workDone: false, prompts: 3 })
+    expect(seen.forks).toHaveLength(0)
+  })
+
+  test('the last answer goes into the capture prompt', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($, 'Moved the token check to the refresh handler')
+    await seen.clock.settle()
+
+    expect(String(seen.forks[0]?.prompt)).toContain('Moved the token check to the refresh handler')
+  })
+
+  test('capture prompt carries no effort', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(1)
+    expect(seen.forks[0]).not.toHaveProperty('effort')
+  })
+
+  test('reply wrapped in prose or a json fence is parsed', async ($, on) => {
+    const capture = { tasks: [{ task: { id: 'tj-abc' }, entries: [{ type: 'finding', text: 'The token expires at the second it is checked' }] }] }
+    const seen = attach(on, { active: () => TASK, forked: 'Here is what to keep:\n```json\n' + JSON.stringify(capture) + '\n```\nNothing else.' })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(JSON.parse(seen.stdin[seen.argv.findIndex((a) => a[1] === 'capture')] ?? '')).toEqual(capture)
+    expect(seen.memory).toMatchObject({ capturedTo: NOW })
+  })
+
+  test('truncated reply writes nothing and keeps the mark', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, forked: '{"tasks": [{"task": {"id": "tj-abc"}, "entries": [{"type": "decision", "text": "Use' })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(0)
+    expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 3 })
+    expect(seen.logged).toHaveLength(1)
+  })
+
+  test('empty capture still moves the mark', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'none' })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(JSON.parse(seen.stdin[seen.argv.findIndex((a) => a[1] === 'capture')] ?? '')).toEqual({ tasks: [] })
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0, pinned: null })
+
+    // The prompt after a capture is no session's first: the task is not picked again.
+    await submit($, 'Request 4')
+    expect(seen.asked).toHaveLength(1)
+  })
+
+  test('failed CLI keeps the mark', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, isCaptureFailing: true })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 3 })
+    expect(seen.logged).toEqual(['task-journal: writing the capture failed (Error: capture input is not valid)'])
+  })
+
+  test('nothing to fork skips the capture without a log line', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, forked: async () => ({ isAnswered: false, reason: 'nothing-to-fork' }) })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(0)
+    expect(seen.logged).toEqual([])
+    expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 3 })
+  })
+
+  test('a switch to another task attaches the new brief on the next prompt', async ($, on) => {
+    const capture = { tasks: [{ task: { new: { title: 'Token cache', goal: 'Cache refresh tokens', line: null } }, entries: [] }] }
+    const seen = attach(on, { active: () => TASK, forked: JSON.stringify(capture) })
+    await $.session.start(START)
+    await prompts($)
+    expect(contextOf(seen, 0)).toEqual(['# brief of tj-abc'])
+
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.memory).toMatchObject({ pinned: 'tj-new', briefDue: true })
+    expect(await band($)).toContain('tj-new')
+
+    await submit($, 'Go on')
+
+    expect(contextOf(seen, 3)).toEqual(['# brief of tj-new'])
+    expect(seen.memory).toMatchObject({ pinned: 'tj-new', briefDue: false })
+  })
+
+  test('only one capture runs at a time', async ($, on) => {
+    let answer: (reply: unknown) => void = () => {}
+    const seen = attach(on, { active: () => TASK, forked: () => new Promise((resolve) => (answer = resolve)) })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.forks).toHaveLength(1)
+
+    answer({ isAnswered: true, text: '{"tasks": []}', usage: {} })
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0 })
+  })
+
+  test('capture off in userConfig means no fork', { options: { capture: false } }, async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    bash(on)
+    await $.session.start(START)
+    await prompts($)
+
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix refresh"' } as never)
+    await endTurn($)
+    await seen.clock.settle()
+    await $.session.compact(COMPACT)
+
+    expect(seen.forks).toHaveLength(0)
+    expect(captures(seen)).toHaveLength(0)
+    expect(seen.compacted).toHaveLength(1)
+  })
+
+  test('a compaction captures first, then compacts with the instruction', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await submit($)
+
+    await $.session.compact(COMPACT)
+
+    expect(seen.compacted).toEqual([{ instructions: expect.stringContaining('tj-abc'), forks: 1 }])
+    expect(captures(seen)).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0, briefDue: true })
+  })
+
+  test('a compaction waits for its capture at most 60 seconds', async ($, on) => {
+    const seen = attach(on, {
+      active: () => TASK,
+      // A fork that never answers; it lets go when the mod gives up.
+      forked: (next) => new Promise((resolve) => next.signal.addEventListener('abort', () => resolve({ isAnswered: false, reason: 'aborted', usage: {} }))),
+    })
+    await $.session.start(START)
+    await submit($)
+
+    let settled = false
+    const compacting = $.session.compact(COMPACT).then(() => (settled = true))
+    await seen.clock.settle()
+    await seen.clock.advance(59_999)
+    expect(settled).toBe(false)
+
+    await seen.clock.advance(1)
+    await compacting
+
+    expect(seen.compacted).toEqual([{ instructions: expect.stringContaining('tj-abc'), forks: 1 }])
+    expect(captures(seen)).toHaveLength(0)
+    expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 1 })
+    expect(seen.logged).toEqual(['task-journal: the capture got no reply (aborted)'])
+  })
+
+  test('a compaction with nothing new does not capture', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+
+    await $.session.compact(COMPACT)
+
+    expect(seen.forks).toHaveLength(0)
+    expect(seen.compacted).toHaveLength(1)
   })
 })

@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import {
+  capturePrompt,
   compactInstruction,
+  isCheckCommand,
   isOwnPrompt,
+  isWorkDone,
   journalTool,
+  normalizeCommand,
   parseCandidates,
+  parseCapture,
+  parseCaptured,
   parsePick,
   parseState,
   pickPrompt,
@@ -13,6 +19,7 @@ import {
   WRITE_TOOLS,
   type ActiveTask,
   type Candidate,
+  type Candidates,
   type JournalState,
 } from './journal'
 
@@ -224,5 +231,106 @@ describe('isOwnPrompt', () => {
     for (const kind of ['task-notification', 'scheduled-trigger', 'peer', 'sdk', 'plugin']) {
       expect(isOwnPrompt(kind)).toBe(false)
     }
+  })
+})
+
+describe('isWorkDone', () => {
+  test('a commit, or a pull request opened or merged', () => {
+    expect(isWorkDone('git commit -m "Fix refresh"')).toBe(true)
+    expect(isWorkDone('git add -A && git -C /work commit --amend --no-edit')).toBe(true)
+    expect(isWorkDone('gh pr create --title "Fix refresh" --body x')).toBe(true)
+    expect(isWorkDone('gh pr merge 12 --squash')).toBe(true)
+  })
+
+  test('other git and gh commands are not', () => {
+    for (const command of ['git status', 'git log --grep commit', 'git push', 'gh pr view 12', 'gh pr checks']) {
+      expect(isWorkDone(command)).toBe(false)
+    }
+  })
+})
+
+describe('isCheckCommand', () => {
+  test('tests and builds', () => {
+    for (const command of [
+      'cargo test --workspace',
+      'cargo clippy --workspace --all-targets -- -D warnings',
+      'npm test',
+      'npm run build',
+      'pytest -q tests/',
+      'python -m pytest',
+      'claude plugin test plugin',
+      'go test ./...',
+      'npx tsc -p .',
+    ]) {
+      expect(isCheckCommand(command)).toBe(true)
+    }
+  })
+
+  test('other commands are not', () => {
+    for (const command of ['ls', 'git status', 'cat test.txt', 'npm install', 'cargo fmt --all']) {
+      expect(isCheckCommand(command)).toBe(false)
+    }
+  })
+
+  test('a command is kept trimmed, its spaces one', () => {
+    expect(normalizeCommand('  cargo   test\n --workspace ')).toBe('cargo test --workspace')
+  })
+})
+
+const CAPTURE = '{"tasks": [{"task": {"id": "tj-abc"}, "entries": [{"type": "finding", "text": "A } in a string"}]}]}'
+
+describe('parseCapture', () => {
+  test('takes the first whole object with a tasks list', () => {
+    expect(parseCapture(CAPTURE)).toEqual(JSON.parse(CAPTURE))
+    expect(parseCapture('Here it is:\n```json\n' + CAPTURE + '\n```\nThat is all.')).toEqual(JSON.parse(CAPTURE))
+    expect(parseCapture('Nothing {to} keep, so: {"note": 1} {"tasks": []}')).toEqual({ tasks: [] })
+  })
+
+  test('a cut reply, one with no tasks list, or no JSON at all is none', () => {
+    expect(parseCapture('{"tasks": [{"task": {"id": "tj-abc"}, "entries": [{"type": "decision"')).toBe(null)
+    expect(parseCapture('{"task": {"id": "tj-abc"}}')).toBe(null)
+    expect(parseCapture('{"tasks": "none"}')).toBe(null)
+    expect(parseCapture('Nothing worth keeping.')).toBe(null)
+  })
+})
+
+describe('capturePrompt', () => {
+  const candidates = parseCandidates(CANDIDATES) as Candidates
+
+  test('names the mark, what is recorded, the candidates, the last answer and the JSON asked for', () => {
+    const text = capturePrompt({ candidates, lastAnswer: 'Moved the token check to the refresh handler', from: '2026-12-12T10:00:00.000Z' })
+
+    expect(text).toContain('2026-12-12T10:00:00.000Z')
+    expect(text).toContain('tj-now')
+    expect(text).toContain('ev-1 decision: Keep the pin')
+    expect(text).toContain('tj-abc')
+    expect(text).toContain('Stop dropping the token')
+    expect(text).toContain('tj-line')
+    expect(text).toContain('Moved the token check to the refresh handler')
+    expect(text).toContain('{"tasks": []}')
+    for (const field of ['why', 'decided_by', 'alternatives', 'grew_from', 'files', 'commits', 'prs']) expect(text).toContain(field)
+  })
+
+  test('no mark means the whole conversation', () => {
+    expect(capturePrompt({ candidates, lastAnswer: '', from: null })).toContain('whole conversation')
+  })
+
+  test('a long answer is cut', () => {
+    expect(capturePrompt({ candidates, lastAnswer: 'x'.repeat(100_000), from: null }).length).toBeLessThan(15_000)
+  })
+})
+
+describe('parseCaptured', () => {
+  test('reads how much was written and the state after it', () => {
+    const report = parseCaptured(JSON.stringify({ schema: 'tj-capture/1', written: 2, dropped: [], state: JSON.parse(ACTIVE) }))
+
+    expect(report?.written).toBe(2)
+    expect(report?.state.active?.task_id).toBe('tj-abc')
+  })
+
+  test('rejects garbage and other schemas', () => {
+    expect(parseCaptured('not json')).toBe(null)
+    expect(parseCaptured(JSON.stringify({ schema: 'tj-capture/2', written: 0, state: JSON.parse(ACTIVE) }))).toBe(null)
+    expect(parseCaptured(JSON.stringify({ schema: 'tj-capture/1', written: 0, state: { schema: 'tj-state/1' } }))).toBe(null)
   })
 })

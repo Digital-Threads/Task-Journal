@@ -10,7 +10,13 @@
 // - on a new session's first prompt, picks the task it is about (a small
 //   model chooses among the candidates the CLI lists) and hands the agent the
 //   task's brief in the prompt's context, once per task and again after a
-//   compaction. The brief never goes into the system prompt.
+//   compaction. The brief never goes into the system prompt;
+// - captures the session's decisions by itself: at the end of an answered
+//   turn once something happened (a commit or a PR, a fixed check, or three
+//   prompts of the user's own), and before a compaction, a fork of the main
+//   thread reads the conversation and `task-journal capture` writes what it
+//   found. A capture that changes the session's task hands the agent the new
+//   task's brief with the next prompt.
 //
 // It never speaks to the user about a write: no toast, no reminder.
 
@@ -19,10 +25,16 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { SessionMemory } from '../types'
 import {
+  capturePrompt,
   compactInstruction,
+  isCheckCommand,
   isOwnPrompt,
+  isWorkDone,
   journalTool,
+  normalizeCommand,
   parseCandidates,
+  parseCapture,
+  parseCaptured,
   parsePick,
   parseState,
   pickPrompt,
@@ -40,6 +52,19 @@ const RETRY_AFTER_MS = 60_000
 // How long the small model has to pick the session's task.
 const PICK_TIMEOUT_MS = 3_000
 
+// How many of the user's own prompts make a capture due at a turn end.
+const CAPTURE_EVERY = 3
+
+// How long a compaction waits for the capture before it goes on.
+const COMPACT_WAIT_MS = 60_000
+
+// What a compaction keeps of its hook's budget for the compaction itself,
+// when it waits for a capture another hook started.
+const BUDGET_SPARE_MS = 1_000
+
+// A capture under way, and how to abort its fork.
+type Capture = { done: Promise<void>; stop: AbortController }
+
 // What the mod knows about the session it runs in. A module variable: it
 // lives as long as the process, which can outlast the session (a /clear
 // ends it with session.end and goes on), so session.end resets it. What must
@@ -53,6 +78,14 @@ const mod = {
   state: null as JournalState | null,
   session: '',
   retryAt: 0,
+  // The files the main thread read or changed since the last capture: a sign
+  // of which task the work is on.
+  files: new Set<string>(),
+  // The main thread's last answer. A fork replays the request that produced
+  // it, so the answer itself is not in what the fork reads.
+  lastAnswer: '',
+  // One capture at a time.
+  capturing: null as Capture | null,
 }
 
 // The session's memory in `$.state`, kept with the conversation. A session
@@ -199,17 +232,20 @@ async function ask($: EngineInterface, prompt: string): Promise<string> {
   }
 }
 
+async function branchOf($: EngineInterface, cwd: string): Promise<string | null> {
+  try {
+    return (await $.vcs.detect({ path: cwd }))?.branch ?? null
+  } catch {
+    // No repository, or none the engine can read: the branch is no sign then.
+    return null
+  }
+}
+
 // The task or line a new session's first request is about, if the CLI lists
 // candidates and the small model names one of them.
 async function pickTask($: EngineInterface, prompt: string, session: string): Promise<Candidate | null> {
   const cwd = await workdir($)
-
-  let branch: string | null = null
-  try {
-    branch = (await $.vcs.detect({ path: cwd }))?.branch ?? null
-  } catch {
-    // No repository, or none the engine can read: the branch is no sign then.
-  }
+  const branch = await branchOf($, cwd)
 
   const result = await cli($, ['candidates', '--session', session], JSON.stringify({ prompt, cwd, branch, files: [] }))
   logFailure($, 'listing the candidate tasks', result)
@@ -232,7 +268,153 @@ async function briefOf($: EngineInterface, taskId: string): Promise<string | nul
   return text === '' ? null : text
 }
 
-export const register: Register = on => {
+// A Bash command's moment: a commit or a PR, a check that failed, or that
+// check passing later (a fix, which is work done too). Most commands are
+// none of these, and the memory is written only on a change.
+async function noteCommand($: EngineInterface, raw: string, isError: boolean): Promise<void> {
+  const command = normalizeCommand(raw)
+  const isDone = !isError && isWorkDone(command)
+  const isCheck = isCheckCommand(command)
+  if (!isDone && !isCheck) return
+
+  const wasFailing = (await recall($)).failing.includes(command)
+  const isFixed = isCheck && !isError && wasFailing
+  const hasFailed = isCheck && isError && !wasFailing
+  if (!isDone && !isFixed && !hasFailed) return
+
+  await remember($, m => {
+    const others = m.failing.filter(c => c !== command)
+
+    return { failing: hasFailed ? [...others, command] : others, workDone: m.workDone || isDone || isFixed }
+  })
+}
+
+// Starts a capture unless one is under way, and answers the one running.
+function startCapture($: EngineInterface): Capture {
+  if (mod.capturing !== null) return mod.capturing
+
+  const stop = new AbortController()
+  const done = capture($, stop.signal)
+    .catch((err: unknown) => {
+      $.ui.log(`task-journal: the capture failed (${String(err)})`)
+    })
+    .finally(() => {
+      mod.capturing = null
+    })
+  mod.capturing = { done, stop }
+
+  return mod.capturing
+}
+
+// Waits for `work` at most `ms`; resolves whether it finished in time.
+function within($: EngineInterface, work: Promise<void>, ms: number): Promise<boolean> {
+  return new Promise(resolve => {
+    const timer = $.clock.after(ms, () => resolve(false))
+    void work.then(() => {
+      timer.cancel()
+      resolve(true)
+    })
+  })
+}
+
+// One capture: the candidate tasks, a fork of the main thread that reads the
+// conversation, and the write through `task-journal capture`. The mark, the
+// counts and the pin move only once the write went through; a failure leaves
+// one log line and the memory as it was, so the next capture covers this
+// segment too.
+async function capture($: EngineInterface, signal: AbortSignal): Promise<void> {
+  const to = new Date(await $.clock.now()).toISOString()
+  const session = await $.session.id()
+  const memory = await recall($)
+  const from = memory.capturedTo ?? new Date((await $.session.usage()).startedAt).toISOString()
+  const cwd = await workdir($)
+  const signs = { prompt: null, cwd, branch: await branchOf($, cwd), files: [...mod.files] }
+
+  const listed = await cli($, ['candidates', '--session', session], JSON.stringify(signs))
+  logFailure($, 'listing the candidate tasks', listed)
+  if (listed.kind !== 'ok') return
+
+  const candidates = parseCandidates(listed.stdout)
+  if (candidates === null) {
+    $.ui.log('task-journal: the capture failed (the candidate tasks came in another schema)')
+
+    return
+  }
+
+  const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo })
+  const reply = await $.model.fork({ prompt }, { signal })
+  if (!reply.isAnswered) {
+    // Nothing to fork before the first turn and right after a /clear: there
+    // is no conversation to read, which is no failure.
+    if (reply.reason !== 'nothing-to-fork') $.ui.log(`task-journal: the capture got no reply (${reply.reason})`)
+
+    return
+  }
+
+  const input = parseCapture(reply.text)
+  if (input === null) {
+    $.ui.log('task-journal: the capture failed (the reply held no capture JSON)')
+
+    return
+  }
+
+  const { transcriptPath } = await $.session.info()
+  const argv = ['capture', '--session', session, '--transcript', transcriptPath, '--from', from, '--to', to]
+  const written = await cli($, argv, JSON.stringify(input))
+  logFailure($, 'writing the capture', written)
+  if (written.kind !== 'ok') return
+
+  const report = parseCaptured(written.stdout)
+  if (report === null) {
+    $.ui.log('task-journal: the capture failed (its report came in another schema)')
+
+    return
+  }
+
+  // A /clear while the capture ran started another session, whose memory this is not.
+  if ((await $.session.id()) !== session) return
+
+  // The task the capture wrote to last is the session's now. Only a write
+  // tells: with none, the CLI names the session's task by its other rules.
+  const active = report.written > 0 ? report.state.active?.task_id : undefined
+  await remember($, m => ({
+    capturedTo: to,
+    prompts: 0,
+    workDone: false,
+    ...(active !== undefined && active !== m.pinned ? { pinned: active, briefDue: true } : {}),
+  }))
+  mod.files.clear()
+
+  // The band follows the task the CLI reads under the pin.
+  if (report.written > 0) await refresh($)
+}
+
+// Before a compaction replaces the conversation with its summary, a capture
+// reads it whole if anything happened since the last one: the compaction
+// waits for it at most COMPACT_WAIT_MS, then aborts it. A capture already
+// under way (a turn end's) is waited for instead of a second. Its calls are
+// not this hook's, so that wait counts against the hook's budget (`budgetMs`
+// left) and stops short of it; the capture is not aborted then, as its fork
+// went out moments after it started, before this compaction.
+async function captureFirst($: EngineInterface, budgetMs: number): Promise<void> {
+  const running = mod.capturing
+  if (running !== null) {
+    await within($, running.done, Math.max(0, Math.min(COMPACT_WAIT_MS, budgetMs - BUDGET_SPARE_MS)))
+
+    return
+  }
+
+  const memory = await recall($)
+  if ((memory.prompts === 0 && !memory.workDone) || (await current($)) === null) return
+
+  const started = startCapture($)
+  if (!(await within($, started.done, COMPACT_WAIT_MS))) started.stop.abort()
+}
+
+export const register: Register = (on, options) => {
+  // `userConfig.capture`; a change to it reloads the module.
+  const isCaptureOn = options.capture !== false
+
   on('session.start', async ($, e, next) => {
     mod.cwd = e.cwd
     await refresh($)
@@ -245,6 +427,8 @@ export const register: Register = on => {
     mod.state = null
     mod.session = ''
     mod.retryAt = 0
+    mod.files.clear()
+    mod.lastAnswer = ''
 
     return next(e)
   })
@@ -289,11 +473,12 @@ export const register: Register = on => {
     if (state === null) return next(e)
 
     // Take this prompt's place in the count before anything slow runs: only the
-    // prompt that finds `prompts` at 0 is the session's first, so two prompts
-    // sent together cannot both pick a task and attach a brief.
+    // prompt that finds no prompt and no capture before it is the session's
+    // first (a capture sets the count back to 0), so two prompts sent together
+    // cannot both pick a task and attach a brief.
     let isFirst = false
     let memory = await remember($, m => {
-      isFirst = m.prompts === 0
+      isFirst = m.prompts === 0 && m.capturedTo === null
 
       return { prompts: m.prompts + 1 }
     })
@@ -336,7 +521,20 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const name = journalTool(String(e.tool))
-    if (name === undefined) return next(e)
+    if (name === undefined) {
+      // The call and its result pass as they are: the mod only reads them.
+      const ran = await next(e)
+
+      // The capture's moments come from the main thread's own calls.
+      if (!isCaptureOn || e.agentId !== undefined || ran.deny !== undefined) return ran
+
+      // A command sent to the background answers before it ends: no outcome yet.
+      if (e.tool === 'Bash' && e.run_in_background !== true) await noteCommand($, e.command, ran.isError === true)
+      else if (e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write') mod.files.add(e.file_path)
+      else if (e.tool === 'NotebookEdit') mod.files.add(e.notebook_path)
+
+      return ran
+    }
 
     // An MCP tool's arguments ride on `e` itself, untyped. The call goes on
     // as the model wrote it: auto mode refuses one a hook changed.
@@ -355,8 +553,26 @@ export const register: Register = on => {
     return ran
   })
 
+  // At the end of an answered turn of the main thread a capture starts in the
+  // background once one is due: work done (a commit, a PR, a fix) or
+  // CAPTURE_EVERY prompts of the user's own since the last. The turn does not
+  // wait for it. One due while another runs waits for a later moment.
+  on('turn.complete', async ($, e, next) => {
+    if (!isCaptureOn || e.agentId !== undefined || e.reason !== 'answer') return next(e)
+
+    mod.lastAnswer = e.answer
+    const memory = await recall($)
+    const isDue = memory.workDone || memory.prompts >= CAPTURE_EVERY
+    if (isDue && mod.capturing === null && (await current($)) !== null) startCapture($)
+
+    return next(e)
+  })
+
   on('session.compact', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
+
+    // The capture reads the conversation before the summary replaces it.
+    if (isCaptureOn && e.trigger !== 'precompute') await captureFirst($, next.budget.remainingMs)
 
     const active = (await current($))?.active ?? null
     const keep = active === null ? null : compactInstruction(active)
