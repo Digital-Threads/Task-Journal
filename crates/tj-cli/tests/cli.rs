@@ -3755,7 +3755,8 @@ fn an_old_worktree_journal_is_read_from_the_main_checkout() {
     let base = assert_fs::TempDir::new().unwrap();
     let (main, wt) = repo_with_worktree(base.path());
     // Before 0.33 a worktree had a journal of its own, named by its own path.
-    let wt_hash = tj_core::project_hash::hash_of(&std::fs::canonicalize(&wt).unwrap());
+    // Hashed as 0.32 did: `dunce` drops the `\\?\` prefix on Windows.
+    let wt_hash = tj_core::project_hash::hash_of(&dunce::canonicalize(&wt).unwrap());
     let other = data.path().join("events/0123456789abcdef.jsonl");
     std::fs::create_dir_all(other.parent().unwrap()).unwrap();
     let line = |task: &str, text: &str| {
