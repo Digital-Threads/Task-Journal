@@ -2225,6 +2225,193 @@ fn state_reports_the_sessions_own_task_as_json() {
     assert_eq!(other["open_tasks"], 1);
 }
 
+/// `task-journal <args>` that must fail; returns stderr.
+fn tj_fail(xdg: &std::path::Path, proj: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg)
+        .current_dir(proj)
+        .args(args)
+        .assert()
+        .failure()
+        .get_output()
+        .stderr
+        .clone();
+    String::from_utf8(out).unwrap()
+}
+
+/// Whether `list --tree` prints `title` indented (under a line) or not.
+fn is_indented_in_tree(xdg: &std::path::Path, proj: &std::path::Path, title: &str) -> bool {
+    let out = tj_out(xdg, proj, &["list", "--tree"]);
+    let line = out
+        .lines()
+        .find(|l| l.contains(title))
+        .unwrap_or_else(|| panic!("{title} missing in {out}"));
+    line.starts_with(char::is_whitespace)
+}
+
+fn journal_line_count(xdg: &std::path::Path) -> usize {
+    read_events_jsonl(xdg).lines().count()
+}
+
+#[test]
+fn move_puts_a_task_into_a_line() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task = tj_out(xdg.path(), proj.path(), &["create", "LooseTask"]);
+    assert!(!is_indented_in_tree(xdg.path(), proj.path(), "LooseTask"));
+
+    tj_out(xdg.path(), proj.path(), &["move", &task, "--line", &line]);
+
+    assert!(is_indented_in_tree(xdg.path(), proj.path(), "LooseTask"));
+    let amend = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "amend" && v["task_id"] == task.as_str())
+        .expect("an amend event on the task");
+    assert_eq!(amend["meta"]["parent_id"].as_str(), Some(line.as_str()));
+}
+
+#[test]
+fn move_no_line_takes_it_out() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "InLine", "--line", &line],
+    );
+    assert!(is_indented_in_tree(xdg.path(), proj.path(), "InLine"));
+
+    tj_out(xdg.path(), proj.path(), &["move", &task, "--no-line"]);
+
+    assert!(!is_indented_in_tree(xdg.path(), proj.path(), "InLine"));
+    let amend = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "amend")
+        .expect("an amend event");
+    assert!(
+        amend["meta"].get("parent_id").is_some_and(|v| v.is_null()),
+        "parent_id must be an explicit null: {amend}"
+    );
+}
+
+#[test]
+fn move_refuses_a_line() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let a = tj_out(xdg.path(), proj.path(), &["create", "A", "--kind", "line"]);
+    let b = tj_out(xdg.path(), proj.path(), &["create", "B", "--kind", "line"]);
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(xdg.path(), proj.path(), &["move", &a, "--line", &b]);
+
+    assert!(err.contains("cannot be moved"), "{err}");
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn move_refuses_a_plain_task_as_target() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let a = tj_out(xdg.path(), proj.path(), &["create", "A"]);
+    let b = tj_out(xdg.path(), proj.path(), &["create", "B"]);
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(xdg.path(), proj.path(), &["move", &a, "--line", &b]);
+
+    assert!(err.contains("not a line"), "{err}");
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn move_refuses_a_closed_line() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Old", "--kind", "line"],
+    );
+    let task = tj_out(xdg.path(), proj.path(), &["create", "T"]);
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["close", &line, "--reason", "done"],
+    );
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(xdg.path(), proj.path(), &["move", &task, "--line", &line]);
+
+    assert!(err.contains("closed"), "{err}");
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn move_refuses_an_unknown_task_and_needs_exactly_one_flag() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task = tj_out(xdg.path(), proj.path(), &["create", "T"]);
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(
+        xdg.path(),
+        proj.path(),
+        &["move", "tj-nope", "--line", &line],
+    );
+    assert!(err.contains("task not found"), "{err}");
+    tj_fail(xdg.path(), proj.path(), &["move", &task]);
+    tj_fail(
+        xdg.path(),
+        proj.path(),
+        &["move", &task, "--line", &line, "--no-line"],
+    );
+
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn move_survives_a_replay() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let line = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Auth", "--kind", "line"],
+    );
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Moved"]);
+
+    tj_out(xdg.path(), proj.path(), &["move", &task, "--line", &line]);
+    tj_out(xdg.path(), proj.path(), &["rebuild-state"]);
+    assert!(
+        is_indented_in_tree(xdg.path(), proj.path(), "Moved"),
+        "the line must come back from the log"
+    );
+
+    tj_out(xdg.path(), proj.path(), &["move", &task, "--no-line"]);
+    tj_out(xdg.path(), proj.path(), &["rebuild-state"]);
+    assert!(
+        !is_indented_in_tree(xdg.path(), proj.path(), "Moved"),
+        "the null parent must come back from the log"
+    );
+}
+
 #[test]
 fn state_v2_names_the_line() {
     let xdg = assert_fs::TempDir::new().unwrap();

@@ -484,6 +484,17 @@ enum Commands {
         #[arg(long, default_value = "task", value_parser = ["task", "line"])]
         kind: String,
     },
+    /// Move a task into another line, or out of its line (writes an `amend`
+    /// event).
+    Move {
+        task_id: String,
+        /// The open line to move the task into.
+        #[arg(long, conflicts_with = "no_line", required_unless_present = "no_line")]
+        line: Option<String>,
+        /// Take the task out of its line.
+        #[arg(long)]
+        no_line: bool,
+    },
     /// List tasks for the current project.
     List {
         /// Render lines with their tasks indented under them, then the tasks
@@ -718,6 +729,50 @@ fn real_main() -> Result<()> {
             writer.flush_durable()?;
 
             println!("{}", task_id);
+        }
+        Commands::Move {
+            task_id,
+            line,
+            no_line: _,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let project_hash = tj_core::project_hash::from_path(&cwd)?;
+            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
+            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
+
+            // Validate before writing: a mistyped id must not leave an orphan
+            // amend behind, and a replay never validates, so the log has to
+            // stay clean.
+            if !events_path.exists() {
+                anyhow::bail!("task not found: {task_id}");
+            }
+            let conn = tj_core::db::open(&state_path)?;
+            tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+            match tj_core::db::task_kind(&conn, &task_id)? {
+                None => anyhow::bail!("task not found: {task_id}"),
+                Some(tj_core::db::TaskKind::Line) => {
+                    anyhow::bail!("{task_id} is a line and cannot be moved: a line has no parent")
+                }
+                Some(tj_core::db::TaskKind::Task) => {}
+            }
+            if let Some(ref line_id) = line {
+                tj_core::lines::check_line(&conn, line_id)?;
+            }
+
+            // `parent_id` is the line id, or an explicit null for --no-line.
+            let mut event = tj_core::event::Event::new(
+                &task_id,
+                tj_core::event::EventType::Amend,
+                tj_core::event::Author::User,
+                tj_core::event::Source::Cli,
+                "move".to_string(),
+            );
+            event.meta = serde_json::json!({ "parent_id": line });
+
+            let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
+            writer.append(&event)?;
+            writer.flush_durable()?;
+            println!("{}", event.event_id);
         }
         Commands::List { tree } => {
             let cwd = std::env::current_dir()?;
