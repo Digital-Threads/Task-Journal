@@ -103,6 +103,10 @@ fn event_command_appends_decision_visible_in_pack() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "Adopt Rust",
         ])
@@ -300,6 +304,10 @@ fn export_sqlite_round_trips_through_pack() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "Adopt sqlite export",
         ])
@@ -395,6 +403,10 @@ fn export_html_emits_self_contained_document() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "Adopt Rust",
         ])
@@ -949,6 +961,10 @@ fn search_command_finds_task_by_event_text() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "Adopt Rust + rmcp",
         ])
@@ -1003,6 +1019,10 @@ fn e2e_create_event_close_pack_search() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "Rust + rmcp",
         ])
@@ -1014,6 +1034,10 @@ fn e2e_create_event_close_pack_search() {
             &task_id,
             "--type",
             "rejection",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "Node loses binary",
         ])
@@ -1570,6 +1594,10 @@ fn pack_renders_artifacts_block_from_event_text() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "fixed in abc1234 — see https://github.com/Digital-Threads/Task-Journal/pull/42 — references FIN-868",
         ])
@@ -1658,9 +1686,20 @@ fn search_with_an_empty_query_lists_tasks_newest_first() {
     let newer = create("Newer task");
     assert_eq!(search(&[""]), [newer.clone(), older.clone()]);
 
-    tj().args(["event", &older, "--type", "decision", "--text", "Pick X"])
-        .assert()
-        .success();
+    tj().args([
+        "event",
+        &older,
+        "--type",
+        "decision",
+        "--why",
+        "because",
+        "--decided-by",
+        "user",
+        "--text",
+        "Pick X",
+    ])
+    .assert()
+    .success();
     assert_eq!(search(&["   "]), [older.clone(), newer.clone()]);
     assert_eq!(search(&["", "--type", "decision"]), [older.as_str()]);
     assert_eq!(search(&["", "--limit", "1"]), [older]);
@@ -1758,6 +1797,10 @@ fn search_falls_back_to_like_when_fts_token_split_misses() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "do the bulk-repack on next push",
         ])
@@ -1808,6 +1851,10 @@ fn search_filters_by_event_type() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "switching to plan X",
         ])
@@ -1822,6 +1869,10 @@ fn search_filters_by_event_type() {
             &task_id,
             "--type",
             "rejection",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "switching off plan Y",
         ])
@@ -1890,6 +1941,10 @@ fn pack_full_keeps_newest_decision_when_budget_tight() {
                 &task_id,
                 "--type",
                 "decision",
+                "--why",
+                "because",
+                "--decided-by",
+                "user",
                 "--text",
                 &format!("decision number {i}"),
             ])
@@ -1905,6 +1960,10 @@ fn pack_full_keeps_newest_decision_when_budget_tight() {
             &task_id,
             "--type",
             "decision",
+            "--why",
+            "because",
+            "--decided-by",
+            "user",
             "--text",
             "FINAL_SUMMARY_MARKER_v0_10_3",
         ])
@@ -2202,6 +2261,10 @@ fn state_reports_the_sessions_own_task_as_json() {
         &task_id,
         "--type",
         "decision",
+        "--why",
+        "because",
+        "--decided-by",
+        "user",
         "--text",
         "Use <= on expiry",
         "--session",
@@ -2485,10 +2548,21 @@ fn event_on_an_unknown_task_fails_and_writes_nothing() {
         .path();
     let before = std::fs::read_to_string(&journal).unwrap();
 
-    tj().args(["event", "tj-typo", "--type", "decision", "--text", "x"])
-        .assert()
-        .failure()
-        .stderr(contains("task not found: tj-typo"));
+    tj().args([
+        "event",
+        "tj-typo",
+        "--type",
+        "decision",
+        "--why",
+        "because",
+        "--decided-by",
+        "user",
+        "--text",
+        "x",
+    ])
+    .assert()
+    .failure()
+    .stderr(contains("task not found: tj-typo"));
 
     assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
 }
@@ -2540,4 +2614,134 @@ fn ingest_hook_is_a_silent_no_op() {
         before,
         "the hook must write nothing"
     );
+}
+
+#[test]
+fn event_command_stores_the_passport() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Passport"]);
+
+    let id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Use SQLite",
+            "--why",
+            "embedded",
+            "--decided-by",
+            "together",
+            "--grew-from",
+            "a request for local storage",
+            "--alternatives",
+            r#"[{"option":"SQLite","chosen":true,"rationale":"embedded"}]"#,
+            "--prs",
+            "42,43",
+        ],
+    );
+
+    let ev = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event_id"] == id.as_str())
+        .expect("the decision in the journal");
+    assert_eq!(ev["meta"]["why"], "embedded");
+    assert_eq!(ev["meta"]["decided_by"], "together");
+    assert_eq!(ev["meta"]["grew_from"], "a request for local storage");
+    assert_eq!(ev["meta"]["alternatives"][0]["option"], "SQLite");
+    assert_eq!(ev["refs"]["prs"], serde_json::json!(["42", "43"]));
+}
+
+#[test]
+fn event_command_refuses_a_decision_without_a_passport_and_writes_nothing() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "No passport"]);
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(
+        xdg.path(),
+        proj.path(),
+        &["event", &task, "--type", "decision", "--text", "x"],
+    );
+    assert!(err.contains("why"), "{err}");
+
+    let err = tj_fail(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "rejection",
+            "--text",
+            "x",
+            "--why",
+            "y",
+        ],
+    );
+    assert!(err.contains("decided_by"), "{err}");
+
+    let err = tj_fail(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "x",
+            "--why",
+            "y",
+            "--decided-by",
+            "robot",
+        ],
+    );
+    assert!(err.contains("user | agent | together"), "{err}");
+
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn checkpoint_event_stores_next() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Checkpoint"]);
+
+    let id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "checkpoint",
+            "--text",
+            "Parser done",
+            "--next",
+            "wire it into capture",
+        ],
+    );
+    let ev = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event_id"] == id.as_str())
+        .expect("the checkpoint in the journal");
+    assert_eq!(ev["type"], "checkpoint");
+    assert_eq!(ev["meta"]["next"], "wire it into capture");
+
+    let err = tj_fail(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event", &task, "--type", "finding", "--text", "x", "--next", "y",
+        ],
+    );
+    assert!(err.contains("next") && err.contains("checkpoint"), "{err}");
 }

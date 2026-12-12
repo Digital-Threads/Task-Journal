@@ -232,18 +232,33 @@ pub struct TaskCreateResult {
     pub title: String,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct EventAddParams {
     pub task_id: String,
     pub event_type: String,
     pub text: String,
     pub corrects: Option<String>,
+    /// Id of the earlier decision this one replaces.
     pub supersedes: Option<String>,
-    /// v0.12.0: structured alternatives for a `decision` event — a JSON
-    /// array of `{option, chosen, rationale}` objects making the considered
-    /// options and the final choice explicit. Stamped onto
-    /// `meta.alternatives`. Rejected with an error on any non-decision type.
+    /// The options weighed, as a JSON array of `{option, chosen, rationale}`
+    /// objects; only for a `decision`. Stamped onto `meta.alternatives`.
     pub alternatives: Option<serde_json::Value>,
+    /// Why this was decided or rejected; required for decision and rejection.
+    pub why: Option<String>,
+    /// Who made the call: `user`, `agent` or `together`; required for
+    /// decision and rejection.
+    pub decided_by: Option<tj_core::passport::DecidedBy>,
+    /// The request or problem this grew out of.
+    pub grew_from: Option<String>,
+    /// Files the entry is about, with their full paths.
+    pub files: Option<Vec<String>>,
+    /// Commits the entry is about.
+    pub commits: Option<Vec<String>>,
+    /// Pull requests the entry is about.
+    pub prs: Option<Vec<String>>,
+    /// The next step after where the work stopped; only for a `checkpoint`,
+    /// whose `text` says where it stopped.
+    pub next: Option<String>,
     /// The session this call belongs to: pass it when your prompt names one.
     /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
@@ -289,6 +304,7 @@ fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
         "rejection" => Rejection,
         "constraint" => Constraint,
         "correction" => Correction,
+        "checkpoint" => Checkpoint,
         "reopen" => Reopen,
         "supersede" => Supersede,
         "close" => Close,
@@ -594,15 +610,35 @@ impl TaskJournalServer {
                 std::fs::create_dir_all(events_path.parent().unwrap())?;
 
                 let event_type = parse_event_type(&p.event_type)?;
-                // v0.12.0: structured alternatives are decision-only. Reject
-                // them on any other type with a clear error rather than
-                // silently dropping the payload.
+                // Structured alternatives are decision-only. Reject them on
+                // any other type with a clear error rather than silently
+                // dropping the payload.
                 if p.alternatives.is_some() && event_type != tj_core::event::EventType::Decision {
                     anyhow::bail!(
                         "`alternatives` is only valid on a `decision` event (got `{}`)",
                         p.event_type
                     );
                 }
+                if p.next.is_some() && event_type != tj_core::event::EventType::Checkpoint {
+                    anyhow::bail!(
+                        "`next` is only valid on a `checkpoint` event (got `{}`)",
+                        p.event_type
+                    );
+                }
+
+                let passport = tj_core::passport::Passport {
+                    why: p.why.clone(),
+                    decided_by: p.decided_by,
+                    alternatives: match &p.alternatives {
+                        Some(v) => tj_core::passport::parse_alternatives(v)
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                        None => Vec::new(),
+                    },
+                    grew_from: p.grew_from.clone(),
+                    source: None,
+                };
+                tj_core::passport::check(event_type, &passport, false)
+                    .map_err(|e| anyhow::anyhow!(e))?;
                 require_task(&project_hash, &events_path, &state_path, &p.task_id)?;
 
                 let mut event = tj_core::event::Event::new(
@@ -614,10 +650,12 @@ impl TaskJournalServer {
                 );
                 event.corrects = p.corrects.clone();
                 event.supersedes = p.supersedes.clone();
-                if let Some(alts) = &p.alternatives {
-                    if let Some(obj) = event.meta.as_object_mut() {
-                        obj.insert("alternatives".into(), alts.clone());
-                    }
+                event.refs.files = p.files.clone().unwrap_or_default();
+                event.refs.commits = p.commits.clone().unwrap_or_default();
+                event.refs.prs = p.prs.clone().unwrap_or_default();
+                tj_core::passport::write(&mut event.meta, &passport);
+                if let (Some(next), Some(obj)) = (&p.next, event.meta.as_object_mut()) {
+                    obj.insert("next".into(), serde_json::json!(next));
                 }
                 tj_core::session_id::stamp_session_id(
                     &mut event.meta,
@@ -1180,6 +1218,9 @@ mod tests {
                 supersedes: None,
                 alternatives: Some(alts.clone()),
                 session_id: None,
+                why: Some("embedded, no server to run".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::Together),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1193,6 +1234,144 @@ mod tests {
             .find(|v| v.get("event_id").and_then(|x| x.as_str()) == Some(res.event_id.as_str()))
             .expect("decision event in jsonl");
         assert_eq!(ev["meta"]["alternatives"], alts);
+    }
+
+    #[tokio::test]
+    async fn event_add_stores_the_passport() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Passport task").await;
+
+        let res = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "decision".into(),
+                text: "Store events as JSONL".into(),
+                supersedes: Some("01OLDDECISION".into()),
+                why: Some("append-only files survive a crash".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::User),
+                grew_from: Some("the user asked for a crash-safe log".into()),
+                files: Some(vec!["crates/tj-core/src/storage.rs".into()]),
+                commits: Some(vec!["abc1234".into()]),
+                prs: Some(vec!["42".into()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        let ev = journal_event(&res.event_id);
+        assert_eq!(ev["meta"]["why"], "append-only files survive a crash");
+        assert_eq!(ev["meta"]["decided_by"], "user");
+        assert_eq!(
+            ev["meta"]["grew_from"],
+            "the user asked for a crash-safe log"
+        );
+        assert_eq!(ev["refs"]["prs"], serde_json::json!(["42"]));
+        assert_eq!(ev["refs"]["commits"], serde_json::json!(["abc1234"]));
+        assert_eq!(
+            ev["refs"]["files"],
+            serde_json::json!(["crates/tj-core/src/storage.rs"])
+        );
+        assert_eq!(ev["supersedes"], "01OLDDECISION");
+    }
+
+    #[tokio::test]
+    async fn event_add_refuses_a_decision_without_a_passport_and_writes_nothing() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "No passport").await;
+        let (_, events_path, _) = project_paths().unwrap();
+        let before = std::fs::read_to_string(&events_path).unwrap();
+
+        let bare = |event_type: &str, why: Option<&str>, decided_by| EventAddParams {
+            task_id: task.clone(),
+            event_type: event_type.into(),
+            text: "x".into(),
+            why: why.map(Into::into),
+            decided_by,
+            ..Default::default()
+        };
+        let by = Some(tj_core::passport::DecidedBy::User);
+        for (p, missing) in [
+            (bare("decision", None, by), "why"),
+            (bare("rejection", Some("y"), None), "decided_by"),
+        ] {
+            let err = server.event_add(Parameters(p)).await.err().unwrap();
+            assert!(err.message.contains(missing), "{}", err.message);
+        }
+
+        assert_eq!(std::fs::read_to_string(&events_path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unknown_decided_by_is_a_parameter_error() {
+        let parsed = serde_json::from_value::<EventAddParams>(serde_json::json!({
+            "task_id": "tj-x", "event_type": "decision", "text": "t",
+            "why": "w", "decided_by": "robot"
+        }));
+        assert!(parsed.is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_stores_next() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Checkpoint task").await;
+
+        let res = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task.clone(),
+                event_type: "checkpoint".into(),
+                text: "Parser done, tests pass".into(),
+                next: Some("wire the parser into capture".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let ev = journal_event(&res.event_id);
+        assert_eq!(ev["type"], "checkpoint");
+        assert_eq!(ev["meta"]["next"], "wire the parser into capture");
+
+        let err = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "finding".into(),
+                text: "a fact".into(),
+                next: Some("something".into()),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("next") && err.message.contains("checkpoint"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn event_add_refuses_alternatives_without_a_rationale() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Alternatives task").await;
+
+        let err = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "decision".into(),
+                text: "Use SQLite".into(),
+                why: Some("embedded".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::Agent),
+                alternatives: Some(serde_json::json!([{"option": "SQLite"}])),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.message.contains("alternatives"), "{}", err.message);
     }
 
     #[tokio::test]
@@ -1223,6 +1402,7 @@ mod tests {
                 supersedes: None,
                 alternatives: Some(serde_json::json!([{"option": "x", "chosen": true}])),
                 session_id: None,
+                ..Default::default()
             }))
             .await;
         let err = match res {
@@ -1456,6 +1636,17 @@ mod tests {
             .unwrap()
             .0
             .task_id
+    }
+
+    /// The journal line of one event, as written to the JSONL.
+    fn journal_event(event_id: &str) -> serde_json::Value {
+        let (_, events_path, _) = project_paths().unwrap();
+        std::fs::read_to_string(events_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["event_id"] == event_id)
+            .expect("event in the journal")
     }
 
     async fn search(
@@ -1719,6 +1910,7 @@ mod tests {
                 supersedes: None,
                 alternatives: None,
                 session_id: None,
+                ..Default::default()
             }))
             .await;
         let err = match res {
@@ -1763,6 +1955,7 @@ mod tests {
             supersedes: None,
             alternatives: None,
             session_id: session_id.map(Into::into),
+            ..Default::default()
         };
         let explicit = server.event_add(Parameters(event(Some("s-event")))).await;
         let from_env = server.event_add(Parameters(event(None))).await;
@@ -1922,6 +2115,7 @@ mod tests {
                 supersedes: None,
                 alternatives: None,
                 session_id: None,
+                ..Default::default()
             }))
             .await;
         let err = match res {

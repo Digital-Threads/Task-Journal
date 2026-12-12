@@ -64,6 +64,7 @@ pub mod fts;
 pub mod harvest;
 pub mod lines;
 pub mod pack;
+pub mod passport;
 pub mod paths;
 pub mod project_hash;
 pub mod session_id;

@@ -521,7 +521,7 @@ enum Commands {
     Event {
         task_id: String,
         /// Event type: finding, evidence, decision, rejection, constraint,
-        /// correction, reopen, supersede, close, redirect.
+        /// correction, checkpoint, reopen, supersede, close, redirect.
         #[arg(long, name = "type")]
         r#type: String,
         /// Event text body.
@@ -533,6 +533,27 @@ enum Commands {
         /// Optional event id this supersedes (for type=supersede).
         #[arg(long)]
         supersedes: Option<String>,
+        /// Why it was decided or rejected; required for decision and rejection.
+        #[arg(long)]
+        why: Option<String>,
+        /// Who made the call: user, agent or together; required for decision
+        /// and rejection.
+        #[arg(long)]
+        decided_by: Option<tj_core::passport::DecidedBy>,
+        /// The request or problem this grew out of.
+        #[arg(long)]
+        grew_from: Option<String>,
+        /// The options weighed, as a JSON array of {option, chosen, rationale}
+        /// objects; only for a decision.
+        #[arg(long)]
+        alternatives: Option<String>,
+        /// Pull requests the event is about, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        prs: Vec<String>,
+        /// The next step; only for a checkpoint, whose text says where the
+        /// work stopped.
+        #[arg(long)]
+        next: Option<String>,
         /// Session the event belongs to; defaults to the live session id
         /// (CLAUDE_CODE_SESSION_ID, then Codex's CODEX_THREAD_ID).
         #[arg(long)]
@@ -873,6 +894,12 @@ fn real_main() -> Result<()> {
             text,
             corrects,
             supersedes,
+            why,
+            decided_by,
+            grew_from,
+            alternatives,
+            prs,
+            next,
             session,
         } => {
             let cwd = std::env::current_dir()?;
@@ -880,9 +907,37 @@ fn real_main() -> Result<()> {
             let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
             let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
 
-            // Same guard as the MCP tool: a mistyped id must not leave an
-            // orphan event behind.
+            // Same guards as the MCP tool: nothing is written for a bad
+            // passport, and a mistyped id must not leave an orphan event.
             let event_type = parse_event_type(&r#type)?;
+            if alternatives.is_some() && event_type != tj_core::event::EventType::Decision {
+                anyhow::bail!(
+                    "`--alternatives` is only valid on a `decision` event (got `{}`)",
+                    r#type
+                );
+            }
+            if next.is_some() && event_type != tj_core::event::EventType::Checkpoint {
+                anyhow::bail!(
+                    "`--next` is only valid on a `checkpoint` event (got `{}`)",
+                    r#type
+                );
+            }
+            let passport = tj_core::passport::Passport {
+                why,
+                decided_by,
+                alternatives: match alternatives.as_deref() {
+                    Some(json) => tj_core::passport::parse_alternatives(
+                        &serde_json::from_str(json)
+                            .map_err(|e| anyhow::anyhow!("`--alternatives` is not JSON: {e}"))?,
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?,
+                    None => Vec::new(),
+                },
+                grew_from,
+                source: None,
+            };
+            tj_core::passport::check(event_type, &passport, false)
+                .map_err(|e| anyhow::anyhow!(e))?;
             if !events_path.exists() {
                 anyhow::bail!("task not found: {task_id}");
             }
@@ -901,6 +956,11 @@ fn real_main() -> Result<()> {
             );
             event.corrects = corrects;
             event.supersedes = supersedes;
+            event.refs.prs = prs;
+            tj_core::passport::write(&mut event.meta, &passport);
+            if let (Some(next), Some(obj)) = (next, event.meta.as_object_mut()) {
+                obj.insert("next".into(), serde_json::json!(next));
+            }
             let session = session.or_else(tj_core::session_id::session_id_from_env);
             tj_core::session_id::stamp_session_id(&mut event.meta, session.as_deref());
 
@@ -1425,6 +1485,7 @@ fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
         "rejection" => Rejection,
         "constraint" => Constraint,
         "correction" => Correction,
+        "checkpoint" => Checkpoint,
         "reopen" => Reopen,
         "supersede" => Supersede,
         "close" => Close,
