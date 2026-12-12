@@ -177,6 +177,8 @@ pub struct TaskSearchParams {
     /// (`decision`, `evidence`, `finding`, `rejection`, ...).
     /// Accepts any value in [`tj_core::event::EventType::ALL`].
     pub event_type: Option<String>,
+    /// Search the journal kept by versions before 0.33 (read-only).
+    pub archive: Option<bool>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct TaskSearchResult {
@@ -194,6 +196,12 @@ pub struct TaskSearchHit {
     pub status: String,
     pub last_event_at: String,
     pub goal: Option<String>,
+    /// Archive hits only: the old entry's type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Archive hits only: the old entry's full text (`title` is its start).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
@@ -203,8 +211,29 @@ fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
         status: r.get(2)?,
         last_event_at: r.get(3)?,
         goal: r.get(4)?,
+        kind: None,
+        text: None,
     })
 }
+
+/// One line of the old journal in the shape of a search hit: `title` is the
+/// start of the text, `status` is `archive`, `last_event_at` the entry's time.
+fn archive_search_hit(hit: tj_core::legacy::LegacyHit) -> TaskSearchHit {
+    let one_line = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    TaskSearchHit {
+        task_id: hit.task_id,
+        title: one_line.chars().take(ARCHIVE_TITLE_CHARS).collect(),
+        status: "archive".into(),
+        last_event_at: hit.timestamp,
+        goal: None,
+        kind: Some(hit.kind),
+        text: Some(hit.text),
+    }
+}
+
+/// Characters of an archive entry's text shown as the hit's `title`.
+const ARCHIVE_TITLE_CHARS: usize = 80;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskCreateParams {
@@ -390,7 +419,17 @@ impl TaskJournalServer {
                     .as_deref()
                     .map_or(Ok(tj_core::pack::PackMode::Brief), str::parse)
                     .map_err(anyhow::Error::msg)?;
-                let pack = tj_core::pack::assemble(&conn, &p.task_id, pmode)?;
+                // An id from before 0.33 is not in the new journal: read its
+                // lines from the old log (or the archive) instead.
+                let old_history = if tj_core::db::task_exists(&conn, &p.task_id)? {
+                    None
+                } else {
+                    tj_core::legacy::task_history(&project_hash, &p.task_id)?
+                };
+                let pack = match old_history {
+                    Some(hits) => tj_core::legacy::history_pack(&p.task_id, &hits),
+                    None => tj_core::pack::assemble(&conn, &p.task_id, pmode)?,
+                };
                 Ok(TaskPackResult {
                     task_id: pack.task_id,
                     mode: match pack.mode {
@@ -440,6 +479,14 @@ impl TaskJournalServer {
                     Some(dir) => resolve_project_paths(Path::new(dir))?,
                     None => project_paths()?,
                 };
+                if p.archive == Some(true) {
+                    if p.status.is_some() || p.event_type.is_some() {
+                        anyhow::bail!("`status` and `event_type` do not apply to `archive`");
+                    }
+                    let hits = tj_core::legacy::search(&project_hash, &raw_query, 50)?;
+
+                    return Ok(hits.into_iter().map(archive_search_hit).collect());
+                }
                 // No journal, no tasks — and no empty state DB left behind to
                 // show up in project lists later.
                 if !events_path.exists() {
@@ -1573,6 +1620,127 @@ mod tests {
         assert!(meta["source_event_count"].is_number(), "{meta}");
     }
 
+    /// Put an old-format journal for the handler tests' project where
+    /// versions before 0.33 kept it: `<data_dir>/events/<hash>.jsonl`.
+    fn write_old_journal(lines: &[serde_json::Value]) {
+        let (hash, _, _) = project_paths().unwrap();
+        let events = tj_core::paths::legacy_dir().unwrap().join("events");
+        std::fs::create_dir_all(&events).unwrap();
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        std::fs::write(events.join(format!("{hash}.jsonl")), text.join("\n")).unwrap();
+    }
+
+    fn old_line(task: &str, ts: &str, kind: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"task_id": task, "timestamp": ts, "type": kind, "text": text})
+    }
+
+    #[tokio::test]
+    async fn task_pack_of_an_old_id_returns_its_archive_history() {
+        let _env = handler_env();
+        write_old_journal(&[
+            old_line(
+                "tj-old1",
+                "2026-01-01T10:00:00Z",
+                "open",
+                "Фабрика шаблонов",
+            ),
+            old_line(
+                "tj-old1",
+                "2026-01-02T10:00:00Z",
+                "decision",
+                "Use the Factory",
+            ),
+            old_line("tj-old2", "2026-01-03T10:00:00Z", "finding", "Other task"),
+        ]);
+        let server = TaskJournalServer;
+
+        let pack = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: "tj-old1".into(),
+                mode: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        assert_eq!(pack.task_id, "tj-old1");
+        assert!(
+            pack.text.starts_with("# tj-old1 (archive, read-only)"),
+            "{}",
+            pack.text
+        );
+        let open_at = pack
+            .text
+            .find("- 2026-01-01T10:00:00Z open: Фабрика шаблонов");
+        let decision_at = pack
+            .text
+            .find("- 2026-01-02T10:00:00Z decision: Use the Factory");
+        assert!(open_at.is_some() && decision_at.is_some(), "{}", pack.text);
+        assert!(open_at < decision_at, "oldest first");
+        assert!(!pack.text.contains("Other task"));
+        assert_eq!(pack.metadata.source_event_count, Some(2));
+        assert_eq!(pack.metadata.truncated, Some(false));
+
+        let err = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: "tj-never-existed".into(),
+                mode: None,
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.message.contains("task not found: tj-never-existed"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn task_search_with_archive_searches_only_the_old_journal() {
+        let _env = handler_env();
+        write_old_journal(&[
+            old_line(
+                "tj-old1",
+                "2026-01-01T10:00:00Z",
+                "open",
+                "Фабрика шаблонов",
+            ),
+            old_line(
+                "tj-old1",
+                "2026-01-02T10:00:00Z",
+                "decision",
+                "Use the Factory",
+            ),
+        ]);
+        let server = TaskJournalServer;
+        let search = |query: &str, archive: Option<bool>| {
+            server.task_search(Parameters(TaskSearchParams {
+                query: query.into(),
+                status: None,
+                project: None,
+                event_type: None,
+                archive,
+            }))
+        };
+
+        let res = search("ФАБРИКА", Some(true)).await.unwrap().0;
+
+        assert_eq!(res.results, ["tj-old1"]);
+        let hit = serde_json::to_value(&res.tasks[0]).unwrap();
+        assert_eq!(hit["status"], "archive");
+        assert_eq!(hit["kind"], "open");
+        assert_eq!(hit["text"], "Фабрика шаблонов");
+        assert_eq!(hit["last_event_at"], "2026-01-01T10:00:00Z");
+
+        // Without `archive` the old journal is not searched, and an ordinary
+        // hit carries no archive-only fields.
+        let plain = search("ФАБРИКА", None).await.unwrap().0;
+        assert!(plain.results.is_empty());
+
+        assert!(search("", Some(true)).await.is_err());
+    }
+
     #[tokio::test]
     async fn task_pack_modes_are_brief_by_default_full_and_the_old_compact() {
         let _env = handler_env();
@@ -1682,6 +1850,7 @@ mod tests {
                 status: status.map(Into::into),
                 project: project.map(Into::into),
                 event_type: event_type.map(Into::into),
+                archive: None,
             }))
             .await
             .map(|j| j.0)

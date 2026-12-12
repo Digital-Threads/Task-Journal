@@ -39,6 +39,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 fd-lock = "4"
 regex = "1"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 
 # Test deps
 assert_fs = "1"

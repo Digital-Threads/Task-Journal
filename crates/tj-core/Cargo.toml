@@ -29,6 +29,8 @@ rusqlite = { workspace = true }
 tracing = { workspace = true }
 fd-lock = { workspace = true }
 regex = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

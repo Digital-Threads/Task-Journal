@@ -666,6 +666,18 @@ enum Commands {
         /// (`decision`, `evidence`, `finding`, `rejection`, ...).
         #[arg(long = "type", value_name = "TYPE")]
         event_type: Option<String>,
+        /// Search the journal kept by versions before 0.33 (read-only):
+        /// a case-insensitive substring of an entry's text, newest first.
+        #[arg(long, conflicts_with_all = ["all_projects", "event_type"])]
+        archive: bool,
+    },
+    /// Pack the journal kept by versions before 0.33 into
+    /// `<data_dir>/archive-<date>.tar.gz` and verify it. The old files are
+    /// removed only with `--delete`, and only after the check passed.
+    Archive {
+        /// Delete the old files once the archive has been verified.
+        #[arg(long)]
+        delete: bool,
     },
     /// Append a correction event referencing an earlier event_id.
     EventCorrect {
@@ -924,6 +936,14 @@ fn real_main() -> Result<()> {
                 tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
             }
             let pmode: tj_core::pack::PackMode = mode.parse().map_err(anyhow::Error::msg)?;
+            // An id from before 0.33 is not in the new journal: read its
+            // lines from the old log (or the archive) instead.
+            if !tj_core::db::task_exists(&conn, &task_id)? {
+                if let Some(hits) = tj_core::legacy::task_history(&project_hash, &task_id)? {
+                    print!("{}", tj_core::legacy::render_history(&task_id, &hits));
+                    return Ok(());
+                }
+            }
             let pack = tj_core::pack::assemble(&conn, &task_id, pmode)?;
             print!("{}", pack.text);
         }
@@ -1410,12 +1430,39 @@ fn real_main() -> Result<()> {
                 ),
             }
         }
+        Commands::Archive { delete } => {
+            let root = tj_core::paths::legacy_dir()?;
+            match tj_core::legacy::archive(&root, delete)? {
+                None => println!("nothing to archive"),
+                Some(done) => {
+                    println!(
+                        "archived {} files, {} bytes: {}",
+                        done.report.files.len(),
+                        done.report.total_bytes(),
+                        done.path.display()
+                    );
+                    if done.deleted {
+                        println!("deleted {} files", done.report.files.len());
+                    }
+                }
+            }
+        }
         Commands::Search {
             query,
             limit,
             all_projects,
             event_type,
+            archive,
         } => {
+            if archive {
+                let cwd = std::env::current_dir()?;
+                let project_hash = tj_core::project_hash::from_path(&cwd)?;
+                for hit in tj_core::legacy::search(&project_hash, &query, limit)? {
+                    let text = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    println!("{}\t{}\t{}\t{text}", hit.task_id, hit.timestamp, hit.kind);
+                }
+                return Ok(());
+            }
             // v0.10.3: sanitize FTS5 query so hyphenated IDs / paths /
             // colons no longer crash with "no such column" mid-search.
             let fts_query = tj_core::fts::sanitize_query(&query);

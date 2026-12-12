@@ -3097,3 +3097,195 @@ fn excerpt_reports_a_missing_transcript() {
         .failure()
         .stderr(contains("cannot open transcript"));
 }
+
+/// An old data dir (what versions before 0.33 left) plus the project dir
+/// whose hash names its `events/<hash>.jsonl`. Only temp dirs: these tests
+/// never see the real data dir.
+fn old_data_dir() -> (assert_fs::TempDir, assert_fs::TempDir) {
+    let data = assert_fs::TempDir::new().unwrap();
+    let project = assert_fs::TempDir::new().unwrap();
+    let hash = tj_core::project_hash::from_path(project.path()).unwrap();
+    let line = |task: &str, ts: &str, kind: &str, text: &str| {
+        serde_json::json!({"task_id": task, "timestamp": ts, "type": kind, "text": text})
+            .to_string()
+    };
+    let events = [
+        line(
+            "tj-old1",
+            "2026-01-01T10:00:00Z",
+            "open",
+            "Фабрика шаблонов",
+        ),
+        line(
+            "tj-old1",
+            "2026-01-02T10:00:00Z",
+            "decision",
+            "Use the Factory",
+        ),
+        line(
+            "tj-old2",
+            "2026-01-03T10:00:00Z",
+            "finding",
+            "Cache is stale",
+        ),
+    ]
+    .join("\n");
+    let write = |rel: &str, bytes: &[u8]| {
+        let path = data.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    write(&format!("events/{hash}.jsonl"), events.as_bytes());
+    write(&format!("state/{hash}.sqlite"), b"state");
+    write("chronicle/day.md", b"chronicle");
+    write("memory.sqlite", b"memory");
+    write("memory.sqlite-wal", b"wal");
+    write("v2/events/new.jsonl", b"new");
+
+    (data, project)
+}
+
+fn archives_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("archive-") && n.ends_with(".tar.gz"))
+        })
+        .collect()
+}
+
+#[test]
+fn archive_then_verify_then_delete() {
+    let (data, project) = old_data_dir();
+
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .arg("archive")
+        .arg("--delete")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+
+    let archives = archives_in(data.path());
+    assert_eq!(archives.len(), 1, "{archives:?}");
+    assert!(out.contains("5 files"), "{out}");
+    assert!(out.contains(archives[0].to_str().unwrap()), "{out}");
+    assert!(out.contains("deleted"), "{out}");
+    for gone in [
+        "events",
+        "state",
+        "chronicle",
+        "memory.sqlite",
+        "memory.sqlite-wal",
+    ] {
+        assert!(!data.path().join(gone).exists(), "{gone} should be gone");
+    }
+    assert_eq!(
+        std::fs::read(data.path().join("v2/events/new.jsonl")).unwrap(),
+        b"new"
+    );
+
+    // The old journal is still searchable, from inside the archive.
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .current_dir(project.path())
+        .args(["search", "--archive", "фабрика"])
+        .assert()
+        .success()
+        .stdout(contains("tj-old1").and(contains("Фабрика шаблонов")));
+}
+
+#[test]
+fn archive_without_delete_keeps_sources() {
+    let (data, _project) = old_data_dir();
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .arg("archive")
+        .assert()
+        .success()
+        .stdout(contains("5 files").and(contains("deleted").not()));
+
+    assert_eq!(archives_in(data.path()).len(), 1);
+    assert!(data.path().join("events").is_dir());
+    assert!(data.path().join("memory.sqlite-wal").is_file());
+}
+
+#[test]
+fn archive_of_a_data_dir_with_nothing_old_says_so() {
+    let data = assert_fs::TempDir::new().unwrap();
+    std::fs::create_dir_all(data.path().join("v2/events")).unwrap();
+    std::fs::write(data.path().join("v2/events/new.jsonl"), b"new").unwrap();
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .args(["archive", "--delete"])
+        .assert()
+        .success()
+        .stdout(contains("nothing to archive"));
+
+    assert!(archives_in(data.path()).is_empty());
+    assert!(data.path().join("v2/events/new.jsonl").is_file());
+}
+
+#[test]
+fn search_archive_reads_the_old_log_and_needs_a_query() {
+    let (data, project) = old_data_dir();
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .current_dir(project.path())
+        .args(["search", "--archive", "FACTORY"])
+        .assert()
+        .success()
+        .stdout(contains(
+            "tj-old1\t2026-01-02T10:00:00Z\tdecision\tUse the Factory",
+        ));
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .current_dir(project.path())
+        .args(["search", "--archive", ""])
+        .assert()
+        .failure()
+        .stderr(contains("empty query"));
+}
+
+#[test]
+fn brief_of_an_old_id_prints_its_archive_history() {
+    let (data, project) = old_data_dir();
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .current_dir(project.path())
+        .args(["brief", "tj-old1"])
+        .assert()
+        .success()
+        .stdout(
+            contains("# tj-old1 (archive, read-only)")
+                .and(contains("- 2026-01-01T10:00:00Z open: Фабрика шаблонов"))
+                .and(contains("- 2026-01-02T10:00:00Z decision: Use the Factory")),
+        );
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("TASK_JOURNAL_DATA_DIR", data.path())
+        .current_dir(project.path())
+        .args(["brief", "tj-never-existed"])
+        .assert()
+        .failure()
+        .stderr(contains("task not found: tj-never-existed"));
+}

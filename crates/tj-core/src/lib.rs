@@ -64,6 +64,7 @@ pub mod db;
 pub mod event;
 pub mod fts;
 pub mod harvest;
+pub mod legacy;
 pub mod lines;
 pub mod pack;
 pub mod passport;
