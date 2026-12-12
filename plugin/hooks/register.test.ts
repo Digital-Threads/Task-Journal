@@ -190,12 +190,15 @@ function attach(on: On, beneath: Beneath = {}) {
     // The mod's `$.state` value and how every write to it was asked to last.
     memory: beneath.memory as SessionMemory | undefined,
     lasts: [] as unknown[],
+    // The session id the engine reports; a test moves it to start another session.
+    id: 'session-1',
     version: beneath.memory === undefined ? 0 : 1,
     clock,
   }
 
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'session-1' }))
+  on('session.id', () => ({ value: seen.id }))
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('process.run', (_$, e) => {
     seen.argv.push([...e.argv])
     seen.stdin.push(e.init?.stdin)
@@ -228,6 +231,11 @@ function attach(on: On, beneath: Beneath = {}) {
   on('session.compact', () => ({ messages: [{ role: 'assistant', text: 'summary', toolUses: [] }] }) as never)
   on('state.get', () => ({ value: { value: seen.memory, version: seen.version } }) as never)
   on('state.set', (_$, e) => {
+    // A write that names a version only lands while the value stands at it.
+    if (e.ifVersion !== undefined && e.ifVersion !== seen.version) {
+      return { value: { isSet: false, version: seen.version } } as never
+    }
+
     seen.memory = e.value as SessionMemory
     seen.lasts.push(e.lasts)
     seen.version += 1
@@ -355,11 +363,45 @@ describe('attaching a session to its task', () => {
     expect(seen.memory).toMatchObject({ pinned: 'tj-old', prompts: 5 })
   })
 
-  test('a new session with no memory is due a brief', async ($, on) => {
-    const seen = attach(on)
+  test('a session with no memory is due a brief at once', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
     await $.session.start(START)
 
-    expect(seen.memory).toMatchObject({ briefDue: true, prompts: 0, pinned: null })
+    await submit($)
+
+    expect(seen.lasts.slice(0, 1)).toEqual(['transcript'])
+    expect(contextOf(seen, 0)).toEqual(['# brief of tj-abc'])
+    expect(commandsOf(seen)).not.toContain('candidates')
+  })
+
+  test('two prompts sent together: one pick, one brief', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+
+    await Promise.all([submit($, 'First'), submit($, 'Second')])
+
+    expect(commandsOf(seen).filter((c) => c === 'candidates')).toHaveLength(1)
+    expect(seen.asked).toHaveLength(1)
+    expect(commandsOf(seen).filter((c) => c === 'brief').length).toBeLessThanOrEqual(1)
+    expect(seen.sent.filter((m) => m.context !== undefined)).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ prompts: 2, pinned: 'tj-pick' })
+  })
+
+  test('a /clear starts a session with no memory: the pick runs again', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick', memory: { ...FRESH, pinned: 'tj-old', prompts: 6 } })
+    await $.session.start(START)
+    await submit($, 'Carry on')
+    expect(commandsOf(seen)).not.toContain('candidates')
+
+    // The engine keeps the memory with the old conversation: the new one starts without it.
+    await $.session.end({ reason: 'clear', sessionId: seen.id } as never)
+    seen.id = 'session-2'
+    seen.memory = undefined
+    await submit($, 'Something new')
+
+    expect(commandsOf(seen)).toContain('candidates')
+    expect(contextOf(seen, 1)).toEqual(['# brief of tj-pick'])
+    expect(seen.memory).toMatchObject({ pinned: 'tj-pick', prompts: 1, briefDue: false })
   })
 
   test('a picked line is not pinned', async ($, on) => {
@@ -417,6 +459,6 @@ describe('attaching a session to its task', () => {
     expect(commandsOf(seen)).toEqual(['state'])
     expect(seen.asked).toHaveLength(0)
     expect(contextOf(seen, 0)).toBe(undefined)
-    expect(seen.memory).toMatchObject({ prompts: 0 })
+    expect(seen.memory).toBe(undefined)
   })
 })

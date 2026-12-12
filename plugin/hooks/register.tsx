@@ -14,6 +14,7 @@
 //
 // It never speaks to the user about a write: no toast, no reminder.
 
+import { update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { SessionMemory } from '../types'
@@ -54,10 +55,12 @@ const mod = {
   retryAt: 0,
 }
 
-// The session's memory in `$.state`, kept with the conversation.
+// The session's memory in `$.state`, kept with the conversation. A session
+// with none (a new one, or one a /clear started) is fresh, and a fresh session
+// is due a brief.
 const MEMORY = { plugin: 'task-journal', key: 'session' } as const
 
-const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: false }
+const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: true }
 
 async function recall($: EngineInterface): Promise<SessionMemory> {
   const { value } = await $.state.get(MEMORY)
@@ -65,11 +68,21 @@ async function recall($: EngineInterface): Promise<SessionMemory> {
   return { ...FRESH, ...value }
 }
 
-async function remember($: EngineInterface, change: Partial<SessionMemory>): Promise<SessionMemory> {
-  const memory = { ...(await recall($)), ...change }
-  await $.state.set(MEMORY, memory, { lasts: 'transcript' })
+// Changes the memory in one compare-and-set step (`update` tries again when
+// another write came in between), so concurrent hooks never overwrite each
+// other. `change` returns only the fields it means to change and may run more
+// than once. Resolves the memory as written.
+function remember($: EngineInterface, change: (memory: SessionMemory) => Partial<SessionMemory>): Promise<SessionMemory> {
+  return update(
+    $,
+    MEMORY,
+    stored => {
+      const memory = { ...FRESH, ...stored }
 
-  return memory
+      return { ...memory, ...change(memory) }
+    },
+    { lasts: 'transcript' },
+  )
 }
 
 async function workdir($: EngineInterface): Promise<string> {
@@ -145,7 +158,7 @@ async function refresh($: EngineInterface): Promise<void> {
   // The pin follows the task the CLI reports: it moves when the agent starts
   // a task, and is let go once the pinned one is closed.
   const pinned = state.active?.task_id ?? null
-  if (memory.pinned !== pinned) await remember($, { pinned })
+  if (memory.pinned !== pinned) await remember($, () => ({ pinned }))
   $.ui.invalidate('ui.render')
 }
 
@@ -222,12 +235,6 @@ async function briefOf($: EngineInterface, taskId: string): Promise<string | nul
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     mod.cwd = e.cwd
-
-    // A new session gets the brief with its first prompt; a resumed one has
-    // its memory back already (it comes ahead of session.start).
-    const { value } = await $.state.get(MEMORY)
-    if (value === undefined) await remember($, { briefDue: true })
-
     await refresh($)
 
     return next(e)
@@ -281,12 +288,20 @@ export const register: Register = on => {
     const state = await current($)
     if (state === null) return next(e)
 
-    const memory = await recall($)
+    // Take this prompt's place in the count before anything slow runs: only the
+    // prompt that finds `prompts` at 0 is the session's first, so two prompts
+    // sent together cannot both pick a task and attach a brief.
+    let isFirst = false
+    let memory = await remember($, m => {
+      isFirst = m.prompts === 0
+
+      return { prompts: m.prompts + 1 }
+    })
 
     // Only the first request of a session with no task is matched to one; from
     // then on the task changes through the capture.
     let picked: Candidate | null = null
-    if (memory.prompts === 0 && state.active === null && memory.pinned === null) {
+    if (isFirst && state.active === null && memory.pinned === null) {
       try {
         picked = await pickTask($, e.text, await $.session.id())
       } catch (err) {
@@ -294,20 +309,27 @@ export const register: Register = on => {
       }
     }
 
-    // A picked task becomes the session's; a picked line never does: its brief
-    // goes with this prompt and nothing is pinned.
+    // A picked task becomes the session's; a picked line never does.
     if (picked?.kind === 'task') {
-      await remember($, { pinned: picked.task_id, briefDue: true })
+      const pinned = picked.task_id
+      memory = await remember($, () => ({ pinned, briefDue: true }))
       await refresh($)
     }
 
-    // With no task there is nothing to brief, and the brief stays due for the
-    // first task the capture creates.
-    const target = picked?.task_id ?? (memory.briefDue ? ((await recall($)).pinned ?? mod.state?.active?.task_id ?? null) : null)
-    const text = target === null ? null : await briefOf($, target)
-    const isBriefSpent = picked?.kind === 'task' || (picked === null && target !== null)
+    // Whose brief goes with this prompt: the picked one, else the session's
+    // task when a brief is due. With no task there is nothing to brief.
+    let target: string | null = null
+    if (picked !== null) target = picked.task_id
+    else if (memory.briefDue) target = memory.pinned ?? state.active?.task_id ?? null
 
-    await remember($, { prompts: (await recall($)).prompts + 1, ...(isBriefSpent ? { briefDue: false } : {}) })
+    const text = target === null ? null : await briefOf($, target)
+
+    // The brief is spent once it went with a task. A picked line's brief goes
+    // once too (the pick runs on the first prompt only), but briefDue stays
+    // true: the line is no task of the session, so the first real task the
+    // capture creates still gets its brief. With no task at all it stays due too.
+    const isSpent = picked === null ? target !== null : picked.kind === 'task'
+    if (isSpent) await remember($, () => ({ briefDue: false }))
 
     return next(text === null ? e : { ...e, context: [...(e.context ?? []), text] })
   })
@@ -325,7 +347,7 @@ export const register: Register = on => {
     // A new task, or closing the named one, moves the pin; logging to
     // another task does not.
     if (name === 'task_create' || (name === 'task_close' && args.task_id === (await recall($)).pinned)) {
-      await remember($, { pinned: null })
+      await remember($, () => ({ pinned: null }))
     }
 
     await refresh($)
@@ -341,7 +363,7 @@ export const register: Register = on => {
     const compacted = await next(keep === null ? e : { ...e, instructions: e.instructions ? `${e.instructions}\n\n${keep}` : keep })
 
     // The summary replaces what the model read, the brief with it: it is due again.
-    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, { briefDue: true })
+    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, () => ({ briefDue: true }))
 
     return compacted
   })
