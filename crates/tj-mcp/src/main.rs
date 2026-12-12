@@ -986,10 +986,15 @@ mod tests {
         guard
     }
 
+    /// The keys of a JSON object, sorted: tests check which keys a reply
+    /// carries, not the order they were serialized in.
     fn keys_of(v: &serde_json::Value) -> Vec<String> {
-        v.as_object()
+        let mut keys: Vec<String> = v
+            .as_object()
             .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        keys.sort();
+        keys
     }
 
     /// Claude Code truncates MCP server instructions and tool descriptions at

@@ -447,6 +447,25 @@ fn doctor_fix_removes_only_journal_hooks() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), fixed);
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_fix_keeps_the_settings_file_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = DoctorSandbox::new();
+    let file = sb.write(".claude/settings.json", &settings_with_our_hook());
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (code, v) = sb.json_report(&["--fix"]);
+
+    assert_eq!(code, 0, "{v}");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let backups = backups_of(file.parent().unwrap(), "settings.json");
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(mode(&backups[0]), 0o600);
+    assert_eq!(mode(&file), 0o600);
+}
+
 #[test]
 fn doctor_fix_leaves_a_file_without_our_hooks_alone() {
     let sb = DoctorSandbox::new();

@@ -474,12 +474,25 @@ fn fix_hook_file(
 
     let mut source =
         std::fs::File::open(&target).with_context(|| format!("open {}", target.display()))?;
-    let original_len = source.metadata()?.len();
-    let mut copy = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let original = source.metadata()?;
+    let original_len = original.len();
+
+    // The copy and the new file are created with the original's permission
+    // bits, before any content is written: settings can hold tokens and may be
+    // owner-only. `set_permissions` then makes the mode exact, as the umask
+    // can mask bits off at creation.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(
+        &mut options,
+        std::os::unix::fs::PermissionsExt::mode(&original.permissions()) & 0o777,
+    );
+    let mut copy = options
         .open(&backup)
         .with_context(|| format!("create the backup {}", backup.display()))?;
+    copy.set_permissions(original.permissions())
+        .with_context(|| format!("set the mode of the backup {}", backup.display()))?;
     std::io::copy(&mut source, &mut copy)
         .with_context(|| format!("copy {} to {}", target.display(), backup.display()))?;
     copy.sync_all()?;
@@ -500,9 +513,11 @@ fn fix_hook_file(
     body.push('\n');
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .with_context(|| format!("create a temp file in {}", dir.display()))?;
+    tmp.as_file()
+        .set_permissions(original.permissions())
+        .with_context(|| format!("set the mode of {}", tmp.path().display()))?;
     tmp.write_all(body.as_bytes())?;
     tmp.as_file().sync_all()?;
-    std::fs::set_permissions(tmp.path(), std::fs::metadata(&target)?.permissions())?;
     tmp.persist(&target)
         .map_err(|e| e.error)
         .with_context(|| format!("replace {}", target.display()))?;
@@ -538,7 +553,7 @@ fn run_doctor(fix: bool) -> Result<DoctorReport> {
             HookFile::Parsed { original, cleaned } => {
                 if original != cleaned {
                     issues.push(format!(
-                        "task-journal hooks left by an older version in {} \
+                        "hook entries or settings left by an older task-journal in {} \
                          — remove them with `task-journal doctor --fix`",
                         path.display()
                     ));
