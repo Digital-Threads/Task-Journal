@@ -20,6 +20,9 @@ const LIMIT: usize = 8;
 /// How many of the current task's latest entries ride along.
 const RECENT: i64 = 20;
 
+/// How many of the entries the session itself wrote ride along, the latest kept.
+const RECORDED: i64 = 50;
+
 /// What the caller knows about the work at hand. Every field is optional.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -61,11 +64,25 @@ pub struct RecentEntry {
     pub text: String,
 }
 
+/// An entry the session wrote, in any task or line.
+#[derive(Debug, Serialize)]
+pub struct RecordedEntry {
+    pub event_id: String,
+    pub task_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Candidates {
     pub schema: &'static str,
     pub current: Option<Current>,
     pub candidates: Vec<Candidate>,
+    /// What the session has written already, in any task or line, oldest
+    /// first (the latest 50): a capture must not write it again. No `open` /
+    /// `amend` bookkeeping and no corrected entries.
+    pub recorded: Vec<RecordedEntry>,
 }
 
 // Weights. The tiers cannot overlap: one branch-named id beats any number of
@@ -138,11 +155,43 @@ pub fn candidates(
         });
     }
 
+    let recorded = match session_id {
+        Some(session) => recorded_by(conn, session)?,
+        None => Vec::new(),
+    };
+
     Ok(Candidates {
         schema: SCHEMA,
         current,
         candidates: list,
+        recorded,
     })
+}
+
+/// The latest entries `session` wrote, oldest first. A capture writes a
+/// line's entry with no session of its own; its passport's source names the
+/// session instead.
+fn recorded_by(conn: &Connection, session: &str) -> anyhow::Result<Vec<RecordedEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT e.event_id, e.task_id, e.type, f.text FROM events_index e
+         JOIN search_fts f ON f.event_id = e.event_id
+         WHERE (e.session_id = ?1 OR json_extract(e.detail, '$.meta.source.session_id') = ?1)
+           AND e.type NOT IN ('open', 'amend') AND e.corrected_by IS NULL
+         ORDER BY e.timestamp DESC, e.event_id DESC LIMIT ?2",
+    )?;
+    let mut recorded = stmt
+        .query_map(rusqlite::params![session, RECORDED], |r| {
+            Ok(RecordedEntry {
+                event_id: r.get(0)?,
+                task_id: r.get(1)?,
+                kind: r.get(2)?,
+                text: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    recorded.reverse();
+
+    Ok(recorded)
 }
 
 fn open_rows(conn: &Connection, project_hash: &str) -> anyhow::Result<Vec<Row>> {
@@ -670,6 +719,71 @@ mod tests {
     }
 
     #[test]
+    fn recorded_holds_what_the_session_wrote_in_any_task_or_line() {
+        let (_dir, conn) = conn();
+        open_line(&conn, "tj-line", "Auth", "01");
+        open_in_line(&conn, "tj-a", "Alpha", "tj-line", "02");
+        open(&conn, "tj-b", "Beta", None, "03");
+        note(&conn, "tj-a", "mine in a", Some("s1"), "04");
+        note(&conn, "tj-b", "mine in b", Some("s1"), "05");
+        note(&conn, "tj-a", "another session's", Some("s2"), "06");
+        // A capture writes a line's entry with no session, its source names it.
+        let mut on_line = event("tj-line", EventType::Decision, "mine on the line");
+        on_line.meta = serde_json::json!({"source": {"session_id": "s1", "transcript": "/t",
+                                                      "from": "a", "to": "b"}});
+        put(&conn, on_line, "07");
+        let wrong = note(&conn, "tj-b", "mine, corrected", Some("s1"), "08");
+        let mut fix = event("tj-b", EventType::Correction, "fixed");
+        fix.corrects = Some(wrong.event_id.clone());
+        put(&conn, fix, "09");
+
+        let c = candidates(&conn, "p", Some("s1"), Some("tj-a"), &Signs::default()).unwrap();
+
+        let recorded: Vec<_> = c
+            .recorded
+            .iter()
+            .map(|r| (r.task_id.as_str(), r.text.as_str()))
+            .collect();
+        assert_eq!(
+            recorded,
+            [
+                ("tj-a", "mine in a"),
+                ("tj-b", "mine in b"),
+                ("tj-line", "mine on the line")
+            ],
+            "oldest first, this session only, no corrected"
+        );
+        assert_eq!(c.recorded[2].kind, "decision");
+        assert!(candidates(&conn, "p", None, None, &Signs::default())
+            .unwrap()
+            .recorded
+            .is_empty());
+    }
+
+    #[test]
+    fn recorded_holds_the_last_fifty() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-cur", "Work", None, "00");
+        for i in 1..=55 {
+            note(
+                &conn,
+                "tj-cur",
+                &format!("n{i}"),
+                Some("s1"),
+                &format!("{i:02}"),
+            );
+        }
+
+        let recorded = candidates(&conn, "p", Some("s1"), None, &Signs::default())
+            .unwrap()
+            .recorded;
+
+        assert_eq!(recorded.len(), 50);
+        assert_eq!(recorded[0].text, "n6");
+        assert_eq!(recorded[49].text, "n55");
+    }
+
+    #[test]
     fn prefer_overrides_the_session_task() {
         let (_dir, conn) = conn();
         open(&conn, "tj-a", "Alpha", None, "01");
@@ -728,6 +842,7 @@ mod tests {
 
         assert_eq!(v["schema"], "tj-candidates/1");
         assert!(v["current"].is_null());
+        assert_eq!(v["recorded"], serde_json::json!([]));
         assert_eq!(v["candidates"][0]["kind"], "task");
         assert_eq!(v["candidates"][1]["kind"], "line");
         assert!(v["candidates"][0]["line"].is_null());

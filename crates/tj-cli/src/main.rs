@@ -1255,6 +1255,7 @@ fn real_main() -> Result<()> {
                     schema: tj_core::candidates::SCHEMA,
                     current: None,
                     candidates: Vec::new(),
+                    recorded: Vec::new(),
                 }
             };
 

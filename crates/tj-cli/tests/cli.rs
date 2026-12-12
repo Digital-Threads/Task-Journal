@@ -2925,7 +2925,7 @@ fn candidates_reads_signs_from_stdin() {
     let empty = candidates_out(xdg.path(), proj.path(), &[], "");
     assert_eq!(
         empty,
-        "{\"schema\":\"tj-candidates/1\",\"current\":null,\"candidates\":[]}\n"
+        "{\"schema\":\"tj-candidates/1\",\"current\":null,\"candidates\":[],\"recorded\":[]}\n"
     );
     assert!(!xdg
         .path()
