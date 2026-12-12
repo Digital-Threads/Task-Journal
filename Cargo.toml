@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.32.1"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Mher Shahinyan"]
 repository = "https://github.com/Digital-Threads/Task-Journal"
@@ -24,15 +24,15 @@ tj-core = { package = "task-journal-core", version = "0.32.1", path = "crates/tj
 anyhow = "1"
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 schemars = "1.0"
-rmcp = { version = "0.3", features = ["server", "transport-io", "macros", "schemars"] }
+rmcp = { version = "3.13", features = ["server", "transport-io", "macros", "schemars"] }
 chrono = { version = "0.4", features = ["serde"] }
 ulid = { version = "1", features = ["serde"] }
 sha2 = "0.10"
 dunce = "1"
 directories = "5"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

@@ -34,4 +34,4 @@ clap = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = { workspace = true }
-rmcp = { version = "0.3", features = ["server", "client", "transport-io", "macros", "schemars"] }
+rmcp = { version = "3.13", features = ["server", "client", "transport-io", "macros", "schemars"] }

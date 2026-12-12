@@ -5,13 +5,17 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use rmcp::{
-    handler::server::tool::Parameters, handler::server::wrapper::Json, tool, tool_router,
-    transport::io::stdio, ErrorData as McpError, ServerHandler, ServiceExt,
+    handler::server::wrapper::{Json, Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+    },
+    tool, tool_handler, tool_router,
+    transport::io::stdio,
+    ErrorData as McpError, ServerHandler, ServiceExt,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1453,54 +1457,43 @@ impl TaskJournalServer {
     }
 }
 
-// Written out instead of `#[tool_handler]`, which generates the same two
-// methods, so `call_tool` can read the request's `_meta` first.
+// `#[tool_handler]` generates `list_tools` and `get_tool` from the router;
+// `call_tool` is written out so it can read the request's `_meta` first.
+#[tool_handler]
 impl ServerHandler for TaskJournalServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo {
-            server_info: rmcp::model::Implementation {
-                name: "task-journal".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-            },
-            capabilities: rmcp::model::ServerCapabilities::builder()
-                .enable_tools()
-                .build(),
-            instructions: Some(MCP_INSTRUCTIONS.into()),
-            ..Default::default()
-        }
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "task-journal",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(MCP_INSTRUCTIONS)
     }
 
     async fn call_tool(
         &self,
-        mut request: rmcp::model::CallToolRequestParam,
+        mut request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         stamp_client_session(&mut request, &context.meta);
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         Self::tool_router().call(tcc).await
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParam>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListToolsResult, McpError> {
-        Ok(rmcp::model::ListToolsResult::with_all_items(
-            Self::tool_router().list_all(),
-        ))
     }
 }
 
 /// Codex names the session in each call's `_meta`, never in the MCP
 /// server's environment. Carry it into the `session_id` argument of the
 /// tools that stamp one, unless the caller passed its own.
-fn stamp_client_session(request: &mut rmcp::model::CallToolRequestParam, meta: &rmcp::model::Meta) {
+fn stamp_client_session(
+    request: &mut CallToolRequestParams,
+    meta: &rmcp::model::RequestMetaObject,
+) {
     const STAMPING: [&str; 4] = ["task_create", "event_add", "artifact_add", "task_close"];
     if !STAMPING.contains(&request.name.as_ref()) {
         return;
     }
-    let Some(session) = tj_core::session_id::session_id_from_mcp_meta(&meta.0) else {
+    let Some(session) = tj_core::session_id::session_id_from_mcp_meta(meta) else {
         return;
     };
 
@@ -1584,16 +1577,15 @@ mod tests {
 
     use super::*;
 
-    fn call(name: &'static str, args: serde_json::Value) -> rmcp::model::CallToolRequestParam {
-        rmcp::model::CallToolRequestParam {
-            name: name.into(),
-            arguments: args.as_object().cloned(),
-        }
+    fn call(name: &'static str, args: serde_json::Value) -> CallToolRequestParams {
+        let mut request = CallToolRequestParams::new(name);
+        request.arguments = args.as_object().cloned();
+        request
     }
 
-    fn codex_meta(session: &str) -> rmcp::model::Meta {
+    fn codex_meta(session: &str) -> rmcp::model::RequestMetaObject {
         let meta = serde_json::json!({ "x-codex-turn-metadata": { "session_id": session } });
-        rmcp::model::Meta(meta.as_object().unwrap().clone())
+        rmcp::model::RequestMetaObject(rmcp::model::MetaObject(meta.as_object().unwrap().clone()))
     }
 
     #[test]
@@ -1618,7 +1610,7 @@ mod tests {
         assert!(search.arguments.unwrap().get("session_id").is_none());
 
         let mut claude = call("event_add", serde_json::json!({ "task_id": "tj-1" }));
-        stamp_client_session(&mut claude, &rmcp::model::Meta::default());
+        stamp_client_session(&mut claude, &rmcp::model::RequestMetaObject::default());
         assert!(claude.arguments.unwrap().get("session_id").is_none());
     }
 

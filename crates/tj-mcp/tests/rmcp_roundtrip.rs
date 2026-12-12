@@ -2,11 +2,11 @@
 //! transport stack.
 //!
 //! What this file *does* prove:
-//!   - rmcp 0.3 with the `client` feature compiles against this
+//!   - rmcp 3.x with the `client` feature compiles against this
 //!     workspace and our pinned rust toolchain.
-//!   - `CallToolRequestParam` round-trips through serde — i.e. the
+//!   - `CallToolRequestParams` round-trips through serde — i.e. the
 //!     JSON-RPC envelope we'll send and parse hasn't shifted shape.
-//!   - `ClientHandler` + `ClientInfo::default()` compile against
+//!   - `ClientHandler` + `ClientConfig::default()` compile against
 //!     each other — the two pieces a downstream user must wire.
 //!
 //! What this file does *not* prove:
@@ -18,14 +18,14 @@
 //!     the same code paths are covered end-to-end via the CLI
 //!     integration tests in `tj-cli/tests/cli.rs`.
 
-use rmcp::{model::CallToolRequestParam, model::ClientInfo, ClientHandler};
+use rmcp::{model::CallToolRequestParams, model::ClientConfig, ClientHandler};
 
 #[derive(Debug, Clone, Default)]
 struct DummyClientHandler;
 
 impl ClientHandler for DummyClientHandler {
-    fn get_info(&self) -> ClientInfo {
-        ClientInfo::default()
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::default()
     }
 }
 
@@ -37,17 +37,14 @@ fn dummy_client_handler_compiles_and_provides_default_info() {
 
 #[test]
 fn rmcp_call_tool_request_param_round_trips_via_serde() {
-    let req = CallToolRequestParam {
-        name: "task_create".into(),
-        arguments: Some(
-            serde_json::json!({"title": "hello"})
-                .as_object()
-                .unwrap()
-                .clone(),
-        ),
-    };
+    let req = CallToolRequestParams::new("task_create").with_arguments(
+        serde_json::json!({"title": "hello"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
     let s = serde_json::to_string(&req).unwrap();
-    let back: CallToolRequestParam = serde_json::from_str(&s).unwrap();
+    let back: CallToolRequestParams = serde_json::from_str(&s).unwrap();
     assert_eq!(back.name, req.name);
     assert_eq!(back.arguments, req.arguments);
 }

@@ -12,7 +12,7 @@ server) plus thin integrations for each agent:
 
 ## Prerequisites
 
-- **Rust 1.88+** — `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
+- **Rust 1.89+** — `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
 - No API key is needed. Self-tagging through the MCP tools is free; the optional
   LLM-backed features reuse your logged-in `claude` or `codex` CLI, or
   `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` if you prefer.
