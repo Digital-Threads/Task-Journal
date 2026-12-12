@@ -9,8 +9,6 @@ export type ActiveTask = {
   goal: string | null
   counts: Record<string, number>
   recent: JournalEvent[]
-  /** Names of the modules the task belongs to. */
-  modules: string[]
 }
 
 export type JournalState = {
@@ -25,10 +23,6 @@ export const STATE_SCHEMA = 'tj-state/1'
 const JOURNAL_TOOL = /^mcp__(?:plugin_task-journal_)?task-journal__([a-z_]+)$/
 
 export const WRITE_TOOLS = new Set(['task_create', 'event_add', 'artifact_add', 'task_close'])
-
-// After these the status line is re-read: the journal writes, and the module
-// tools that change which modules a task shows.
-export const REFRESH_TOOLS = new Set([...WRITE_TOOLS, 'module_link', 'module_save'])
 
 export function journalTool(tool: string): string | undefined {
   return JOURNAL_TOOL.exec(tool)?.[1]
@@ -67,7 +61,6 @@ export function parseState(stdout: string): JournalState | null {
       goal: typeof a.goal === 'string' && a.goal.trim() !== '' ? a.goal : null,
       counts: (a.counts as Record<string, number>) ?? {},
       recent,
-      modules: Array.isArray(a.modules) ? a.modules.filter((m): m is string => typeof m === 'string') : [],
     },
     open_tasks: open,
   }
@@ -79,9 +72,8 @@ export function statusText(state: JournalState): string | null {
   if (a === null) return null
 
   const n = (k: string) => a.counts[k] ?? 0
-  const where = a.modules.length > 0 ? ` [${a.modules.join(', ')}]` : ''
 
-  return `📓 ${a.task_id}${where} · ${n('decision')} decisions · ${n('rejection')} rejected · ${n('evidence')} evidence`
+  return `📓 ${a.task_id} · ${n('decision')} decisions · ${n('rejection')} rejected · ${n('evidence')} evidence`
 }
 
 /**

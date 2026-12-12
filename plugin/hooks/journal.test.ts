@@ -6,7 +6,6 @@ import {
   parseState,
   sectionText,
   statusText,
-  REFRESH_TOOLS,
   WRITE_TOOLS,
   type JournalState,
 } from './journal'
@@ -79,31 +78,24 @@ describe('texts', () => {
   })
 })
 
-describe('modules', () => {
-  const withModules = (modules: string[]) =>
-    parseState(
-      JSON.stringify({
-        schema: 'tj-state/1',
-        open_tasks: 1,
-        active: { task_id: 'tj-a', title: 'T', goal: null, counts: {}, recent: [], modules },
-      }),
-    ) as JournalState
-
-  test('status line names the task modules', () => {
-    expect(statusText(withModules(['Stars', 'Auth']))).toBe('📓 tj-a [Stars, Auth] · 0 decisions · 0 rejected · 0 evidence')
-  })
-
-  test('an older CLI without modules parses as none', () => {
-    const s = parseState(ACTIVE) as JournalState
-    expect(s.active?.modules).toEqual([])
+describe('WRITE_TOOLS', () => {
+  test('only the four journal writes count as entries', () => {
+    expect([...WRITE_TOOLS].sort()).toEqual(['artifact_add', 'event_add', 'task_close', 'task_create'])
   })
 })
 
-describe('REFRESH_TOOLS', () => {
-  test('linking or saving a module refreshes the status line; only journal writes count as entries', () => {
-    for (const t of ['module_link', 'module_save', 'task_create', 'task_close']) expect(REFRESH_TOOLS.has(t)).toBe(true)
-    expect(WRITE_TOOLS.has('module_link')).toBe(false)
-    expect(REFRESH_TOOLS.has('module_page')).toBe(false)
+describe('an older CLI', () => {
+  test('state that still carries modules parses, and the band does not show them', () => {
+    const s = parseState(
+      JSON.stringify({
+        schema: 'tj-state/1',
+        open_tasks: 1,
+        active: { task_id: 'tj-a', title: 'T', goal: null, counts: {}, recent: [], modules: ['Stars'] },
+        archive: [],
+      }),
+    ) as JournalState
+
+    expect(statusText(s)).toBe('📓 tj-a · 0 decisions · 0 rejected · 0 evidence')
   })
 })
 

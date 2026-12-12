@@ -38,9 +38,6 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-ureq = { version = "2", features = ["json"] }
-ratatui = "0.29"
-crossterm = "0.28"
 fd-lock = "4"
 regex = "1"
 
@@ -48,5 +45,4 @@ regex = "1"
 assert_fs = "1"
 predicates = "3"
 tempfile = "3"
-mockito = "1"
 criterion = "0.5"

@@ -16,7 +16,6 @@ name = "task-journal-mcp"
 path = "src/main.rs"
 
 [dependencies]
-# Lean: the MCP server doesn't embed yet, so it skips the model2vec backend.
 tj-core = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }

@@ -34,13 +34,13 @@ pub fn project_root(start: &Path) -> PathBuf {
     }
 }
 
-/// The main checkout of the repository a linked git worktree belongs to,
-/// where the project chronicle (the module map) lives. `None` when `dir` is
-/// not in a linked worktree: the project is its own home. A worktree's root
+/// The main checkout of the repository a linked git worktree belongs to.
+/// `None` when `dir` is not in a linked worktree: the project is its own
+/// main checkout. A worktree's root
 /// holds a `.git` file naming its gitdir, whose `commondir` leads to the
 /// main repository's `.git`, which lists the worktree in turn; a submodule's
 /// gitdir has no `commondir`.
-pub fn chronicle_home(dir: &Path) -> Option<PathBuf> {
+pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let root = project_root(&dir);
     // A plain file only: a symlinked `.git` could borrow another worktree.
@@ -60,7 +60,7 @@ pub fn chronicle_home(dir: &Path) -> Option<PathBuf> {
 
     // Git's own check, both ways: the gitdir sits in the repository's
     // `worktrees/` and names this worktree back. Without it, any folder
-    // with a forged `.git` file could join another repository's chronicle.
+    // with a forged `.git` file could pose as a worktree of another repository.
     let back = std::fs::read_to_string(gitdir.join("gitdir")).ok()?;
     let points_back = dunce::canonicalize(gitdir.join(back.trim())).ok()? == dot_git;
     let is_listed = gitdir.parent() == Some(common.join("worktrees").as_path());
@@ -178,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_finds_the_main_checkout_as_its_chronicle_home() {
+    fn a_worktree_finds_the_main_checkout_as_its_main_checkout() {
         let d = tempfile::TempDir::new().unwrap();
         let main = d.path().join("repo");
         let git = |args: &[&str]| {
@@ -209,8 +209,8 @@ mod tests {
         std::fs::create_dir_all(wt.join("deep/dir")).unwrap();
 
         let main_root = dunce::canonicalize(&main).unwrap();
-        assert_eq!(chronicle_home(&wt.join("deep/dir")), Some(main_root));
-        assert_eq!(chronicle_home(&main.join("src")), None);
+        assert_eq!(main_checkout(&wt.join("deep/dir")), Some(main_root));
+        assert_eq!(main_checkout(&main.join("src")), None);
     }
 
     #[test]
@@ -237,7 +237,7 @@ mod tests {
         .unwrap();
         std::fs::write(forged.join(".git"), format!("gitdir: {}\n", fake.display())).unwrap();
 
-        assert_eq!(chronicle_home(&forged), None);
+        assert_eq!(main_checkout(&forged), None);
     }
 
     #[cfg(unix)]
@@ -276,8 +276,8 @@ mod tests {
         std::fs::create_dir_all(&forged).unwrap();
         std::os::unix::fs::symlink(wt.join(".git"), forged.join(".git")).unwrap();
 
-        assert!(chronicle_home(&wt).is_some());
-        assert_eq!(chronicle_home(&forged), None);
+        assert!(main_checkout(&wt).is_some());
+        assert_eq!(main_checkout(&forged), None);
     }
 
     #[test]
@@ -291,7 +291,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
 
-        assert_eq!(chronicle_home(&sub), None);
+        assert_eq!(main_checkout(&sub), None);
     }
 
     #[test]

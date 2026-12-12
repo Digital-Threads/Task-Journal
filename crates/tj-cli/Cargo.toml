@@ -15,13 +15,6 @@ readme = "../../README.md"
 name = "task-journal"
 path = "src/main.rs"
 
-[features]
-# `embed` (on by default) turns on tj-core's model2vec semantic backend. The
-# lean build (`--no-default-features`) keeps the dependency-free lexical
-# fallback and a lower MSRV — the CI msrv job builds that configuration.
-default = ["embed"]
-embed = ["tj-core/embed"]
-
 [dependencies]
 tj-core = { workspace = true }
 anyhow = { workspace = true }
@@ -33,8 +26,6 @@ serde_json = { workspace = true }
 ulid = { workspace = true }
 rusqlite = { workspace = true }
 chrono = { workspace = true }
-ratatui = { workspace = true }
-crossterm = { workspace = true }
 tempfile = { workspace = true }
 
 [dev-dependencies]
@@ -42,4 +33,3 @@ assert_fs = { workspace = true }
 predicates = { workspace = true }
 assert_cmd = ">=2, <2.2.3"
 rusqlite = { workspace = true }
-mockito = { workspace = true }

@@ -57,26 +57,15 @@ mod task_id_tests {
     }
 }
 
-pub mod archive;
 pub mod artifacts;
-pub mod chronicle;
 pub mod completeness;
-pub mod consolidate;
 pub mod db;
-pub mod dream;
-pub mod embed;
 pub mod event;
-pub mod finalize;
-pub mod frontmatter;
 pub mod fts;
 pub mod harvest;
-pub mod llm;
-pub mod memory;
-pub mod modules;
 pub mod pack;
 pub mod paths;
 pub mod project_hash;
-pub mod session;
 pub mod session_id;
 pub mod session_state;
 pub mod storage;

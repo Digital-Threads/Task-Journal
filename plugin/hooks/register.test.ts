@@ -6,7 +6,7 @@ const ran = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', isStdoutTrun
 
 const state = (active: unknown) => JSON.stringify({ schema: 'tj-state/1', open_tasks: 1, active })
 
-const TASK = { task_id: 'tj-abc', title: 'Fix refresh', counts: { decision: 2 }, modules: ['auth'] }
+const TASK = { task_id: 'tj-abc', title: 'Fix refresh', counts: { decision: 2 } }
 
 // The engine beneath the mod: `task-journal state` answers `stdout`, and
 // another plugin's band sits under the mod's line.
@@ -38,7 +38,7 @@ describe('band above the prompt', () => {
     session(on, state(TASK))
     await $.session.start(START)
 
-    expect(await band($)).toBe('📓 tj-abc [auth] · 2 decisions · 0 rejected · 0 evidence' + 'other band')
+    expect(await band($)).toBe('📓 tj-abc · 2 decisions · 0 rejected · 0 evidence' + 'other band')
   })
 
   test('without a task the mod draws nothing of its own', async ($, on) => {

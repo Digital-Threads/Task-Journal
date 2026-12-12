@@ -15,7 +15,6 @@ import {
   compactInstruction,
   journalTool,
   parseState,
-  REFRESH_TOOLS,
   sectionText,
   statusText,
   WRITE_TOOLS,
@@ -180,12 +179,7 @@ export const register: Register = on => {
     // as the model wrote it: auto mode refuses one a hook changed.
     const args = e as unknown as Record<string, unknown>
     const ran = await next(e)
-    if (ran.deny !== undefined || ran.isError === true || !REFRESH_TOOLS.has(name)) return ran
-    if (!WRITE_TOOLS.has(name)) {
-      await refresh($)
-
-      return ran
-    }
+    if (ran.deny !== undefined || ran.isError === true || !WRITE_TOOLS.has(name)) return ran
 
     // A new task, or closing the named one, moves the pin; logging to
     // another task does not.

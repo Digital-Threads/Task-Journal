@@ -374,7 +374,7 @@ pub fn upsert_task_from_event(
     event: &Event,
     project_hash: &str,
 ) -> anyhow::Result<()> {
-    crate::modules::project(conn, event, project_hash)?;
+    // A module line (an old chronicle entry) is not a task event.
     if event.event_type == EventType::Module {
         return Ok(());
     }
@@ -1000,7 +1000,6 @@ fn replay(
                 match mark.filter(|_| !from_scratch && ours) {
                     None => {
                         clear_search_fts(&tx, project_hash)?;
-                        crate::modules::clear(&tx, project_hash)?;
                     }
                     Some((marker, _)) => {
                         let mut found = false;
@@ -1080,11 +1079,11 @@ pub(crate) fn fts_rowid(event_id: &str) -> i64 {
 pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     // An amend only changes task metadata, which upsert_task_from_event
     // applies. It is not reasoning: keeping it out of events_index and
-    // search_fts keeps it out of packs, search, recall and memory sync.
+    // search_fts keeps it out of packs and search.
     if event.event_type == EventType::Amend {
         return invalidate_pack_cascade(conn, &event.task_id);
     }
-    // A module event describes the project's map, not a task.
+    // A module line (an old chronicle entry) is not a task event.
     if event.event_type == EventType::Module {
         return Ok(());
     }
@@ -1406,242 +1405,9 @@ pub fn invalidate_pack_cascade(conn: &Connection, task_id: &str) -> anyhow::Resu
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Semantic-memory substrate (Pillar A / schema v008).
-// ---------------------------------------------------------------------------
-
-/// One event awaiting an embedding: its id, task, and the text to embed.
-pub struct PendingEmbed {
-    pub event_id: String,
-    pub task_id: String,
-    pub text: String,
-}
-
-/// Events that have no up-to-date embedding for `model` — either never embedded
-/// or embedded by a different model. Pulls the text straight from `search_fts`.
-/// `limit` bounds the batch; pass a large value to drain.
-pub fn events_needing_embedding(
-    conn: &Connection,
-    model: &str,
-    limit: usize,
-) -> anyhow::Result<Vec<PendingEmbed>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.event_id, f.task_id, f.text
-           FROM search_fts f
-           LEFT JOIN embeddings e ON e.event_id = f.event_id AND e.model = ?1
-          WHERE e.event_id IS NULL
-          LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![model, limit as i64], |r| {
-        Ok(PendingEmbed {
-            event_id: r.get(0)?,
-            task_id: r.get(1)?,
-            text: r.get(2)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// Upsert one vector. Keyed on `event_id`, so re-embedding (e.g. after a model
-/// change) replaces the prior row idempotently across `rebuild_state` replays.
-#[allow(clippy::too_many_arguments)]
-pub fn upsert_embedding(
-    conn: &Connection,
-    event_id: &str,
-    task_id: &str,
-    project_hash: &str,
-    tier: &str,
-    model: &str,
-    dim: usize,
-    vec: &[f32],
-    created_at: &str,
-) -> anyhow::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO embeddings(event_id, task_id, project_hash, tier, model, dim, vec, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        rusqlite::params![
-            event_id,
-            task_id,
-            project_hash,
-            tier,
-            model,
-            dim as i64,
-            crate::embed::to_blob(vec),
-            created_at
-        ],
-    )?;
-    Ok(())
-}
-
-/// High-signal events (decisions, constraints, rejections) for consolidation —
-/// `(event_id, text)`, newest first, capped at `limit`.
-pub fn high_signal_events(
-    conn: &Connection,
-    limit: usize,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.event_id, f.text
-           FROM search_fts f
-           JOIN events_index ei ON ei.event_id = f.event_id
-          WHERE f.type IN ('decision', 'constraint', 'rejection')
-          ORDER BY ei.timestamp DESC
-          LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// First task whose title exactly matches `title`, if any — used to find the
-/// reusable per-project consolidation task.
-pub fn find_task_by_title(conn: &Connection, title: &str) -> anyhow::Result<Option<String>> {
-    let mut stmt = conn.prepare("SELECT task_id FROM tasks WHERE title = ?1 LIMIT 1")?;
-    let mut rows = stmt.query(rusqlite::params![title])?;
-    match rows.next()? {
-        Some(row) => Ok(Some(row.get(0)?)),
-        None => Ok(None),
-    }
-}
-
-/// Texts of all events under a task (for de-duplicating consolidated facts).
-pub fn task_event_texts(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT text FROM search_fts WHERE task_id = ?1")?;
-    let rows = stmt.query_map(rusqlite::params![task_id], |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// Number of stored embeddings for a project (test/stats helper).
-pub fn count_embeddings(conn: &Connection, project_hash: &str) -> anyhow::Result<usize> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM embeddings WHERE project_hash = ?1",
-        rusqlite::params![project_hash],
-        |r| r.get(0),
-    )?;
-    Ok(n as usize)
-}
-
-/// Embed up to `limit` events that still need a vector for the embedder's model,
-/// and store them. Returns how many were embedded this call. Shared by
-/// embed-on-ingest (small batch after `ingest_new_events`) and
-/// `embed --backfill` (looped until it returns 0). Every pending text gets a
-/// vector — including short boilerplate — so nothing is re-scanned next pass;
-/// retrieval-side filtering ([`crate::embed::is_embeddable`]) decides what's
-/// worth surfacing.
-pub fn embed_pending(
-    conn: &Connection,
-    project_hash: &str,
-    embedder: &dyn crate::embed::Embedder,
-    created_at: &str,
-    limit: usize,
-) -> anyhow::Result<usize> {
-    let pending = events_needing_embedding(conn, embedder.model_id(), limit)?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let texts: Vec<&str> = pending.iter().map(|p| p.text.as_str()).collect();
-    let vecs = embedder.embed(&texts)?;
-    let mut done = 0usize;
-    for (p, v) in pending.iter().zip(vecs.iter()) {
-        upsert_embedding(
-            conn,
-            &p.event_id,
-            &p.task_id,
-            project_hash,
-            "episodic",
-            embedder.model_id(),
-            embedder.dim(),
-            v,
-            created_at,
-        )?;
-        done += 1;
-    }
-    Ok(done)
-}
-
-/// A retrieval hit: the event, its task, and the relevance score.
-pub struct ScoredHit {
-    pub event_id: String,
-    pub task_id: String,
-    pub task_title: String,
-    pub event_type: String,
-    pub tier: String,
-    pub text: String,
-    pub score: f32,
-}
-
-/// Semantic search over a project's embeddings. Scores every stored vector for
-/// `model` against `query_vec` by cosine, returns the top `k` by score. The
-/// caller embeds the query with the same embedder so the model ids match.
-/// Pure vector ranking for now; recency / tier / contradiction weighting layer
-/// on top in later phases.
-pub fn semantic_search(
-    conn: &Connection,
-    project_hash: &str,
-    query_vec: &[f32],
-    model: &str,
-    k: usize,
-) -> anyhow::Result<Vec<ScoredHit>> {
-    let mut stmt = conn.prepare(
-        "SELECT e.event_id, e.task_id, e.tier, e.vec, f.text, f.type,
-                COALESCE(t.title, '')
-           FROM embeddings e
-           JOIN search_fts f ON f.event_id = e.event_id
-           LEFT JOIN tasks t ON t.task_id = e.task_id
-          WHERE e.project_hash = ?1 AND e.model = ?2",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![project_hash, model], |r| {
-        let blob: Vec<u8> = r.get(3)?;
-        Ok((
-            r.get::<_, String>(0)?, // event_id
-            r.get::<_, String>(1)?, // task_id
-            r.get::<_, String>(2)?, // tier
-            blob,
-            r.get::<_, String>(4)?, // text
-            r.get::<_, String>(5)?, // type
-            r.get::<_, String>(6)?, // title
-        ))
-    })?;
-
-    let mut hits: Vec<ScoredHit> = Vec::new();
-    for row in rows {
-        let (event_id, task_id, tier, blob, text, event_type, task_title) = row?;
-        let score = crate::embed::cosine(query_vec, &crate::embed::from_blob(&blob));
-        hits.push(ScoredHit {
-            event_id,
-            task_id,
-            task_title,
-            event_type,
-            tier,
-            text,
-            score,
-        });
-    }
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    hits.truncate(k);
-    Ok(hits)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embed::Embedder;
     use tempfile::TempDir;
 
     #[test]
@@ -1904,70 +1670,6 @@ mod tests {
         let arts = task_artifacts(&conn, "tj-x").unwrap();
         assert!(arts.commit_hashes.is_empty(), "{:?}", arts.commit_hashes);
         assert_eq!(arts.files, vec!["src/kept.rs".to_string()]);
-    }
-
-    #[test]
-    fn embed_pending_embeds_all_then_is_idempotent() {
-        let d = TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        let ph = "feedfacefeedface";
-
-        for text in [
-            "implement payment refund deduplication",
-            "add validation for negative order amounts",
-        ] {
-            index_event(&conn, &make_text_event(text)).unwrap();
-        }
-
-        let emb = crate::embed::HashEmbedder::new(64);
-        let at = "2026-06-12T00:00:00Z";
-
-        let n = embed_pending(&conn, ph, &emb, at, 100).unwrap();
-        assert_eq!(n, 2, "both events embedded on first pass");
-        assert_eq!(count_embeddings(&conn, ph).unwrap(), 2);
-
-        // Idempotent: nothing left for this model on a second pass.
-        assert_eq!(embed_pending(&conn, ph, &emb, at, 100).unwrap(), 0);
-
-        // Model-scoped: a different model id sees them as un-embedded
-        // (so a model change triggers a re-embed).
-        assert_eq!(
-            events_needing_embedding(&conn, "other-model", 100)
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn semantic_search_ranks_relevant_event_first() {
-        let d = TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        let ph = "feedfacefeedface";
-
-        for text in [
-            "fix duplicate payment refund write on partial refund",
-            "update the frontend button hover color",
-            "add a database index for faster user lookup",
-        ] {
-            index_event(&conn, &make_text_event(text)).unwrap();
-        }
-        let emb = crate::embed::HashEmbedder::new(256);
-        embed_pending(&conn, ph, &emb, "t", 100).unwrap();
-
-        let q = emb.embed_one("payment refund duplicated").unwrap();
-        let hits = semantic_search(&conn, ph, &q, emb.model_id(), 3).unwrap();
-
-        assert_eq!(hits.len(), 3);
-        assert!(
-            hits[0].text.contains("refund"),
-            "the refund event must rank first, got: {}",
-            hits[0].text
-        );
-        assert!(
-            hits[0].score >= hits[1].score,
-            "hits must be sorted by score desc"
-        );
     }
 
     #[test]

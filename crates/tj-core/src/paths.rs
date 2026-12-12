@@ -34,12 +34,6 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
     Ok(data_dir()?.join("state"))
 }
 
-/// Global cross-project memory index (Pillar B). One SQLite file aggregating
-/// high-signal events + embeddings from every project.
-pub fn memory_db() -> anyhow::Result<PathBuf> {
-    Ok(data_dir()?.join("memory.sqlite"))
-}
-
 pub fn project_storage_dir(project_hash: &str) -> anyhow::Result<PathBuf> {
     Ok(data_dir()?.join(project_hash))
 }
