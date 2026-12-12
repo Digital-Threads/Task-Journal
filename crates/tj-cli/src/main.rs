@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::process::Command as PCommand;
 
 /// Diagnostic snapshot returned by `task-journal doctor`. Fields are
 /// stable enough for scripting against `--json`. `issues` is the empty
@@ -10,8 +9,6 @@ use std::process::Command as PCommand;
 #[derive(Serialize)]
 struct DoctorReport {
     task_journal_version: &'static str,
-    claude_in_path: bool,
-    claude_version: Option<String>,
     data_dir: PathBuf,
     events_dir: PathBuf,
     state_dir: PathBuf,
@@ -43,16 +40,6 @@ impl DoctorReport {
     fn print_human(&self) {
         println!("task-journal doctor");
         println!("  version          {}", self.task_journal_version);
-        println!(
-            "  claude binary    {}",
-            if self.claude_in_path {
-                self.claude_version
-                    .clone()
-                    .unwrap_or_else(|| "found (version unknown)".into())
-            } else {
-                "NOT FOUND in PATH".into()
-            }
-        );
         println!("  data dir         {}", self.data_dir.display());
         println!(
             "  events dir       {} ({})",
@@ -395,26 +382,170 @@ fn render_html_timeline(events: &[&tj_core::event::Event]) -> String {
     out
 }
 
-fn run_doctor() -> Result<DoctorReport> {
+/// The files older versions wrote hook entries into. A profile's own Claude
+/// Code settings (`CLAUDE_CONFIG_DIR`) come first, then the default
+/// `~/.claude/settings.json`, each file once; Codex has `CODEX_HOME` or
+/// `~/.codex`.
+fn hook_config_files() -> Vec<PathBuf> {
+    let env_dir = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+
+    let mut claude: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = env_dir("CLAUDE_CONFIG_DIR") {
+        claude.push(PathBuf::from(dir).join("settings.json"));
+    }
+    if let Some(home) = &home {
+        claude.push(home.join(".claude").join("settings.json"));
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in claude {
+        let same = |other: &PathBuf| match (path.canonicalize(), other.canonicalize()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => *other == path,
+        };
+        if !files.iter().any(same) {
+            files.push(path);
+        }
+    }
+
+    match (env_dir("CODEX_HOME"), &home) {
+        (Some(dir), _) => files.push(PathBuf::from(dir).join("hooks.json")),
+        (None, Some(home)) => files.push(home.join(".codex").join("hooks.json")),
+        (None, None) => {}
+    }
+
+    files
+}
+
+/// A settings / hooks file as `doctor` sees it.
+enum HookFile {
+    Missing,
+    /// Does not parse as a JSON object; the message names the problem.
+    Unreadable(String),
+    /// Parsed; `cleaned` is the object without task-journal's entries.
+    Parsed {
+        original: serde_json::Map<String, serde_json::Value>,
+        cleaned: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+fn read_hook_file(path: &std::path::Path) -> HookFile {
+    let body = match std::fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HookFile::Missing,
+        Err(e) => return HookFile::Unreadable(e.to_string()),
+    };
+
+    match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(serde_json::Value::Object(original)) => {
+            let mut cleaned = original.clone();
+            remove_task_journal_hooks(&mut cleaned);
+            HookFile::Parsed { original, cleaned }
+        }
+        Ok(_) => HookFile::Unreadable("not a JSON object".into()),
+        Err(e) => HookFile::Unreadable(e.to_string()),
+    }
+}
+
+/// Writes the cleaned object over `path`, keeping what was there as
+/// `<path>.bak-<YYYYMMDDHHMMSS>` (local time). The copy is created new, so an
+/// existing file of that name stops the fix before the original is touched;
+/// the original is replaced only by a rename of a finished temp file, so a
+/// crash never leaves half a file.
+fn fix_hook_file(
+    path: &std::path::Path,
+    cleaned: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    use std::io::Write;
+
+    // A linked settings file (dotfiles managers do this) is fixed where it
+    // really lives; renaming over the link would replace it with a plain file.
+    let target = path
+        .canonicalize()
+        .with_context(|| format!("resolve {}", path.display()))?;
+    let dir = target
+        .parent()
+        .with_context(|| format!("{} has no parent directory", target.display()))?;
+
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+    let mut backup_name = target.file_name().unwrap_or_default().to_os_string();
+    backup_name.push(format!(".bak-{stamp}"));
+    let backup = dir.join(backup_name);
+
+    let mut source =
+        std::fs::File::open(&target).with_context(|| format!("open {}", target.display()))?;
+    let original_len = source.metadata()?.len();
+    let mut copy = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+        .with_context(|| format!("create the backup {}", backup.display()))?;
+    std::io::copy(&mut source, &mut copy)
+        .with_context(|| format!("copy {} to {}", target.display(), backup.display()))?;
+    copy.sync_all()?;
+    drop(copy);
+    let backup_len = std::fs::metadata(&backup)
+        .with_context(|| format!("check the backup {}", backup.display()))?
+        .len();
+    if backup_len != original_len {
+        anyhow::bail!(
+            "the backup {} is {backup_len} bytes, the original {original_len}: \
+             {} left untouched",
+            backup.display(),
+            target.display()
+        );
+    }
+
+    let mut body = serde_json::to_string_pretty(cleaned)?;
+    body.push('\n');
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("create a temp file in {}", dir.display()))?;
+    tmp.write_all(body.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    std::fs::set_permissions(tmp.path(), std::fs::metadata(&target)?.permissions())?;
+    tmp.persist(&target)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replace {}", target.display()))?;
+
+    eprintln!("removed task-journal hooks from {}", target.display());
+    eprintln!("  copy of the old file: {}", backup.display());
+
+    Ok(())
+}
+
+fn run_doctor(fix: bool) -> Result<DoctorReport> {
     let mut issues: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    // 1. claude binary in PATH (a note, not an issue: the CLI and the MCP server work without it)
-    let claude_check = PCommand::new("claude").arg("--version").output();
-    let (claude_in_path, claude_version) = match claude_check {
-        Ok(out) if out.status.success() => {
-            let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (true, Some(v))
+    // 1. hooks that versions before 0.33 left in Claude Code / Codex config.
+    // With --fix they are removed first, then checked again like any other.
+    let hook_files = hook_config_files();
+    if fix {
+        for path in &hook_files {
+            if let HookFile::Parsed { original, cleaned } = read_hook_file(path) {
+                if original != cleaned {
+                    fix_hook_file(path, &cleaned)?;
+                }
+            }
         }
-        Ok(_) | Err(_) => {
-            notes.push(
-                "claude CLI not on PATH — the Claude Code mod needs Claude Code, \
-                 install it from https://claude.com/claude-code"
-                    .into(),
-            );
-            (false, None)
+    }
+    for path in &hook_files {
+        match read_hook_file(path) {
+            HookFile::Missing => {}
+            HookFile::Unreadable(why) => {
+                issues.push(format!("cannot read {}: {why}", path.display()));
+            }
+            HookFile::Parsed { original, cleaned } => {
+                if original != cleaned {
+                    issues.push(format!(
+                        "task-journal hooks left by an older version in {} \
+                         — remove them with `task-journal doctor --fix`",
+                        path.display()
+                    ));
+                }
+            }
         }
-    };
+    }
 
     // 2. data dir + sub-dir writability
     let data_dir = tj_core::paths::data_dir()?;
@@ -449,10 +580,13 @@ fn run_doctor() -> Result<DoctorReport> {
     })()
     .unwrap_or_default();
 
+    // 5. a journal kept by an earlier version sits next to the new one
+    if tj_core::legacy::looks_like_old_journal(&tj_core::paths::legacy_dir()?) {
+        notes.push("old journal kept as archive; pack it with `task-journal archive`".into());
+    }
+
     Ok(DoctorReport {
         task_journal_version: env!("CARGO_PKG_VERSION"),
-        claude_in_path,
-        claude_version,
         data_dir,
         events_dir,
         state_dir,
@@ -700,12 +834,18 @@ enum Commands {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Self-check the install: claude binary, data dirs, known projects,
-    /// schema migrations. Exits 0 when all checks pass; 1 otherwise.
+    /// Self-check the install: data dirs, known projects, schema migrations,
+    /// and hooks that versions before 0.33 left in Claude Code or Codex
+    /// config. Exits 0 when all checks pass; 1 otherwise.
     Doctor {
         /// Emit a machine-readable JSON report instead of human text.
         #[arg(long)]
         json: bool,
+        /// Remove the task-journal hooks older versions left in the Claude
+        /// Code settings and Codex hooks files; other entries stay. Each
+        /// changed file is copied to `<file>.bak-<YYYYMMDDHHMMSS>` first.
+        #[arg(long)]
+        fix: bool,
     },
     /// Re-key on-disk data when a project moved on disk. The project_hash
     /// is derived from the canonical path, so a moved project orphans its
@@ -1301,8 +1441,8 @@ fn real_main() -> Result<()> {
             writer.flush_durable()?;
             println!("{}", event.event_id);
         }
-        Commands::Doctor { json } => {
-            let report = run_doctor()?;
+        Commands::Doctor { json, fix } => {
+            let report = run_doctor(fix)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -1621,9 +1761,8 @@ fn warn_skipped_project(hash: &str, err: impl std::fmt::Display) {
 /// everyone's — the bxl bug); a matcher, event, `hooks` or `env` block this
 /// leaves empty goes too.
 ///
-/// Nothing calls it yet: `install-hooks` is gone, and `doctor --fix` (a later
-/// task) will use it to clean the hook entries old installs left behind.
-#[allow(dead_code)]
+/// `doctor` uses it to find and, with `--fix`, clean the hook entries old
+/// installs left behind.
 fn remove_task_journal_hooks(settings: &mut serde_json::Map<String, serde_json::Value>) {
     let is_ours = |c: &str| {
         c.contains("task-journal ingest-hook")

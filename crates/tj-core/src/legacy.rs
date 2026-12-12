@@ -673,8 +673,17 @@ fn refuse_if_open(_root: &Path, _files: &[&PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The root must look like a journal kept before 0.33 (it holds `events/`,
-/// `state/` or `memory.sqlite`) and must not be the home directory or the
+/// Whether `root` holds a journal kept before 0.33: `events/`, `state/` or
+/// `memory.sqlite`. The one marker test for the archive commands and
+/// `doctor`, so a change to it lands in both.
+pub fn looks_like_old_journal(root: &Path) -> bool {
+    root.join("events").is_dir()
+        || root.join("state").is_dir()
+        || root.join("memory.sqlite").is_file()
+}
+
+/// The root must look like a journal kept before 0.33 (see
+/// [`looks_like_old_journal`]) and must not be the home directory or the
 /// filesystem root: a misset data dir would otherwise be archived and, with
 /// `--delete`, emptied.
 fn check_root(root: &Path) -> anyhow::Result<()> {
@@ -692,10 +701,7 @@ fn check_root_against(root: &Path, home: Option<&Path>) -> anyhow::Result<()> {
         bail!("refusing to use {root:?}: it is your home directory, not an old journal");
     }
 
-    let looks_old = canonical.join("events").is_dir()
-        || canonical.join("state").is_dir()
-        || canonical.join("memory.sqlite").is_file();
-    if !looks_old {
+    if !looks_like_old_journal(&canonical) {
         bail!(
             "refusing to use {root:?}: it holds none of events/, state/ or memory.sqlite, \
              so it does not look like a journal kept before 0.33 (is TASK_JOURNAL_DATA_DIR right?)"

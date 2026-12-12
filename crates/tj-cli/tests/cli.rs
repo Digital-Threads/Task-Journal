@@ -2,9 +2,11 @@ use predicates::prelude::*;
 use predicates::str::contains;
 
 /// Every `Command::cargo_bin` in this file goes through this wrapper, not
-/// `assert_cmd`'s, so a test can't reach the developer's live session by
-/// accident: PATH loses every directory holding a `claude` binary, and the
-/// Claude Code session marker of the shell running `cargo test` is dropped.
+/// `assert_cmd`'s, so a test can't reach the developer's live session or
+/// settings by accident: PATH loses every directory holding a `claude`
+/// binary, the Claude Code session marker of the shell running `cargo test`
+/// is dropped, and HOME points at an empty directory (a test that needs its
+/// own sets `HOME` after calling `cargo_bin`).
 struct Command;
 
 impl Command {
@@ -15,11 +17,24 @@ impl Command {
             "TASK_JOURNAL_DATA_DIR",
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
         ] {
             cmd.env_remove(var);
         }
+        cmd.env("HOME", empty_home());
         Ok(cmd)
     }
+}
+
+/// An empty directory standing in for the home of every test command, so
+/// `doctor` never reads the developer's real settings files. Computed once.
+fn empty_home() -> &'static std::path::Path {
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = std::env::temp_dir().join(format!("tj-cli-test-home-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    })
 }
 
 /// The test process's PATH minus any directory that holds `claude`,
@@ -261,54 +276,314 @@ fn doctor_json_output_is_parseable_and_lists_paths() {
     assert!(v.get("issues").unwrap().is_array());
 }
 
-/// `doctor` with PATH limited to `bin`, so only what the test puts there
-/// resolves.
-fn doctor_with_path(xdg: &std::path::Path, bin: &std::path::Path, json: bool) -> String {
-    let mut args = vec!["doctor"];
-    if json {
-        args.push("--json");
-    }
-    let out = Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", xdg)
-        .env("PATH", bin)
-        .args(args)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    String::from_utf8(out).unwrap()
-}
-
-#[test]
-fn doctor_reports_a_missing_claude_as_information_only() {
-    let xdg = assert_fs::TempDir::new().unwrap();
-    let empty_bin = assert_fs::TempDir::new().unwrap();
-
-    let v: serde_json::Value =
-        serde_json::from_str(&doctor_with_path(xdg.path(), empty_bin.path(), true)).unwrap();
-    assert_eq!(v["claude_in_path"], false);
-    assert_eq!(v["issues"].as_array().unwrap().len(), 0, "{v}");
-
-    let human = doctor_with_path(xdg.path(), empty_bin.path(), false);
-    assert!(human.contains("claude binary"), "{human}");
-}
-
 /// A test command sees no `claude` unless the test installs its own fake on
 /// PATH.
 #[test]
 fn test_commands_see_no_real_claude() {
-    let xdg = assert_fs::TempDir::new().unwrap();
-    let out = Command::cargo_bin("task-journal")
+    let path = path_without_claude();
+
+    for dir in std::env::split_paths(path) {
+        for ext in ["", ".exe", ".cmd"] {
+            assert!(!dir.join(format!("claude{ext}")).exists(), "{dir:?}");
+        }
+    }
+}
+
+/// A temp `HOME`, a temp data dir and the files `doctor` looks at.
+struct DoctorSandbox {
+    home: assert_fs::TempDir,
+    xdg: assert_fs::TempDir,
+}
+
+const OUR_HOOK: &str = "task-journal ingest-hook || true";
+const OTHER_HOOK: &str = "other-tool start";
+
+impl DoctorSandbox {
+    fn new() -> Self {
+        Self {
+            home: assert_fs::TempDir::new().unwrap(),
+            xdg: assert_fs::TempDir::new().unwrap(),
+        }
+    }
+
+    fn command(&self) -> assert_cmd::Command {
+        let mut cmd = Command::cargo_bin("task-journal").unwrap();
+        cmd.env("HOME", self.home.path())
+            .env("XDG_DATA_HOME", self.xdg.path());
+        cmd
+    }
+
+    fn write(&self, rel: &str, body: &str) -> std::path::PathBuf {
+        let path = self.home.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn json_report(&self, args: &[&str]) -> (i32, serde_json::Value) {
+        let out = self
+            .command()
+            .arg("doctor")
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        let v = serde_json::from_slice(&out.stdout).expect("doctor --json prints JSON");
+        (out.status.code().unwrap(), v)
+    }
+}
+
+/// A settings file with unsorted keys, our hook next to another tool's.
+fn settings_with_our_hook() -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "zeta": 1,
+        "hooks": {
+            "SessionStart": [{
+                "matcher": "",
+                "hooks": [
+                    {"type": "command", "command": OUR_HOOK},
+                    {"type": "command", "command": OTHER_HOOK}
+                ]
+            }],
+            "Stop": [{
+                "matcher": "",
+                "hooks": [{"type": "command", "command": "task-journal nudge"}]
+            }]
+        },
+        "alpha": {"b": 2, "a": 1}
+    }))
+    .unwrap()
+}
+
+fn backups_of(dir: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
+    let prefix = format!("{name}.bak-");
+    std::fs::read_dir(dir)
         .unwrap()
-        .env("XDG_DATA_HOME", xdg.path())
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        })
+        .collect()
+}
+
+#[test]
+fn doctor_reports_leftover_hooks() {
+    let sb = DoctorSandbox::new();
+    let file = sb.write(".claude/settings.json", &settings_with_our_hook());
+    let before = std::fs::read_to_string(&file).unwrap();
+
+    sb.command()
+        .arg("doctor")
+        .assert()
+        .code(1)
+        .stdout(contains("doctor --fix"))
+        .stdout(contains(file.to_str().unwrap()));
+
+    let (code, v) = sb.json_report(&[]);
+    assert_eq!(code, 1);
+    assert_eq!(v["issues"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    assert!(backups_of(file.parent().unwrap(), "settings.json").is_empty());
+}
+
+#[test]
+fn doctor_reports_leftover_hooks_in_codex_hooks_json() {
+    let sb = DoctorSandbox::new();
+    sb.write(".codex/hooks.json", &settings_with_our_hook());
+
+    let (code, v) = sb.json_report(&[]);
+
+    assert_eq!(code, 1);
+    assert!(
+        v["issues"][0].as_str().unwrap().contains("hooks.json"),
+        "{v}"
+    );
+}
+
+#[test]
+fn doctor_fix_removes_only_journal_hooks() {
+    let sb = DoctorSandbox::new();
+    let file = sb.write(".claude/settings.json", &settings_with_our_hook());
+    let original = std::fs::read_to_string(&file).unwrap();
+
+    let (code, v) = sb.json_report(&["--fix"]);
+
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["issues"].as_array().unwrap().len(), 0, "{v}");
+
+    let fixed = std::fs::read_to_string(&file).unwrap();
+    assert!(fixed.ends_with("}\n"), "{fixed:?}");
+    assert!(!fixed.contains("task-journal"), "{fixed}");
+    assert!(fixed.contains(OTHER_HOOK), "{fixed}");
+
+    let parsed: serde_json::Value = serde_json::from_str(&fixed).unwrap();
+    let keys: Vec<&String> = parsed.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["zeta", "hooks", "alpha"], "{fixed}");
+    let alpha: Vec<&String> = parsed["alpha"].as_object().unwrap().keys().collect();
+    assert_eq!(alpha, ["b", "a"], "{fixed}");
+    assert!(parsed["hooks"].get("Stop").is_none(), "{fixed}");
+
+    let backups = backups_of(file.parent().unwrap(), "settings.json");
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let stamp = backups[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .rsplit("bak-")
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(stamp.len(), 14, "{stamp}");
+    assert!(stamp.bytes().all(|b| b.is_ascii_digit()), "{stamp}");
+    assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), original);
+
+    // A second run finds nothing: no new backup, no rewrite.
+    let (code, _) = sb.json_report(&["--fix"]);
+    assert_eq!(code, 0);
+    assert_eq!(backups_of(file.parent().unwrap(), "settings.json").len(), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), fixed);
+}
+
+#[test]
+fn doctor_fix_leaves_a_file_without_our_hooks_alone() {
+    let sb = DoctorSandbox::new();
+    let body = "{\"hooks\": {\"Stop\": [{\"hooks\": [{\"command\": \"other-tool stop\"}]}]}}";
+    let file = sb.write(".claude/settings.json", body);
+
+    let (code, v) = sb.json_report(&["--fix"]);
+
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), body);
+    assert!(backups_of(file.parent().unwrap(), "settings.json").is_empty());
+}
+
+#[test]
+fn doctor_reports_a_settings_file_it_cannot_parse_and_fix_leaves_it() {
+    let sb = DoctorSandbox::new();
+    let file = sb.write(".claude/settings.json", "{ not json");
+
+    let (code, v) = sb.json_report(&["--fix"]);
+
+    assert_eq!(code, 1, "{v}");
+    let issue = v["issues"][0].as_str().unwrap();
+    assert!(issue.contains("settings.json"), "{issue}");
+    assert!(issue.contains("key must be a string"), "{issue}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ not json");
+    assert!(backups_of(file.parent().unwrap(), "settings.json").is_empty());
+}
+
+#[test]
+fn doctor_ignores_missing_settings_files() {
+    let sb = DoctorSandbox::new();
+
+    let (code, v) = sb.json_report(&[]);
+
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["issues"].as_array().unwrap().len(), 0, "{v}");
+}
+
+#[test]
+fn doctor_checks_the_profile_settings_dir() {
+    let sb = DoctorSandbox::new();
+    let profile = assert_fs::TempDir::new().unwrap();
+    let file = profile.path().join("settings.json");
+    std::fs::write(&file, settings_with_our_hook()).unwrap();
+
+    let out = sb
+        .command()
+        .env("CLAUDE_CONFIG_DIR", profile.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        v["issues"][0]
+            .as_str()
+            .unwrap()
+            .contains(file.to_str().unwrap()),
+        "{v}"
+    );
+
+    sb.command()
+        .env("CLAUDE_CONFIG_DIR", profile.path())
+        .args(["doctor", "--fix"])
+        .assert()
+        .success();
+
+    let fixed = std::fs::read_to_string(&file).unwrap();
+    assert!(!fixed.contains("task-journal"), "{fixed}");
+    assert!(fixed.contains(OTHER_HOOK), "{fixed}");
+    assert_eq!(backups_of(profile.path(), "settings.json").len(), 1);
+}
+
+#[test]
+fn doctor_checks_one_file_once_when_the_profile_dir_is_the_home_dir() {
+    let sb = DoctorSandbox::new();
+    let file = sb.write(".claude/settings.json", &settings_with_our_hook());
+
+    let out = sb
+        .command()
+        .env("CLAUDE_CONFIG_DIR", file.parent().unwrap())
         .args(["doctor", "--json"])
         .output()
         .unwrap();
 
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["claude_in_path"], false, "{v}");
+    assert_eq!(v["issues"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[test]
+fn doctor_codex_home_replaces_the_default_codex_dir() {
+    let sb = DoctorSandbox::new();
+    let codex = assert_fs::TempDir::new().unwrap();
+    std::fs::write(codex.path().join("hooks.json"), settings_with_our_hook()).unwrap();
+    sb.write(".codex/hooks.json", &settings_with_our_hook());
+
+    let out = sb
+        .command()
+        .env("CODEX_HOME", codex.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let issues = v["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{v}");
+    assert!(
+        issues[0]
+            .as_str()
+            .unwrap()
+            .contains(codex.path().to_str().unwrap()),
+        "{v}"
+    );
+}
+
+#[test]
+fn doctor_notes_the_old_journal() {
+    let sb = DoctorSandbox::new();
+    std::fs::create_dir_all(sb.xdg.path().join("task-journal/events")).unwrap();
+
+    let (code, v) = sb.json_report(&[]);
+
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(
+        v["notes"][0],
+        "old journal kept as archive; pack it with `task-journal archive`"
+    );
+}
+
+#[test]
+fn doctor_has_no_note_without_an_old_journal() {
+    let sb = DoctorSandbox::new();
+
+    let (code, v) = sb.json_report(&[]);
+
+    assert_eq!(code, 0, "{v}");
+    assert!(v.get("notes").is_none(), "{v}");
 }
 
 #[test]
@@ -574,6 +849,59 @@ fn export_skips_malformed_jsonl_lines_with_a_warning() {
         .success()
         .stdout(contains("Survives a bad line"))
         .stderr(contains("skipping malformed JSONL line 2"));
+}
+
+#[test]
+fn migrate_project_moves_v2_files() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj_a = assert_fs::TempDir::new().unwrap();
+    let proj_b = assert_fs::TempDir::new().unwrap();
+    std::fs::create_dir(proj_a.path().join(".git")).unwrap();
+    std::fs::create_dir(proj_b.path().join(".git")).unwrap();
+    let from = tj_core::project_hash::from_path(proj_a.path()).unwrap();
+    let to = tj_core::project_hash::from_path(proj_b.path()).unwrap();
+    assert_ne!(from, to);
+
+    let root = xdg.path().join("task-journal");
+    let v2_events = root.join("v2/events");
+    let v2_state = root.join("v2/state");
+    let old_events = root.join("events");
+    let old_state = root.join("state");
+    for dir in [&v2_events, &v2_state, &old_events, &old_state] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(v2_events.join(format!("{from}.jsonl")), "new events").unwrap();
+    drop(tj_core::db::open(v2_state.join(format!("{from}.sqlite"))).unwrap());
+    // The pre-0.33 journal under the same hash is archive material: untouched.
+    std::fs::write(old_events.join(format!("{from}.jsonl")), "old events").unwrap();
+    std::fs::write(old_state.join(format!("{from}.sqlite")), "old state").unwrap();
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .args([
+            "migrate-project",
+            "--from",
+            proj_a.path().to_str().unwrap(),
+            "--to",
+            proj_b.path().to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    assert_eq!(
+        std::fs::read_to_string(v2_events.join(format!("{to}.jsonl"))).unwrap(),
+        "new events"
+    );
+    assert!(!v2_events.join(format!("{from}.jsonl")).exists());
+    assert!(v2_state.join(format!("{to}.sqlite")).exists());
+    assert!(!v2_state.join(format!("{from}.sqlite")).exists());
+    assert_eq!(
+        std::fs::read_to_string(old_events.join(format!("{from}.jsonl"))).unwrap(),
+        "old events"
+    );
+    assert!(old_state.join(format!("{from}.sqlite")).exists());
+    assert!(!old_events.join(format!("{to}.jsonl")).exists());
 }
 
 #[test]
