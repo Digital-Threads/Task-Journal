@@ -340,10 +340,10 @@ fn export_sqlite_round_trips_through_pack() {
     // is the file we're after. Re-derive the destination for xdg_b by
     // running doctor against xdg_b too — same proj path = same hash.
     let _ = project_hash;
-    let dest_state_dir = xdg_b.path().join("task-journal").join("state");
+    let dest_state_dir = xdg_b.path().join("task-journal").join("v2").join("state");
     std::fs::create_dir_all(&dest_state_dir).unwrap();
     // Pull the source filename (first .sqlite under xdg_a/task-journal/state).
-    let src_state_dir = xdg_a.path().join("task-journal").join("state");
+    let src_state_dir = xdg_a.path().join("task-journal").join("v2").join("state");
     let src_file = std::fs::read_dir(&src_state_dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -427,7 +427,7 @@ fn export_html_emits_self_contained_document() {
 fn append_jsonl_line(xdg: &std::path::Path, line: &str) {
     use std::io::Write;
 
-    let events = xdg.join("task-journal").join("events");
+    let events = xdg.join("task-journal").join("v2").join("events");
     let log = std::fs::read_dir(&events)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -656,7 +656,7 @@ fn migrate(xdg: &std::path::Path, from: &std::path::Path, to: &std::path::Path, 
 fn migrate_project_carries_uncheckpointed_wal_writes() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let (proj_a, proj_b, from_hash, to_hash) = two_projects();
-    let state = xdg.path().join("task-journal").join("state");
+    let state = xdg.path().join("task-journal").join("v2").join("state");
 
     Command::cargo_bin("task-journal")
         .unwrap()
@@ -708,7 +708,7 @@ fn migrate_project_carries_uncheckpointed_wal_writes() {
 fn migrate_project_force_keeps_destination_when_the_move_fails() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let (proj_a, proj_b, from_hash, to_hash) = two_projects();
-    let events = xdg.path().join("task-journal").join("events");
+    let events = xdg.path().join("task-journal").join("v2").join("events");
 
     // A directory cannot be renamed over a file, so the move must fail.
     std::fs::create_dir_all(events.join(format!("{from_hash}.jsonl"))).unwrap();
@@ -780,7 +780,7 @@ fn migrate_project_force_replaces_existing_destination() {
         .success()
         .stdout(contains("Source task").and(contains("Overwritten task").not()));
 
-    let events = xdg.path().join("task-journal").join("events");
+    let events = xdg.path().join("task-journal").join("v2").join("events");
     let backup = std::fs::read_dir(&events)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -803,7 +803,7 @@ fn migrate_project_force_replaces_existing_destination() {
 fn migrate_project_force_drops_the_replaced_databases_wal() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let (proj_a, proj_b, from_hash, to_hash) = two_projects();
-    let state = xdg.path().join("task-journal").join("state");
+    let state = xdg.path().join("task-journal").join("v2").join("state");
 
     for (proj, title) in [(&proj_a, "Source task"), (&proj_b, "Overwritten task")] {
         Command::cargo_bin("task-journal")
@@ -865,7 +865,7 @@ fn close_unknown_task_id_returns_error() {
 fn search_all_projects_finds_match_in_other_project_hash() {
     let dir = assert_fs::TempDir::new().unwrap();
 
-    let state = dir.path().join("task-journal").join("state");
+    let state = dir.path().join("task-journal").join("v2").join("state");
     std::fs::create_dir_all(&state).unwrap();
 
     for hash in ["aaaa1111aaaa1111", "bbbb2222bbbb2222"] {
@@ -895,7 +895,7 @@ fn search_all_projects_finds_match_in_other_project_hash() {
 #[test]
 fn all_projects_search_warns_about_unreadable_projects() {
     let dir = assert_fs::TempDir::new().unwrap();
-    let state = dir.path().join("task-journal").join("state");
+    let state = dir.path().join("task-journal").join("v2").join("state");
     std::fs::create_dir_all(&state).unwrap();
 
     let good = "aaaa1111aaaa1111";
@@ -991,7 +991,7 @@ fn e2e_create_event_close_pack_search() {
             "event",
             &task_id,
             "--type",
-            "hypothesis",
+            "finding",
             "--text",
             "Use SQLite views",
         ])
@@ -1235,7 +1235,7 @@ fn close_records_the_outcome_only_through_the_close_event() {
     };
 
     // The close append fails: the journal is read-only.
-    let journal = std::fs::read_dir(dir.path().join("task-journal").join("events"))
+    let journal = std::fs::read_dir(dir.path().join("task-journal").join("v2").join("events"))
         .unwrap()
         .next()
         .unwrap()
@@ -1248,7 +1248,7 @@ fn close_records_the_outcome_only_through_the_close_event() {
     close("must not stick").assert().failure();
     std::fs::set_permissions(&journal, writable).unwrap();
 
-    let state = std::fs::read_dir(dir.path().join("task-journal").join("state"))
+    let state = std::fs::read_dir(dir.path().join("task-journal").join("v2").join("state"))
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.extension().is_some_and(|x| x == "sqlite"))
@@ -1262,7 +1262,7 @@ fn close_records_the_outcome_only_through_the_close_event() {
 
     // A real close keeps its outcome through a rebuild from the journal.
     close("shipped").assert().success();
-    std::fs::remove_dir_all(dir.path().join("task-journal").join("state")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("task-journal").join("v2").join("state")).unwrap();
     tj().args(["pack", &task_id])
         .assert()
         .success()
@@ -1313,7 +1313,7 @@ fn create_goal_survives_deleting_the_state_db() {
         .clone();
     let task_id = String::from_utf8(out).unwrap().trim().to_string();
 
-    let _ = std::fs::remove_dir_all(dir.path().join("task-journal").join("state"));
+    let _ = std::fs::remove_dir_all(dir.path().join("task-journal").join("v2").join("state"));
     tj().args(["pack", &task_id])
         .assert()
         .success()
@@ -1354,7 +1354,7 @@ fn create_writes_open_event_to_jsonl() {
         .assert()
         .success();
 
-    let events_glob = dir.path().join("task-journal").join("events");
+    let events_glob = dir.path().join("task-journal").join("v2").join("events");
     let mut found_lines = 0;
     for entry in std::fs::read_dir(&events_glob).unwrap() {
         let p = entry.unwrap().path();
@@ -1463,7 +1463,7 @@ fn rebuild_state_creates_sqlite_with_one_task() {
         .success()
         .stdout(contains("rebuilt"));
 
-    let state_dir = dir.path().join("task-journal").join("state");
+    let state_dir = dir.path().join("task-journal").join("v2").join("state");
     let mut found = 0;
     for entry in std::fs::read_dir(&state_dir).unwrap() {
         let p = entry.unwrap().path();
@@ -1683,7 +1683,7 @@ fn search_in_a_project_without_a_journal_creates_no_state_db() {
             .stdout("");
     }
 
-    let state = dir.path().join("task-journal").join("state");
+    let state = dir.path().join("task-journal").join("v2").join("state");
     let created: Vec<_> = std::fs::read_dir(&state)
         .map(|rd| rd.map(|e| e.unwrap().path()).collect())
         .unwrap_or_default();
@@ -1936,7 +1936,7 @@ fn pack_full_keeps_newest_decision_when_budget_tight() {
 
 /// Read the single events JSONL file under <xdg>/task-journal/events.
 fn read_events_jsonl(xdg: &std::path::Path) -> String {
-    let events_dir = xdg.join("task-journal").join("events");
+    let events_dir = xdg.join("task-journal").join("v2").join("events");
     let entry = std::fs::read_dir(&events_dir)
         .unwrap()
         .filter_map(|e| e.ok())
@@ -2153,7 +2153,11 @@ fn state_reports_the_sessions_own_task_as_json() {
     assert_eq!(empty["schema"], "tj-state/1");
     assert!(empty["active"].is_null());
     assert!(
-        !dir.path().join("task-journal").join("state").exists(),
+        !dir.path()
+            .join("task-journal")
+            .join("v2")
+            .join("state")
+            .exists(),
         "no journal yet, so no state DB either"
     );
 
@@ -2202,7 +2206,7 @@ fn event_on_an_unknown_task_fails_and_writes_nothing() {
         cmd
     };
     tj().args(["create", "Real task"]).assert().success();
-    let events_dir = dir.path().join("task-journal").join("events");
+    let events_dir = dir.path().join("task-journal").join("v2").join("events");
     let journal = std::fs::read_dir(&events_dir)
         .unwrap()
         .next()
@@ -2217,55 +2221,6 @@ fn event_on_an_unknown_task_fails_and_writes_nothing() {
         .stderr(contains("task not found: tj-typo"));
 
     assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
-}
-
-/// A `module` line (the project chronicle) describes the project's map, not a
-/// task: task views and every export format skip it.
-#[test]
-fn module_lines_stay_out_of_task_views_and_exports() {
-    let xdg = assert_fs::TempDir::new().unwrap();
-    let proj = assert_fs::TempDir::new().unwrap();
-    let tj = || {
-        let mut c = Command::cargo_bin("task-journal").unwrap();
-        c.env("XDG_DATA_HOME", xdg.path()).current_dir(proj.path());
-        c
-    };
-    tj().args(["create", "T"]).assert().success();
-
-    let log = std::fs::read_dir(xdg.path().join("task-journal/events"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        .unwrap();
-    let mut e = tj_core::event::Event::new(
-        "mod:stars",
-        tj_core::event::EventType::Module,
-        tj_core::event::Author::Agent,
-        tj_core::event::Source::Chat,
-        "Stars".into(),
-    );
-    e.meta = serde_json::json!({"module_id": "stars", "name": "Stars"});
-    tj_core::storage::JsonlWriter::open(&log)
-        .unwrap()
-        .append(&e)
-        .unwrap();
-
-    tj().args(["events", "list"])
-        .assert()
-        .success()
-        .stdout(contains("[module]").not());
-    for format in ["md", "html"] {
-        tj().args(["export", "--format", format])
-            .assert()
-            .success()
-            .stdout(contains("mod:stars").not());
-    }
-    // JSON export too: consumers group it by task id, and a module line
-    // would turn into a phantom task. The JSONL is the full copy.
-    tj().args(["export", "--format", "json"])
-        .assert()
-        .success()
-        .stdout(contains("mod:stars").not());
 }
 
 /// Every file under `root` with its length, sorted, so two snapshots compare.

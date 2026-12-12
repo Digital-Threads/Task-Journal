@@ -279,7 +279,6 @@ fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
     use tj_core::event::EventType::*;
     Ok(match s {
         "open" => Open,
-        "hypothesis" => Hypothesis,
         "finding" => Finding,
         "evidence" => Evidence,
         "decision" => Decision,

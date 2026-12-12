@@ -5,7 +5,7 @@
 /// On-disk + on-wire schema version for events and packs. Bump when a
 /// breaking change is made to the JSONL event shape or the pack JSON
 /// envelope. Single source of truth across the workspace — never inline.
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "2.0";
 
 /// Build a fresh task identifier of the form `tj-<10 lowercase base32>`.
 ///

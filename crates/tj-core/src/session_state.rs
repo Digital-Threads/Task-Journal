@@ -94,11 +94,10 @@ fn active_task(conn: &Connection, task_id: &str) -> anyhow::Result<ActiveTask> {
     )?;
 
     let mut counts = BTreeMap::new();
-    // Corrected entries and bookkeeping (compaction markers, model switches)
-    // are not part of what the task holds.
+    // Corrected entries are not part of what the task holds.
     let mut stmt = conn.prepare(
         "SELECT type, COUNT(*) FROM events_index
-         WHERE task_id = ?1 AND corrected_by IS NULL AND bookkeeping = 0
+         WHERE task_id = ?1 AND corrected_by IS NULL
          GROUP BY type",
     )?;
     for row in stmt.query_map([task_id], |r| {
@@ -112,7 +111,7 @@ fn active_task(conn: &Connection, task_id: &str) -> anyhow::Result<ActiveTask> {
         "SELECT e.type, f.text FROM events_index e
          JOIN search_fts f ON f.event_id = e.event_id
          WHERE e.task_id = ?1 AND e.type NOT IN ('open', 'amend')
-           AND e.corrected_by IS NULL AND e.bookkeeping = 0
+           AND e.corrected_by IS NULL
          ORDER BY e.timestamp DESC, e.event_id DESC LIMIT ?2",
     )?;
     let mut recent = stmt

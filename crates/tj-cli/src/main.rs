@@ -227,12 +227,7 @@ fn run_migrate_project(from: &std::path::Path, to: &std::path::Path, force: bool
     let new_state_path = state_dir.join(format!("{to_hash}.sqlite"));
     if new_state_path.exists() {
         let conn = tj_core::db::open(&new_state_path)?;
-        for table in [
-            "tasks",
-            "index_state",
-            "projection_state",
-            "projection_state_014",
-        ] {
+        for table in ["tasks", "index_state"] {
             conn.execute(
                 &format!("UPDATE {table} SET project_hash = ?1 WHERE project_hash = ?2"),
                 rusqlite::params![to_hash, from_hash],
@@ -296,7 +291,6 @@ time { font-family: ui-monospace, monospace; color: var(--muted); margin-right: 
 .type-rejection { background: rgba(214,3,3,0.18); }
 .type-evidence { background: rgba(40,167,69,0.18); }
 .type-finding { background: rgba(255,166,0,0.20); }
-.suggested::after { content: " ?"; color: var(--muted); }
 "#;
 
 /// Title and status of one task for the md/html export, folded over its
@@ -375,15 +369,9 @@ fn render_html_timeline(events: &[&tj_core::event::Event]) -> String {
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_else(|| "unknown".into());
-            let suggested_class = if matches!(e.status, tj_core::event::EventStatus::Suggested) {
-                " suggested"
-            } else {
-                ""
-            };
             out.push_str(&format!(
-                "<li class=\"event{}\"><time>{}</time>\
+                "<li class=\"event\"><time>{}</time>\
                  <span class=\"type type-{}\">{}</span>{}</li>",
-                suggested_class,
                 html_escape(&e.timestamp),
                 html_escape(&etype),
                 html_escape(&etype),
@@ -516,8 +504,8 @@ enum Commands {
     /// Append a typed event to a task.
     Event {
         task_id: String,
-        /// Event type: hypothesis, finding, evidence, decision, rejection,
-        /// constraint, correction, reopen, supersede, close, redirect.
+        /// Event type: finding, evidence, decision, rejection, constraint,
+        /// correction, reopen, supersede, close, redirect.
         #[arg(long, name = "type")]
         r#type: String,
         /// Event text body.
@@ -755,7 +743,6 @@ fn real_main() -> Result<()> {
                     return Ok(());
                 }
                 let mut events = read_events_lenient(&events_path, "events list")?;
-                events.retain(|e| !e.is_module());
                 events.reverse();
                 for e in events.into_iter().take(limit) {
                     let title = e
@@ -1044,10 +1031,7 @@ fn real_main() -> Result<()> {
                 anyhow::bail!("no events file at {events_path:?}");
             }
 
-            let mut all_events = read_events_lenient(&events_path, "export")?;
-            // Module lines are the project's map, not a task: hosts group an
-            // export by task id, so they stay out of every format.
-            all_events.retain(|e| !e.is_module());
+            let all_events = read_events_lenient(&events_path, "export")?;
 
             // Filter to specific task if requested.
             let events: Vec<&tj_core::event::Event> = if let Some(ref tid) = task {
@@ -1358,7 +1342,6 @@ fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
     use tj_core::event::EventType::*;
     Ok(match s {
         "open" => Open,
-        "hypothesis" => Hypothesis,
         "finding" => Finding,
         "evidence" => Evidence,
         "decision" => Decision,

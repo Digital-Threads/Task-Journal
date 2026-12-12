@@ -53,7 +53,7 @@ fn build_fixture_a() -> Vec<Event> {
     events.push(open_e);
     events.push(Event::new(
         "tj-fa",
-        EventType::Hypothesis,
+        EventType::Finding,
         Author::Agent,
         Source::Chat,
         "PKCE vs implicit grant".into(),
@@ -163,7 +163,7 @@ fn build_fixture_b() -> Vec<Event> {
     events.push(open_e);
     events.push(Event::new(
         "tj-fb",
-        EventType::Hypothesis,
+        EventType::Finding,
         Author::Agent,
         Source::Chat,
         "TS vs Rust".into(),
@@ -219,8 +219,8 @@ fn build_fixture_b() -> Vec<Event> {
     let mistake = Event::new(
         "tj-fb",
         EventType::Finding,
-        Author::Classifier,
-        Source::Hook,
+        Author::Agent,
+        Source::Chat,
         "Migration looks complete (was wrong)".into(),
     );
     let mistake_id = mistake.event_id.clone();

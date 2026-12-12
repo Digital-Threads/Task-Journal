@@ -32,7 +32,7 @@ use std::collections::HashSet;
 fn render_recent_events(conn: &Connection, task_id: &str, limit: usize) -> anyhow::Result<String> {
     let mut out = format!("## Recent events (last {limit})\n");
     let mut stmt = conn.prepare(
-        "SELECT ei.timestamp, ei.type, ei.status, sf.text FROM events_index ei
+        "SELECT ei.timestamp, ei.type, sf.text FROM events_index ei
          LEFT JOIN search_fts sf ON sf.event_id = ei.event_id
          WHERE ei.task_id=?1 AND ei.corrected_by IS NULL
          ORDER BY ei.timestamp DESC LIMIT ?2",
@@ -40,12 +40,11 @@ fn render_recent_events(conn: &Connection, task_id: &str, limit: usize) -> anyho
     let rows = stmt.query_map(rusqlite::params![task_id, limit as i64], |r| {
         let ts: String = r.get(0)?;
         let ty: String = r.get(1)?;
-        let st: String = r.get(2)?;
-        let txt: Option<String> = r.get(3)?;
-        Ok((ts, ty, st, txt.unwrap_or_default()))
+        let txt: Option<String> = r.get(2)?;
+        Ok((ts, ty, txt.unwrap_or_default()))
     })?;
     for row in rows {
-        let (ts, ty, st, txt) = row?;
+        let (ts, ty, txt) = row?;
         let one_line = txt
             .lines()
             .next()
@@ -53,8 +52,7 @@ fn render_recent_events(conn: &Connection, task_id: &str, limit: usize) -> anyho
             .chars()
             .take(120)
             .collect::<String>();
-        let marker = if st == "suggested" { " [?]" } else { "" };
-        out.push_str(&format!("- {ts} [{ty}]{marker} {one_line}\n"));
+        out.push_str(&format!("- {ts} [{ty}] {one_line}\n"));
     }
     out.push('\n');
     Ok(out)
@@ -98,20 +96,6 @@ pub struct Choice {
     pub text: String,
     /// A decision's `meta.alternatives` JSON; always `None` for a rejection.
     pub alternatives: Option<String>,
-    /// A classifier's guess (`status = suggested`).
-    pub unconfirmed: bool,
-}
-
-impl Choice {
-    /// A guess must not read like a choice the agent made: it stays listed
-    /// but carries this trailing marker.
-    pub fn marker(&self) -> &'static str {
-        if self.unconfirmed {
-            " _(unconfirmed)_"
-        } else {
-            ""
-        }
-    }
 }
 
 /// Keep the first of each text, so a section reads as crisp choices, not
@@ -124,18 +108,17 @@ fn dedupe(choices: impl IntoIterator<Item = Choice>) -> Vec<Choice> {
         .collect()
 }
 
-/// The pack's Active decisions, newest first: neither superseded, corrected
-/// nor bookkeeping. export-pr lists the same ones.
+/// The pack's Active decisions, newest first: neither superseded nor
+/// corrected. export-pr lists the same ones.
 pub fn active_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Choice>> {
     // v0.10.3: newest decision first. `decision_id` is a ULID so DESC
     // gives reverse-chronological order. The summary/final-decision
     // event the agent records just before close is now the FIRST line
     // of this section, surviving end-of-pack truncation.
     let mut stmt = conn.prepare(
-        "SELECT d.text, d.alternatives, ei.status FROM decisions d
+        "SELECT d.text, d.alternatives FROM decisions d
          JOIN events_index ei ON ei.event_id = d.decision_id
          WHERE d.task_id=?1 AND d.status='active' AND ei.corrected_by IS NULL
-           AND ei.bookkeeping = 0
          ORDER BY d.decision_id DESC",
     )?;
     let rows = stmt
@@ -143,7 +126,6 @@ pub fn active_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<
             Ok(Choice {
                 text: r.get(0)?,
                 alternatives: r.get(1)?,
-                unconfirmed: r.get::<_, String>(2)? == "suggested",
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -156,20 +138,19 @@ pub fn rejections(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<Choice
     // v0.10.3: newest-first so end-of-pack truncation drops the
     // OLDEST rejections, not the latest decision the agent recorded.
     let mut id_stmt = conn.prepare(
-        "SELECT event_id, status FROM events_index
+        "SELECT event_id FROM events_index
          WHERE task_id=?1 AND type='rejection' AND corrected_by IS NULL
          ORDER BY timestamp DESC",
     )?;
     let mut text_stmt = conn.prepare("SELECT text FROM search_fts WHERE event_id=?1 LIMIT 1")?;
-    let event_ids: Vec<(String, String)> = id_stmt
-        .query_map(rusqlite::params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+    let event_ids: Vec<String> = id_stmt
+        .query_map(rusqlite::params![task_id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let mut rows = Vec::new();
-    for (eid, status) in event_ids {
+    for eid in event_ids {
         rows.push(Choice {
             text: text_stmt.query_row(rusqlite::params![eid], |r| r.get(0))?,
             alternatives: None,
-            unconfirmed: status == "suggested",
         });
     }
     Ok(dedupe(rows))
@@ -179,7 +160,7 @@ fn render_rejected(conn: &Connection, task_id: &str) -> anyhow::Result<String> {
     let mut out = String::from("## Rejected\n");
     let rejected = rejections(conn, task_id)?;
     for r in &rejected {
-        out.push_str(&format!("- {}{}\n", r.text, r.marker()));
+        out.push_str(&format!("- {}\n", r.text));
     }
     if rejected.is_empty() {
         out.push_str("- (none)\n");
@@ -192,7 +173,7 @@ fn render_active_decisions(conn: &Connection, task_id: &str) -> anyhow::Result<S
     let mut out = String::from("## Active decisions\n");
     let decisions = active_decisions(conn, task_id)?;
     for d in &decisions {
-        out.push_str(&format!("- {}{}\n", d.text, d.marker()));
+        out.push_str(&format!("- {}\n", d.text));
         // v0.12.0: structured alternatives render under the decision so the
         // pack shows "considered A/B/C, chose X" without reconstructing it
         // from the hypothesis+rejection chain.
@@ -817,8 +798,8 @@ mod tests {
         let bad = Event::new(
             "tj-co",
             EventType::Finding,
-            Author::Classifier,
-            Source::Hook,
+            Author::Agent,
+            Source::Chat,
             "Migration done (wrong)".into(),
         );
         db::upsert_task_from_event(&conn, &bad, "feedface").unwrap();
@@ -838,45 +819,6 @@ mod tests {
         let pack = assemble(&conn, "tj-co", PackMode::Full).unwrap();
         assert!(pack.text.contains("[correction]"));
         assert!(pack.text.contains("Migration NOT done"));
-    }
-
-    #[test]
-    fn suggested_events_get_question_mark_marker_in_pack() {
-        use crate::db;
-        use crate::event::*;
-        use tempfile::TempDir;
-
-        let d = TempDir::new().unwrap();
-        let conn = db::open(d.path().join("s.sqlite")).unwrap();
-        let mut open_e = Event::new(
-            "tj-q",
-            EventType::Open,
-            Author::User,
-            Source::Cli,
-            "x".into(),
-        );
-        open_e.meta = serde_json::json!({"title": "Q"});
-        db::upsert_task_from_event(&conn, &open_e, "feedface").unwrap();
-        db::index_event(&conn, &open_e).unwrap();
-
-        let mut suggested = Event::new(
-            "tj-q",
-            EventType::Decision,
-            Author::Classifier,
-            Source::Hook,
-            "Adopt Rust".into(),
-        );
-        suggested.status = EventStatus::Suggested;
-        db::upsert_task_from_event(&conn, &suggested, "feedface").unwrap();
-        db::index_event(&conn, &suggested).unwrap();
-
-        let pack = assemble(&conn, "tj-q", PackMode::Full).unwrap();
-        let recent_pos = pack.text.find("## Recent events").unwrap();
-        let recent_section = &pack.text[recent_pos..];
-        assert!(
-            recent_section.contains("[?]"),
-            "suggested event must show [?] marker in Recent events:\n{recent_section}"
-        );
     }
 
     #[test]
@@ -900,10 +842,10 @@ mod tests {
         for i in 0..6 {
             let e = Event::new(
                 "tj-re",
-                EventType::Hypothesis,
+                EventType::Finding,
                 Author::Agent,
                 Source::Chat,
-                format!("hypothesis {i}"),
+                format!("finding {i}"),
             );
             db::upsert_task_from_event(&conn, &e, "feedface").unwrap();
             db::index_event(&conn, &e).unwrap();
@@ -911,10 +853,10 @@ mod tests {
 
         let pack = assemble(&conn, "tj-re", PackMode::Full).unwrap();
         assert!(pack.text.contains("## Recent events"));
-        let count = pack.text.matches("[hypothesis]").count();
+        let count = pack.text.matches("[finding]").count();
         assert!(
             count >= 5,
-            "expected >=5 hypotheses, got {count} in {}",
+            "expected >=5 findings, got {count} in {}",
             pack.text
         );
     }
@@ -1253,40 +1195,6 @@ mod tests {
             .find("\n## ")
             .map_or(text.len(), |i| start + 3 + i);
         &text[start..end]
-    }
-
-    #[test]
-    fn suggested_decisions_and_rejections_are_marked_unconfirmed() {
-        use crate::event::{EventStatus, EventType};
-
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        open_task(&conn, "tj-un", "Unconfirmed");
-        let mut guess = ev("tj-un", EventType::Decision, "Maybe adopt Rust");
-        guess.status = EventStatus::Suggested;
-        put(&conn, &guess);
-        let mut guess_rej = ev("tj-un", EventType::Rejection, "Maybe drop TypeScript");
-        guess_rej.status = EventStatus::Suggested;
-        put(&conn, &guess_rej);
-        put(&conn, &ev("tj-un", EventType::Decision, "Use SQLite"));
-        put(
-            &conn,
-            &ev("tj-un", EventType::Rejection, "Postgres: too heavy"),
-        );
-
-        let pack = assemble(&conn, "tj-un", PackMode::Full).unwrap();
-        let active = section(&pack.text, "Active decisions");
-        assert!(
-            active.contains("- Maybe adopt Rust _(unconfirmed)_\n"),
-            "{active}"
-        );
-        assert!(active.contains("- Use SQLite\n"), "{active}");
-        let rejected = section(&pack.text, "Rejected");
-        assert!(
-            rejected.contains("- Maybe drop TypeScript _(unconfirmed)_\n"),
-            "{rejected}"
-        );
-        assert!(rejected.contains("- Postgres: too heavy\n"), "{rejected}");
     }
 
     #[test]

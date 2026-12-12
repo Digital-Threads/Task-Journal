@@ -26,16 +26,24 @@ pub fn data_dir() -> anyhow::Result<PathBuf> {
     Ok(dirs.data_local_dir().to_path_buf())
 }
 
+/// The journal this version writes: `<data_dir>/v2`. Every database in it
+/// is created by 0.33 or later, so the schema starts from one baseline.
+pub fn store_dir() -> anyhow::Result<PathBuf> {
+    Ok(data_dir()?.join("v2"))
+}
+
+/// Where versions before 0.33 kept their journal (`events/`, `state/`, …):
+/// the data dir itself. Never opened as a journal — only read as an archive.
+pub fn legacy_dir() -> anyhow::Result<PathBuf> {
+    data_dir()
+}
+
 pub fn events_dir() -> anyhow::Result<PathBuf> {
-    Ok(data_dir()?.join("events"))
+    Ok(store_dir()?.join("events"))
 }
 
 pub fn state_dir() -> anyhow::Result<PathBuf> {
-    Ok(data_dir()?.join("state"))
-}
-
-pub fn project_storage_dir(project_hash: &str) -> anyhow::Result<PathBuf> {
-    Ok(data_dir()?.join(project_hash))
+    Ok(store_dir()?.join("state"))
 }
 
 #[cfg(test)]
@@ -51,9 +59,21 @@ mod tests {
     }
 
     #[test]
-    fn project_dir_appends_subdir() {
-        let p = project_storage_dir("abc123").expect("project dir");
-        assert!(p.ends_with("abc123"), "got: {p:?}");
+    fn store_dir_is_v2_under_data_dir() {
+        let _env = crate::test_env_lock();
+        let prev = std::env::var("TASK_JOURNAL_DATA_DIR").ok();
+        // SAFETY: the env lock serialises every tj-core test that touches env.
+        unsafe { std::env::set_var("TASK_JOURNAL_DATA_DIR", "/x") };
+
+        assert_eq!(store_dir().unwrap(), PathBuf::from("/x/v2"));
+        assert_eq!(events_dir().unwrap(), PathBuf::from("/x/v2/events"));
+        assert_eq!(state_dir().unwrap(), PathBuf::from("/x/v2/state"));
+        assert_eq!(legacy_dir().unwrap(), PathBuf::from("/x"));
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var("TASK_JOURNAL_DATA_DIR", v) },
+            None => unsafe { std::env::remove_var("TASK_JOURNAL_DATA_DIR") },
+        }
     }
 
     /// Regression: on macOS/Windows the `directories` crate ignores XDG_DATA_HOME, but our
