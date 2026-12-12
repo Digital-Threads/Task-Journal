@@ -28,6 +28,8 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { SessionMemory } from '../types'
 import {
+  anchorOf,
+  briefContext,
   capturePrompt,
   compactInstruction,
   isCheckCommand,
@@ -63,6 +65,17 @@ const CAPTURE_EVERY = 3
 
 // How long a compaction waits for the capture before it goes on.
 const COMPACT_WAIT_MS = 60_000
+
+// How long a capture's fork may run: one that hangs would hold the one
+// capture slot for the rest of the session.
+const CAPTURE_TIMEOUT_MS = 5 * 60_000
+
+// The reason a session end aborts the capture with: the tail it keeps covers
+// the segment, so the capture writes nothing and logs nothing.
+const SESSION_ENDED = 'session ended'
+
+// How many failing checks the memory keeps, the latest.
+const FAILING_KEPT = 20
 
 // What a compaction keeps of its hook's budget for the compaction itself,
 // when it waits for a capture another hook started.
@@ -103,6 +116,9 @@ const mod = {
   lastAnswer: '',
   // One capture at a time.
   capturing: null as Capture | null,
+  // The start of the first own prompt sent while a capture ran: the anchor
+  // of the segment after that capture's mark, once it is written.
+  nextAnchor: null as string | null,
   // The user's own prompts and the work moments (a commit, a PR, a fix) the
   // process has seen, as running counts.
   prompts: 0,
@@ -117,7 +133,7 @@ const mod = {
 // is due a brief.
 const MEMORY = { plugin: 'task-journal', key: 'session' } as const
 
-const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: true }
+const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: true, anchor: null }
 
 async function recall($: EngineInterface): Promise<SessionMemory> {
   const { value } = await $.state.get(MEMORY)
@@ -148,14 +164,20 @@ async function workdir($: EngineInterface): Promise<string> {
 
 // Runs the CLI in the session's directory, or in `cwd` (a stored tail's).
 async function cli($: EngineInterface, argv: string[], stdin?: string, cwd?: string): Promise<CliResult> {
+  const dir = cwd ?? (await workdir($))
+
   let run
   try {
     run = await $.process.run(['task-journal', ...argv], {
-      cwd: cwd ?? (await workdir($)),
+      cwd: dir,
       timeoutMs: 30_000,
       ...(stdin === undefined ? {} : { stdin }),
     })
   } catch (err) {
+    // A directory that is gone (a removed worktree) fails the spawn just as a
+    // missing program does; the CLI is not missing then.
+    if (!(await $.fs.exists(dir))) return { kind: 'failed', detail: `${dir} no longer exists` }
+
     const detail = String(err)
 
     return /ENOENT|not found|No such file/i.test(detail) ? { kind: 'missing' } : { kind: 'failed', detail }
@@ -203,6 +225,12 @@ async function refresh($: EngineInterface): Promise<void> {
 
     return
   }
+
+  // A session this process has not seen yet but whose memory is not fresh
+  // was resumed: other sessions may have moved its task on meanwhile, so the
+  // agent gets a fresh brief with the next prompt.
+  const isResumed = mod.session !== session && (memory.pinned !== null || memory.capturedTo !== null)
+  if (isResumed && !memory.briefDue) await remember($, () => ({ briefDue: true }))
 
   mod.session = session
   mod.state = state
@@ -341,7 +369,7 @@ async function noteCommand($: EngineInterface, raw: string, isError: boolean): P
   await remember($, m => {
     const others = m.failing.filter(c => c !== command)
 
-    return { failing: hasFailed ? [...others, command] : others, workDone: m.workDone || isDone || isFixed }
+    return { failing: hasFailed ? [...others, command].slice(-FAILING_KEPT) : others, workDone: m.workDone || isDone || isFixed }
   })
 }
 
@@ -350,6 +378,8 @@ function startCapture($: EngineInterface): Capture {
   if (mod.capturing !== null) return mod.capturing
 
   const stop = new AbortController()
+  const timer = $.clock.after(CAPTURE_TIMEOUT_MS, () => stop.abort())
+  mod.nextAnchor = null
   const done = capture($, stop.signal)
     .catch((err: unknown): Outcome => {
       $.ui.log(`task-journal: the capture failed (${String(err)})`)
@@ -361,6 +391,7 @@ function startCapture($: EngineInterface): Capture {
       if (outcome === 'failed') mod.pausedUntil = mod.prompts + CAPTURE_EVERY
     })
     .finally(() => {
+      timer.cancel()
       mod.capturing = null
     })
   mod.capturing = { done, stop }
@@ -393,7 +424,10 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   const cwd = await workdir($)
   const signs = { prompt: null, cwd, branch: await branchOf($, cwd), files: [...mod.files] }
 
-  const listed = await cli($, ['candidates', '--session', session], JSON.stringify(signs))
+  // The candidates are listed under the session's pinned task, as the band and
+  // the brief name it.
+  const prefer = memory.pinned === null ? [] : ['--prefer', memory.pinned]
+  const listed = await cli($, ['candidates', '--session', session, ...prefer], JSON.stringify(signs))
   logFailure($, 'listing the candidate tasks', listed)
   if (listed.kind !== 'ok') return 'failed'
 
@@ -404,8 +438,9 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
     return 'failed'
   }
 
-  const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo })
+  const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo, anchor: memory.anchor })
   const reply = await $.model.fork({ prompt }, { signal })
+  if (signal.reason === SESSION_ENDED) return 'none'
   if (!reply.isAnswered) {
     // Nothing to fork before the first turn and right after a /clear: there
     // is no conversation to read, which is no failure.
@@ -424,6 +459,7 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   }
 
   const { transcriptPath } = await $.session.info()
+  if (signal.reason === SESSION_ENDED) return 'none'
   const argv = ['capture', '--session', session, '--transcript', transcriptPath, '--from', from, '--to', to]
   const written = await cli($, argv, JSON.stringify(input))
   logFailure($, 'writing the capture', written)
@@ -442,10 +478,12 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   // The task the capture wrote to last is the session's now. Only a write
   // tells: with none, the CLI names the session's task by its other rules.
   // Only what the capture saw at its start is spent: prompts, work and files
-  // that came in while it ran count toward the next one.
+  // that came in while it ran count toward the next one, and the first such
+  // prompt anchors the next segment.
   const active = report.written > 0 ? report.state.active?.task_id : undefined
   await remember($, m => ({
     capturedTo: to,
+    anchor: mod.nextAnchor,
     prompts: Math.max(0, m.prompts - memory.prompts),
     workDone: m.workDone && mod.moments !== moments,
     ...(active !== undefined && active !== m.pinned ? { pinned: active, briefDue: true } : {}),
@@ -497,6 +535,10 @@ export const register: Register = (on, options) => {
   // Only the store is written here: the hook has about a second and a half, and
   // nothing started now would outlive it.
   on('session.end', async ($, e, next) => {
+    // A capture under way stops before its write: the tail kept below covers
+    // its segment, and a later session captures it.
+    mod.capturing?.stop.abort(SESSION_ENDED)
+
     if (isCaptureOn) {
       try {
         await keepTail($, e.sessionId)
@@ -514,6 +556,7 @@ export const register: Register = (on, options) => {
     mod.files.clear()
     mod.lastAnswer = ''
     mod.pausedUntil = 0
+    mod.nextAnchor = null
 
     return next(e)
   })
@@ -561,12 +604,17 @@ export const register: Register = (on, options) => {
     // prompt that finds no prompt and no capture before it is the session's
     // first (a capture takes the count back down), so two prompts sent together
     // cannot both pick a task and attach a brief.
+    // The first own prompt after the mark anchors where the next capture's
+    // fork starts to read; one sent while a capture runs is past that
+    // capture's mark, so it anchors the segment after it.
     mod.prompts += 1
+    const anchor = anchorOf(e.text)
+    if (mod.capturing !== null) mod.nextAnchor ??= anchor
     let isFirst = false
     let memory = await remember($, m => {
       isFirst = m.prompts === 0 && m.capturedTo === null
 
-      return { prompts: m.prompts + 1 }
+      return { prompts: m.prompts + 1, ...(m.anchor === null ? { anchor } : {}) }
     })
 
     // Only the first request of a session with no task is matched to one; from
@@ -602,7 +650,7 @@ export const register: Register = (on, options) => {
     const isSpent = picked === null ? target !== null : picked.kind === 'task'
     if (isSpent) await remember($, () => ({ briefDue: false }))
 
-    return next(text === null ? e : { ...e, context: [...(e.context ?? []), text] })
+    return next(text === null ? e : { ...e, context: [...(e.context ?? []), briefContext(text)] })
   })
 
   on('tool.call', async ($, e, next) => {

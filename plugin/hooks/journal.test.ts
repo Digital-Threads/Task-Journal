@@ -158,6 +158,11 @@ const CANDIDATES = JSON.stringify({
     { task_id: 'tj-abc', title: 'Fix refresh', goal: 'Stop dropping the token', kind: 'task', line: 'tj-line', last_event_at: '2026-12-01T00:00:00Z' },
     { task_id: 'tj-line', title: 'Template factory', goal: null, kind: 'line', line: null, last_event_at: '2026-12-02T00:00:00Z' },
   ],
+  recorded: [
+    { event_id: 'ev-1', task_id: 'tj-now', type: 'decision', text: 'Keep the pin' },
+    { event_id: 'ev-2', task_id: 'tj-line', type: 'decision', text: 'One auth client for the line' },
+    { event_id: 'ev-3', task_id: 'tj-abc', type: 'finding', text: 'The token expires after 5 minutes' },
+  ],
 })
 
 const LIST: Candidate[] = [
@@ -176,12 +181,18 @@ describe('parseCandidates', () => {
     expect(c?.candidates[0]?.goal).toBe('Stop dropping the token')
     expect(c?.current?.task_id).toBe('tj-now')
     expect(c?.current?.recent).toEqual([{ event_id: 'ev-1', type: 'decision', text: 'Keep the pin' }])
+    expect(c?.recorded.map((r) => [r.event_id, r.task_id])).toEqual([
+      ['ev-1', 'tj-now'],
+      ['ev-2', 'tj-line'],
+      ['ev-3', 'tj-abc'],
+    ])
   })
 
   test('no current task is not a failure', () => {
     expect(parseCandidates(JSON.stringify({ schema: 'tj-candidates/1', current: null, candidates: [] }))).toEqual({
       current: null,
       candidates: [],
+      recorded: [],
     })
   })
 
@@ -303,11 +314,11 @@ describe('capturePrompt', () => {
   const candidates = parseCandidates(CANDIDATES) as Candidates
 
   test('names the mark, what is recorded, the candidates, the last answer and the JSON asked for', () => {
-    const text = capturePrompt({ candidates, lastAnswer: 'Moved the token check to the refresh handler', from: '2026-12-12T10:00:00.000Z' })
+    const text = capturePrompt({ candidates, lastAnswer: 'Moved the token check to the refresh handler', from: '2026-12-12T10:00:00.000Z', anchor: null })
 
     expect(text).toContain('2026-12-12T10:00:00.000Z')
     expect(text).toContain('tj-now')
-    expect(text).toContain('ev-1 decision: Keep the pin')
+    expect(text).toContain('ev-1 tj-now decision: Keep the pin')
     expect(text).toContain('tj-abc')
     expect(text).toContain('Stop dropping the token')
     expect(text).toContain('tj-line')
@@ -317,11 +328,26 @@ describe('capturePrompt', () => {
   })
 
   test('no mark means the whole conversation', () => {
-    expect(capturePrompt({ candidates, lastAnswer: '', from: null })).toContain('whole conversation')
+    expect(capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null })).toContain('whole conversation')
   })
 
   test('a long answer is cut', () => {
-    expect(capturePrompt({ candidates, lastAnswer: 'x'.repeat(100_000), from: null }).length).toBeLessThan(15_000)
+    expect(capturePrompt({ candidates, lastAnswer: 'x'.repeat(100_000), from: null, anchor: null }).length).toBeLessThan(15_000)
+  })
+
+  test("everything the session recorded counts as recorded, once, whatever its task", () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null })
+
+    expect(text).toContain('ev-2 tj-line decision: One auth client for the line')
+    expect(text).toContain('ev-3 tj-abc finding: The token expires after 5 minutes')
+    expect(text.split('Keep the pin')).toHaveLength(2)
+  })
+
+  test("the mark is the user's message the segment starts with", () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: '2026-12-12T10:00:00.000Z', anchor: 'Now make the "refresh" retry' })
+
+    expect(text).toContain('the user\'s message that begins "Now make the \\"refresh\\" retry"')
+    expect(text).toContain('2026-12-12T10:00:00.000Z')
   })
 })
 
@@ -341,15 +367,16 @@ describe('parseCaptured', () => {
 })
 
 describe('tails', () => {
-  const memory = { pinned: null, capturedTo: '2026-12-12T10:00:00.000Z', prompts: 0, workDone: false, failing: [], briefDue: false }
+  const memory = { pinned: null, capturedTo: '2026-12-12T10:00:00.000Z', prompts: 0, workDone: false, failing: [], briefDue: false, anchor: null }
   const where = { session: 's1', transcript: '/t/s1.jsonl', project: 'shop', cwd: '/work', at: 1_000 }
 
   test('a session with prompts or work since its last capture leaves a tail from its mark', () => {
-    const expected = { ...where, from: '2026-12-12T10:00:00.000Z' }
+    const expected = { ...where, from: '2026-12-12T10:00:00.000Z', pinned: null }
 
     expect(tailOf({ ...where, memory: { ...memory, prompts: 1 } })).toEqual(expected)
     expect(tailOf({ ...where, memory: { ...memory, workDone: true } })).toEqual(expected)
     expect(tailOf({ ...where, memory: { ...memory, prompts: 2, capturedTo: null } })).toEqual({ ...expected, from: null })
+    expect(tailOf({ ...where, memory: { ...memory, prompts: 1, pinned: 'tj-abc' } })).toEqual({ ...expected, pinned: 'tj-abc' })
   })
 
   test('a quiet session leaves none', () => {
@@ -367,6 +394,8 @@ describe('tails', () => {
     expect(isTail({ ...where, from: null })).toBe(true)
     expect(isTail({ ...where, from: 'x' })).toBe(true)
     expect(isTail({ ...where, from: 5 })).toBe(false)
+    expect(isTail({ ...where, from: null, pinned: 'tj-abc' })).toBe(true)
+    expect(isTail({ ...where, from: null, pinned: 5 })).toBe(false)
     expect(isTail({ session: 's1' })).toBe(false)
     expect(isTail(null)).toBe(false)
     expect(isTail('tail')).toBe(false)

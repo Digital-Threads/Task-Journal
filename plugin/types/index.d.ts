@@ -18,6 +18,10 @@ export type SessionMemory = {
   failing: string[]
   // Whether a fresh brief of the task is due for the model.
   briefDue: boolean
+  // The start (at most 200 characters) of the user's first own prompt after
+  // the last capture's mark: where the next capture's fork starts to read.
+  // Null until such a prompt came.
+  anchor: string | null
 }
 
 // What a session left uncaptured, kept in `$.store` (key `task-journal.tails`,
@@ -34,6 +38,8 @@ export type Tail = {
   cwd: string
   // When the tail was kept (ms since the epoch): one older than a week is forgotten.
   at: number
+  // The task the session was pinned to; absent on a tail kept by an earlier build.
+  pinned?: string | null
 }
 
 declare module 'claude-code' {

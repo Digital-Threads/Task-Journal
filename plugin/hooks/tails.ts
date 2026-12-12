@@ -28,9 +28,9 @@ const COMPLETE_TIMEOUT_MS = 120_000
 const CHANGE_TRIES = 5
 
 // How the module reaches the CLI and its log: the mod's own helpers, which a
-// tail uses with the directory its session ran in.
+// tail uses with the directory its session ran in (none: the current session's).
 export type Cli = {
-  run: (argv: string[], stdin: string | undefined, cwd: string) => Promise<CliResult>
+  run: (argv: string[], stdin: string | undefined, cwd: string | undefined) => Promise<CliResult>
   logFailure: (what: string, result: CliResult) => void
 }
 
@@ -82,11 +82,13 @@ async function claim($: EngineInterface, project: string, session: string): Prom
 
 // One tail: the excerpt of the transcript, the model's reading of it through
 // `$.model.complete` and the write through `task-journal capture`, all in the
-// directory the session ran in.
+// directory the session ran in, or in the current session's once that one is
+// gone (a removed worktree maps to its main checkout's journal anyway).
 async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Outcome> {
   const from = tail.from ?? ''
+  const cwd = (await $.fs.exists(tail.cwd)) ? tail.cwd : undefined
 
-  const cut = await cli.run(['excerpt', '--transcript', tail.transcript, '--from', from], undefined, tail.cwd)
+  const cut = await cli.run(['excerpt', '--transcript', tail.transcript, '--from', from], undefined, cwd)
   cli.logFailure('reading the transcript', cut)
   if (cut.kind !== 'ok') return 'failed'
 
@@ -100,8 +102,10 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
   // Nothing said since the mark: there is nothing to keep, and no reason to ask the model.
   if (excerpt.text.trim() === '' || excerpt.to === null) return 'done'
 
+  // Listed under the task the session was pinned to, as its own capture would.
   const signs = { prompt: null, cwd: tail.cwd, branch: null, files: [] }
-  const listed = await cli.run(['candidates', '--session', tail.session], JSON.stringify(signs), tail.cwd)
+  const prefer = typeof tail.pinned === 'string' ? ['--prefer', tail.pinned] : []
+  const listed = await cli.run(['candidates', '--session', tail.session, ...prefer], JSON.stringify(signs), cwd)
   cli.logFailure('listing the candidate tasks', listed)
   if (listed.kind !== 'ok') return 'failed'
 
@@ -119,7 +123,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
     reply = await $.model.complete(
       {
         model: await $.session.model(),
-        prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from })}`,
+        prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from, anchor: null })}`,
         maxTokens: 4096,
       },
       { signal: stop.signal },
@@ -142,7 +146,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
   }
 
   const argv = ['capture', '--session', tail.session, '--transcript', tail.transcript, '--from', from, '--to', excerpt.to]
-  const written = await cli.run(argv, JSON.stringify(input), tail.cwd)
+  const written = await cli.run(argv, JSON.stringify(input), cwd)
   cli.logFailure('writing the tail capture', written)
   if (written.kind !== 'ok') return 'failed'
 
@@ -168,7 +172,14 @@ async function sweep($: EngineInterface, cli: Cli, project: string): Promise<voi
       $.ui.log(`task-journal: the tail capture failed (${String(err)})`)
     }
 
-    if (outcome === 'failed') await keep($, tail)
+    // A tail that cannot go back is lost, but not the ones after it.
+    if (outcome === 'failed') {
+      try {
+        await keep($, tail)
+      } catch (err) {
+        $.ui.log(`task-journal: putting a tail back failed (${String(err)})`)
+      }
+    }
   }
 }
 
