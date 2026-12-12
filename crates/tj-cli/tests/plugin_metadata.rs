@@ -88,3 +88,14 @@ fn the_mcp_server_is_declared_exactly_once() {
         "plugin/.mcp.json duplicates the plugin.json declaration"
     );
 }
+
+/// Hooks are gone: the mod does the work. `hooks.json` only registers it, so
+/// an install never runs `task-journal` from a classic hook entry.
+#[test]
+fn plugin_hooks_register_only_the_mod() {
+    let hooks = json_at("plugin/hooks/hooks.json");
+    let object = hooks.as_object().expect("hooks.json is an object");
+
+    assert_eq!(object.len(), 1, "hooks.json has keys besides `modules`");
+    assert_eq!(hooks["modules"], serde_json::json!(["./register.tsx"]));
+}

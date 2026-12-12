@@ -60,7 +60,6 @@ mod task_id_tests {
 pub mod archive;
 pub mod artifacts;
 pub mod chronicle;
-pub mod classifier;
 pub mod completeness;
 pub mod consolidate;
 pub mod db;
@@ -74,17 +73,13 @@ pub mod harvest;
 pub mod llm;
 pub mod memory;
 pub mod modules;
-pub mod noise;
 pub mod pack;
 pub mod paths;
 pub mod project_hash;
-pub mod recall;
-pub mod reminder;
 pub mod session;
 pub mod session_id;
 pub mod session_state;
 pub mod storage;
-pub mod title;
 
 #[cfg(test)]
 mod schema_version_tests {

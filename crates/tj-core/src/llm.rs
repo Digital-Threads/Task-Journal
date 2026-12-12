@@ -22,6 +22,7 @@
 
 use anyhow::{anyhow, Context};
 use serde::{Deserialize, Serialize};
+use std::process::Command;
 use std::time::Duration;
 
 /// Token usage reported by a backend for one call. `cost_usd` is `None` when
@@ -79,7 +80,7 @@ pub fn backend_from_env(explicit: Option<&str>) -> anyhow::Result<Option<Box<dyn
 
     match name.trim() {
         "claude-p" | "claude" | "agent-sdk" => {
-            if crate::classifier::agent_sdk::claude_on_path() {
+            if claude_on_path() {
                 Ok(Some(Box::new(ClaudeCliBackend::from_env())))
             } else {
                 Ok(None)
@@ -120,8 +121,8 @@ pub struct ClaudeCliBackend {
 
 impl ClaudeCliBackend {
     pub fn from_env() -> Self {
-        let model = std::env::var("TJ_CONSOLIDATE_MODEL")
-            .unwrap_or_else(|_| crate::classifier::agent_sdk::DEFAULT_MODEL.to_string());
+        let model =
+            std::env::var("TJ_CONSOLIDATE_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
         Self { model }
     }
 }
@@ -134,12 +135,269 @@ impl LlmBackend for ClaudeCliBackend {
         "claude-p"
     }
     fn complete_usage(&self, prompt: &str, _max_tokens: u32) -> anyhow::Result<(String, LlmUsage)> {
-        crate::classifier::agent_sdk::run_claude_json_usage(
-            &crate::classifier::agent_sdk::ClaudeBinaryStdinRunner,
-            &self.model,
-            prompt,
-        )
+        run_claude_json_usage(&ClaudeBinaryStdinRunner, &self.model, prompt)
     }
+}
+
+/// Default model. `claude --model` accepts the short alias and resolves it to
+/// the current dated id (`claude-haiku-4-5-20251001`).
+pub const DEFAULT_MODEL: &str = "claude-haiku-4-5";
+
+/// Env var stamped onto every spawned `claude -p` / `codex exec` subprocess, so
+/// a hook that still checks it can tell such a child from a real session.
+pub const IN_CLASSIFIER_ENV: &str = "TJ_IN_CLASSIFIER";
+
+/// "Run the claude command and hand back its raw stdout." The production
+/// impl shells out to `claude`; tests inject a fake returning canned JSON.
+pub trait CommandRunner: Send + Sync {
+    /// Run the classification for `prompt` against `model`, returning the raw
+    /// stdout (the `--output-format json` wrapper) on success.
+    fn run(&self, model: &str, prompt: &str) -> anyhow::Result<String>;
+
+    /// True when the runner feeds the prompt on **stdin** rather than as a
+    /// positional argv arg. Callers MUST use a stdin runner: the base
+    /// command ends with `--disallowed-tools <tools>`, which the current
+    /// `claude` CLI parses greedily — a positional prompt right after it is
+    /// swallowed as bogus deny-rules (`Permission deny rule "You" matches no
+    /// known tool`), failing every classification. Defaults to false.
+    fn feeds_prompt_on_stdin(&self) -> bool {
+        false
+    }
+}
+
+/// Build the base `claude` invocation: print mode, the pinned model, the JSON
+/// envelope, an isolated MCP config, and — critically — the
+/// [`IN_CLASSIFIER_ENV`] recursion marker. The prompt goes on stdin (see
+/// [`ClaudeBinaryStdinRunner`]), never as a positional arg. Extracted so
+/// a unit test can assert the marker is present without spawning `claude` (the
+/// missing marker is exactly what let the fork bomb through before).
+fn base_claude_command(model: &str) -> Command {
+    let mut cmd = Command::new("claude");
+    cmd.arg("-p")
+        .arg("--model")
+        .arg(model)
+        .arg("--output-format")
+        .arg("json")
+        .arg("--strict-mcp-config")
+        // We never use tools in these one-shot text calls — denying the
+        // built-in toolset keeps their schemas out of the prompt, roughly
+        // halving the harness overhead. (The cache-creation cost floor
+        // remains; for true pennies use a direct API backend.)
+        .arg("--disallowed-tools")
+        .arg(DISABLED_TOOLS)
+        .env(IN_CLASSIFIER_ENV, "1");
+    cmd
+}
+
+/// Built-in tools denied in our one-shot `claude -p` calls (we only want a text
+/// completion, never tool use). Listed explicitly because there is no wildcard.
+const DISABLED_TOOLS: &str = "Bash Read Edit Write Glob Grep Task WebFetch \
+WebSearch NotebookEdit TodoWrite BashOutput KillBash";
+
+/// Build the error for a non-zero `claude -p` exit. With `--output-format
+/// json` claude reports the real cause (invalid model, usage limit, auth) as
+/// JSON on **stdout**, not stderr — so surface both, capped, or the user just
+/// sees a bare "exit status 1".
+fn claude_exit_error(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> anyhow::Error {
+    let cap = |b: &[u8]| {
+        let s = String::from_utf8_lossy(b);
+        let s = s.trim().to_string();
+        if s.chars().count() > 600 {
+            format!("{}…", s.chars().take(600).collect::<String>())
+        } else {
+            s
+        }
+    };
+    let out = cap(stdout);
+    let err = cap(stderr);
+    let detail = match (out.is_empty(), err.is_empty()) {
+        (true, true) => "(no output)".to_string(),
+        (false, true) => out,
+        (true, false) => err,
+        (false, false) => format!("{err} | stdout: {out}"),
+    };
+    anyhow!("`claude -p` exited with {status}: {detail}")
+}
+
+/// Per-call wall-clock ceiling for a `claude -p` invocation. A spawned full
+/// Claude Code instance normally answers in seconds; this kills a wedged one so
+/// a multi-chunk enrich can't hang the whole `complete`. Override with
+/// `TJ_CLAUDE_TIMEOUT_SECS`.
+fn claude_timeout() -> std::time::Duration {
+    let secs = std::env::var("TJ_CLAUDE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(90);
+    std::time::Duration::from_secs(secs)
+}
+
+/// Wait for `child` up to `timeout`, draining stdout/stderr concurrently so a
+/// full pipe can't deadlock the wait. On timeout the child is killed and an
+/// error naming `what` (e.g. "claude -p") is returned; otherwise the captured
+/// output is handed back.
+pub(crate) fn wait_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+    what: &str,
+) -> anyhow::Result<std::process::Output> {
+    use std::io::Read;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let so = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let se = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut b);
+        }
+        b
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("`{what}` timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: so.join().unwrap_or_default(),
+        stderr: se.join().unwrap_or_default(),
+    })
+}
+
+/// Production runner: invokes the local `claude` binary in print mode, pinned
+/// to the given model, asking for the JSON envelope and an isolated MCP config
+/// (`--strict-mcp-config` keeps the project's own MCP servers — including this
+/// very journal — out of the classification subprocess). The prompt goes on
+/// **stdin**, not as an argv argument: that sidesteps the `--disallowed-tools`
+/// collision (see [`CommandRunner::feeds_prompt_on_stdin`]) and the
+/// per-argument size limit (`E2BIG`, ~128 KiB on Linux) that a whole session
+/// transcript in dream backfill would blow. `claude -p` with no positional
+/// prompt reads the prompt from stdin.
+pub struct ClaudeBinaryStdinRunner;
+
+impl CommandRunner for ClaudeBinaryStdinRunner {
+    fn feeds_prompt_on_stdin(&self) -> bool {
+        true
+    }
+
+    fn run(&self, model: &str, prompt: &str) -> anyhow::Result<String> {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = base_claude_command(model)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to spawn `claude` (is Claude Code installed and on PATH?)")?;
+        // Write the prompt, then drop the handle to close stdin so `claude`
+        // sees EOF and starts working.
+        child
+            .stdin
+            .take()
+            .context("claude stdin was not captured")?
+            .write_all(prompt.as_bytes())
+            .context("failed to write prompt to claude stdin")?;
+        let output = wait_with_timeout(child, claude_timeout(), "claude -p")?;
+        if !output.status.success() {
+            return Err(claude_exit_error(
+                output.status,
+                &output.stdout,
+                &output.stderr,
+            ));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+/// The JSON wrapper emitted by `claude --output-format json`. We read the error
+/// flag, the `result` string (the model's verdict text), and the usage/cost so
+/// callers can report what a call actually consumed.
+#[derive(serde::Deserialize)]
+struct CliEnvelope {
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default)]
+    subtype: Option<String>,
+    #[serde(default)]
+    usage: Option<EnvelopeUsage>,
+    #[serde(default)]
+    total_cost_usd: Option<f64>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct EnvelopeUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+/// Like [`run_claude_json`] but also returns the envelope's reported token
+/// usage and cost (zeros when the envelope omits them).
+pub fn run_claude_json_usage(
+    runner: &dyn CommandRunner,
+    model: &str,
+    prompt: &str,
+) -> anyhow::Result<(String, crate::llm::LlmUsage)> {
+    let stdout = runner.run(model, prompt)?;
+    let envelope: CliEnvelope = serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "claude --output-format json wrapper parse failed; got: {}",
+            stdout.trim()
+        )
+    })?;
+    if envelope.is_error {
+        return Err(anyhow!(
+            "claude reported an error (subtype={})",
+            envelope.subtype.as_deref().unwrap_or("unknown")
+        ));
+    }
+    let u = envelope.usage.unwrap_or_default();
+    let usage = crate::llm::LlmUsage {
+        // Only our *fresh* prompt tokens — NOT the cached Claude Code system
+        // prompt + tool schemas (cache_read/creation), which are harness
+        // overhead, not work the user asked for. The dollar `cost` below still
+        // reflects everything (claude computes it with the cache discount), so
+        // a small token count next to a few-cents cost is the honest signal
+        // that claude -p's overhead dominates — switch to a direct API backend
+        // to avoid it.
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        cost_usd: envelope.total_cost_usd,
+    };
+    let result = envelope
+        .result
+        .ok_or_else(|| anyhow!("claude json wrapper had no `result` field"))?;
+    Ok((result, usage))
+}
+
+/// Probe whether `claude` resolves on PATH and runs. Cheap (`--version` does
+/// no network) and tolerant — any spawn/exec failure means "not available".
+pub fn claude_on_path() -> bool {
+    Command::new("claude")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +405,7 @@ impl LlmBackend for ClaudeCliBackend {
 // ---------------------------------------------------------------------------
 
 /// Probe whether `codex` resolves on PATH and runs. Same contract as
-/// [`crate::classifier::agent_sdk::claude_on_path`]: any failure means "not
+/// [`claude_on_path`]: any failure means "not
 /// available", never an error.
 pub fn codex_on_path() -> bool {
     std::process::Command::new("codex")
@@ -220,7 +478,7 @@ impl LlmBackend for CodexCliBackend {
             .arg(&out_path)
             // `codex exec` runs the user's ~/.codex hooks; the marker makes our
             // own `ingest-hook` no-op inside this child instead of recursing.
-            .env(crate::classifier::agent_sdk::IN_CLASSIFIER_ENV, "1");
+            .env(IN_CLASSIFIER_ENV, "1");
         if let Some(model) = &self.model {
             cmd.args(["-m", model]);
         }
@@ -243,7 +501,7 @@ impl LlmBackend for CodexCliBackend {
                 .context("codex stdin was not captured")?
                 .write_all(prompt.as_bytes())
                 .context("failed to write prompt to codex stdin")?;
-            crate::classifier::agent_sdk::wait_with_timeout(child, codex_timeout(), "codex exec")
+            wait_with_timeout(child, codex_timeout(), "codex exec")
         };
         let output = run();
         let answer = std::fs::read_to_string(&out_path).unwrap_or_default();

@@ -2701,7 +2701,6 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
- "fd-lock",
  "mockito",
  "predicates",
  "ratatui",

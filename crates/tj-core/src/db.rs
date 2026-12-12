@@ -170,7 +170,7 @@ DELETE FROM index_state;
 "#;
 
 /// v0.30.0 bookkeeping — `bookkeeping` flags machine-written events that are
-/// not reasoning (see [`is_bookkeeping`]) so active decisions, export-pr,
+/// not reasoning, so active decisions, export-pr,
 /// recall and the global memory can skip them. Clearing `index_state`
 /// replays the log once to flag existing events.
 const MIGRATION_011: &str = r#"
@@ -451,9 +451,6 @@ pub fn upsert_task_from_event(
                 rusqlite::params![event.task_id, title, event.timestamp],
             )?;
         }
-        // A cleanup touches old tasks; it must not lift them to the top of
-        // every "newest first" list.
-        _ if event.meta.get("kind").and_then(|v| v.as_str()) == Some(NOISE_CLEANUP) => {}
         _ => {
             conn.execute(
                 "UPDATE tasks SET last_event_at=?2 WHERE task_id=?1",
@@ -1080,27 +1077,6 @@ pub(crate) fn fts_rowid(event_id: &str) -> i64 {
     (hash >> 1) as i64
 }
 
-/// `meta.kind` of the correction `cleanup-noise` writes over machine text the
-/// classifier once filed as reasoning.
-pub const NOISE_CLEANUP: &str = "noise_cleanup";
-
-/// Machine-written bookkeeping, not reasoning: the PreCompact boundary marker
-/// (a `decision`), the model-switch note (a `constraint`) and the
-/// `cleanup-noise` correction. Known by `meta.kind`; events written before
-/// the writers set it, by text prefix.
-pub fn is_bookkeeping(event: &Event) -> bool {
-    match event.meta.get("kind").and_then(|v| v.as_str()) {
-        Some(kind) => matches!(kind, "compaction_marker" | "model_switch" | NOISE_CLEANUP),
-        None => match event.event_type {
-            EventType::Decision => event.text.starts_with("Conversation compacted at"),
-            EventType::Constraint => event
-                .text
-                .starts_with(crate::reminder::MODEL_SWITCH_TEXT_PREFIX),
-            _ => false,
-        },
-    }
-}
-
 pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     // An amend only changes task metadata, which upsert_task_from_event
     // applies. It is not reasoning: keeping it out of events_index and
@@ -1149,12 +1125,12 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
         .unwrap()
         .to_string();
     conn.execute(
-        "INSERT OR REPLACE INTO events_index(event_id, task_id, type, timestamp, confidence, status, artifacts, session_id, bookkeeping, author)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT OR REPLACE INTO events_index(event_id, task_id, type, timestamp, confidence, status, artifacts, session_id, author)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             event.event_id, event.task_id, type_str,
             event.timestamp, event.confidence, status_str, artifacts_json, session_id,
-            is_bookkeeping(event), author_str
+            author_str
         ],
     )?;
     // search_fts has no PK; replacing by the event's own rowid keeps it
@@ -2929,50 +2905,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM task_pack_cache", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cached, 0);
-    }
-
-    #[test]
-    fn upgrading_an_existing_db_flags_old_bookkeeping_on_the_next_ingest() {
-        let d = TempDir::new().unwrap();
-        let jsonl = d.path().join("events.jsonl");
-        let db = d.path().join("s.sqlite");
-        let ph = "feedfacefeedface";
-
-        // Written before the writers set meta.kind: known by text alone.
-        let open_ev = make_open_event("tj-x", "Upgrade");
-        let mut marker = make_text_event("Conversation compacted at 2026-01-01T00:00:00Z; …");
-        marker.event_type = crate::event::EventType::Decision;
-        let mut switch = make_text_event("Model switched (user): opus → sonnet");
-        switch.event_type = crate::event::EventType::Constraint;
-        let real = make_text_event("Use SQLite");
-        let mut f = std::fs::File::create(&jsonl).unwrap();
-        for e in [&open_ev, &marker, &switch, &real] {
-            write_event_line(&mut f, e);
-        }
-        drop(f);
-
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE events_index DROP COLUMN bookkeeping;
-             DELETE FROM schema_migrations WHERE version = 11;",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-
-        let flagged: Vec<String> = conn
-            .prepare("SELECT event_id FROM events_index WHERE bookkeeping = 1 ORDER BY event_id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let mut expected = vec![marker.event_id.clone(), switch.event_id.clone()];
-        expected.sort();
-        assert_eq!(flagged, expected);
     }
 
     #[test]

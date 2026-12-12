@@ -1,4 +1,4 @@
-import { describe, expect, mock, test } from 'claude-code/testing'
+import { describe, expect, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
@@ -9,19 +9,12 @@ const state = (active: unknown) => JSON.stringify({ schema: 'tj-state/1', open_t
 const TASK = { task_id: 'tj-abc', title: 'Fix refresh', counts: { decision: 2 }, modules: ['auth'] }
 
 // The engine beneath the mod: `task-journal state` answers `stdout`, and
-// another plugin's band sits under the mod's line. `env` collects what the
-// mod sets for the hooks.
-function session(on: On, stdout: string, env: Record<string, string | undefined> = {}) {
+// another plugin's band sits under the mod's line.
+function session(on: On, stdout: string) {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'session-1' }))
   on('process.run', () => ({ value: ran(stdout) }))
-  on('env.set', (_$, e) => {
-    env[e.name] = e.value
-
-    return { value: undefined }
-  })
   on('ui.render', { component: 'AbovePrompt' }, ($, e) => $.ui.resolve(e).Text({ children: 'other band' }))
-  mock.env(on, {})
 }
 
 // The band above the prompt as the terminal draws it, read as plain text.
@@ -87,16 +80,5 @@ describe('journal writes', () => {
     const text = sections.find((s) => s.id === 'task-journal:active')?.text
 
     expect(text).toContain('session_id="session-1"')
-  })
-})
-
-describe('hooks beside the mod', () => {
-  test('tells the hooks the plugin ships its own, also before the journal answers', async ($, on) => {
-    const set: Record<string, string | undefined> = {}
-    session(on, 'error: journal unreadable', set)
-    await $.session.start(START)
-
-    expect(set.TJ_PLUGIN_HOOKS).toBe('1')
-    expect(set.TJ_MOD_ACTIVE).toBe(undefined)
   })
 })

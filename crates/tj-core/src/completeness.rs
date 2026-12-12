@@ -156,33 +156,11 @@ pub fn assess(
     Ok(CompletenessReport { gaps })
 }
 
-/// Best-effort count of unprocessed pending entries for the cwd's project.
-/// Returns 0 on any resolution/IO error — the PendingLeak rule then stays
-/// silent rather than failing the whole assessment.
+/// Always 0: the classifier that queued entries under `pending/` is gone, so
+/// there is nothing to drain and the PendingLeak rule stays silent. This file
+/// is removed together with the rest of completeness.
 pub fn pending_count() -> usize {
-    fn inner() -> anyhow::Result<usize> {
-        let cwd = std::env::current_dir()?;
-        let project_hash = crate::project_hash::from_path(&cwd)?;
-        let events_path = crate::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-        let dir = events_path
-            .parent()
-            .and_then(|p| p.parent())
-            .ok_or_else(|| anyhow::anyhow!("no grandparent"))?
-            .join("pending");
-        if !dir.exists() {
-            return Ok(0);
-        }
-        let mut n = 0;
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            // Count live .json chunks; skip .dead and non-json.
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                n += 1;
-            }
-        }
-        Ok(n)
-    }
-    inner().unwrap_or(0)
+    0
 }
 
 /// True when `url` is a local filesystem path rather than an http(s) link.
@@ -442,25 +420,6 @@ mod tests {
             .gaps
             .iter()
             .any(|g| g.kind == GapKind::DecisionNoEvidence));
-    }
-
-    #[test]
-    fn compaction_marker_alone_is_not_an_unverified_decision() {
-        let (_d, c) = conn();
-        open_task(&c, "t3m");
-        c.execute("UPDATE tasks SET goal='g' WHERE task_id='t3m'", [])
-            .unwrap();
-        let marker = Event::new(
-            "t3m",
-            EventType::Decision,
-            Author::Classifier,
-            Source::Hook,
-            "Conversation compacted at 2026-01-01T00:00:00Z; preceding events…".into(),
-        );
-        crate::db::index_event(&c, &marker).unwrap();
-
-        let r = assess(&c, "t3m", 0).unwrap();
-        assert!(r.is_complete(), "{:?}", r.gaps);
     }
 
     #[test]

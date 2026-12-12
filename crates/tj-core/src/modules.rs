@@ -464,12 +464,29 @@ pub struct Suggestion {
 /// module; a module term may still name them.
 const MIN_WORD: usize = 4;
 
+/// Common, low-signal words dropped from a text before its words are compared.
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "you", "are", "was", "but", "not", "this", "that", "from", "have",
+    "has", "had", "will", "your", "our", "out", "let", "lets", "command", "output", "input",
+    "tool", "bash", "name", "response",
+];
+
+/// The meaningful words of `text`: alphanumeric runs of 3+ chars, lowercased,
+/// stopwords dropped.
+fn keywords(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 3)
+        .map(|t| t.to_lowercase())
+        .filter(|t| !STOPWORDS.contains(&t.as_str()))
+        .collect()
+}
+
 // ponytail: a 5-char prefix stands in for stemming (EN/RU inflections);
 // swap in a real stemmer if suggestions turn noisy.
 /// The meaningful words of `text` by stem, each with the first word seen.
 fn stems(text: &str) -> std::collections::BTreeMap<String, String> {
     let mut out = std::collections::BTreeMap::new();
-    for word in crate::recall::keywords(text) {
+    for word in keywords(text) {
         let is_generic = word.chars().count() < MIN_WORD
             || RU_STOPWORDS.contains(&word.as_str())
             || word.chars().all(|c| c.is_ascii_digit());
@@ -745,14 +762,10 @@ fn history(conn: &Connection, ids: &[String]) -> anyhow::Result<Vec<HistoryRow>>
     };
     for r in &mut rows {
         for d in crate::pack::active_decisions(conn, &r.task_id)? {
-            if !crate::pack::is_noise(&d.text) {
-                r.decisions.push(entry(&d.text, d.marker(), &r.task_id));
-            }
+            r.decisions.push(entry(&d.text, d.marker(), &r.task_id));
         }
         for x in crate::pack::rejections(conn, &r.task_id)? {
-            if !crate::pack::is_noise(&x.text) {
-                r.rejected.push(entry(&x.text, x.marker(), &r.task_id));
-            }
+            r.rejected.push(entry(&x.text, x.marker(), &r.task_id));
         }
         for c in texts_of(conn, &r.task_id, "constraint")? {
             r.constraints.push(entry(&c, "", &r.task_id));

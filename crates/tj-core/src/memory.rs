@@ -364,52 +364,6 @@ mod tests {
     }
 
     #[test]
-    fn sync_leaves_out_and_drops_bookkeeping_events() {
-        let d = tempfile::TempDir::new().unwrap();
-        let proj = crate::db::open(d.path().join("p.sqlite")).unwrap();
-        let global = open(d.path().join("memory.sqlite")).unwrap();
-        let emb = crate::embed::HashEmbedder::new(64);
-
-        // An old marker, recognised by its text alone.
-        let marker = finding(
-            "Conversation compacted at 2026-01-01T00:00:00Z; preceding events should be treated as a single reasoning unit.",
-        );
-        let mut switch = finding("Model switched (user): opus → sonnet");
-        switch.event_type = crate::event::EventType::Constraint;
-        switch.meta = serde_json::json!({ "kind": "model_switch" });
-        for e in [
-            &marker,
-            &switch,
-            &finding("chose the idempotent payment ledger"),
-        ] {
-            crate::db::index_event(&proj, e).unwrap();
-        }
-        crate::db::embed_pending(&proj, "ph", &emb, "t", 100).unwrap();
-
-        // A marker an older version already copied into the global index.
-        global
-            .execute(
-                "INSERT INTO global_memory
-                   (event_id, project_hash, task_id, type, text, model, dim, vec, created_at)
-                 VALUES (?1, 'ph', 'tj-x', 'decision', ?2, 't', 0, x'', '')",
-                rusqlite::params![marker.event_id, marker.text],
-            )
-            .unwrap();
-        global
-            .execute(
-                "INSERT INTO global_fts(event_id, text) VALUES (?1, ?2)",
-                rusqlite::params![marker.event_id, marker.text],
-            )
-            .unwrap();
-
-        assert_eq!(sync_from_project(&global, &proj, "ph").unwrap(), 1);
-        assert_eq!(count(&global).unwrap(), 1);
-        assert!(keyword_search(&global, "compacted reasoning switched", 5)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
     fn sync_leaves_out_and_drops_corrected_events() {
         let d = tempfile::TempDir::new().unwrap();
         let proj = crate::db::open(d.path().join("p.sqlite")).unwrap();

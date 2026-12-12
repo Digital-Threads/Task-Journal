@@ -222,6 +222,90 @@ fn strip_xml_tags(text: &str) -> String {
     result
 }
 
+/// The longest a rejection can be: a sentence or two on what was ruled out
+/// and why. A whole answer that happens to say "rejected" is not one.
+const REJECTION_MAX_CHARS: usize = 600;
+
+/// Whether `text` has the shape of a rejection: a sentence or two, not a whole
+/// answer (paragraphs, headings, tables, code fences) and not a question.
+fn reads_like_a_rejection(text: &str) -> bool {
+    let t = text.trim();
+    let is_structured = t.contains("\n\n")
+        || t.lines()
+            .map(str::trim_start)
+            .any(|l| l.starts_with('#') || l.starts_with("```") || l.starts_with('|'));
+
+    !t.is_empty() && t.chars().count() <= REJECTION_MAX_CHARS && !is_structured && !t.ends_with('?')
+}
+
+/// Phrases that rule an approach out on their own.
+const REJECTION_CUES: &[&str] = &[
+    "decided against",
+    "won't work because",
+    "ruled out",
+    "rule it out",
+    "won't use",
+    "will not use",
+    "not going to use",
+    "not going with",
+    "gave up on",
+    "giving up on",
+    "abandoned the",
+    "abandon the",
+    "rejected the approach",
+    "rejected the idea",
+    "rejected this approach",
+    "rejected that approach",
+    "rejected:",
+    "was rejected because",
+    "were rejected because",
+    "отказались от ",
+    "отказался от ",
+    "отказываемся от ",
+    "отказ от ",
+    "отклонил",
+    "отклонён",
+    "отклонен ",
+    "отклонена",
+    "отклонено",
+    "отклоняем",
+    "отвергли",
+    "отвергнут",
+    "не будем использовать",
+    "не стали использовать",
+];
+
+/// An attempt and its failure together: "tried X, it didn't work".
+const TRIED: &[&str] = &["tried", "attempted", "пробовал", "попробовал"];
+const FAILED: &[&str] = &[
+    "instead",
+    "doesn't work",
+    "didn't work",
+    "won't work",
+    "but it failed",
+    "but failed",
+    "вместо",
+    "не работает",
+    "не сработал",
+    "не подходит",
+];
+
+/// True when raw text rules an approach out in so many words: the shape of a
+/// rejection plus an explicit cue. What a keyword heuristic may file as a
+/// rejection on its own — a bug report ("X doesn't work"), a log line
+/// ("rejected 2 files", "the server rejected the request") or a test report
+/// ("tried it, 2 tests failed") is not.
+fn is_explicit_rejection(text: &str) -> bool {
+    if !reads_like_a_rejection(text) {
+        return false;
+    }
+
+    let lower = text.to_lowercase();
+    let has = |cues: &[&str]| cues.iter().any(|c| lower.contains(c));
+
+    has(REJECTION_CUES) || (has(TRIED) && has(FAILED))
+}
+
 /// Classify assistant text into an event type using keyword heuristics.
 /// Returns None if the text isn't interesting enough to log.
 fn classify_text_heuristic(task_id: &str, text: &str, timestamp: &str) -> Option<Event> {
@@ -234,9 +318,8 @@ fn classify_text_heuristic(task_id: &str, text: &str, timestamp: &str) -> Option
     }
 
     // A rejection first, so "не будем использовать X" is not read as the
-    // decision "будем использовать"; only an approach explicitly ruled out,
-    // the same rule the classifier uses.
-    if crate::classifier::is_explicit_rejection(text) {
+    // decision "будем использовать"; only an approach explicitly ruled out.
+    if is_explicit_rejection(text) {
         let mut ev = Event::new(
             task_id,
             EventType::Rejection,

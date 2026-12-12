@@ -36,7 +36,6 @@ chrono = { workspace = true }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 tempfile = { workspace = true }
-fd-lock = { workspace = true }
 
 [dev-dependencies]
 assert_fs = { workspace = true }
