@@ -401,25 +401,19 @@ pub fn upsert_task_from_event(
                 rusqlite::params![event.task_id, title, project_hash, event.timestamp, parent_id],
             )?;
 
-            // Goal and external refs given at creation ride in the open
-            // event's meta so a rebuild from the JSONL restores them. A replay
-            // over an existing row keeps a goal changed since.
+            // A goal given at creation rides in the open event's meta so a
+            // rebuild from the JSONL restores it. A replay over an existing row
+            // keeps a goal changed since.
             if let Some(goal) = event.meta.get("goal").and_then(|v| v.as_str()) {
                 conn.execute(
                     "UPDATE tasks SET goal = COALESCE(goal, ?2) WHERE task_id = ?1",
                     rusqlite::params![event.task_id, goal],
                 )?;
             }
-            for reference in meta_strings(&event.meta, "external") {
-                add_task_external(conn, &event.task_id, reference)?;
-            }
         }
         EventType::Amend => {
             if let Some(goal) = event.meta.get("goal").and_then(|v| v.as_str()) {
                 set_task_goal(conn, &event.task_id, goal)?;
-            }
-            for reference in meta_strings(&event.meta, "external_add") {
-                add_task_external(conn, &event.task_id, reference)?;
             }
         }
         EventType::Close => {
@@ -468,15 +462,6 @@ pub fn upsert_task_from_event(
         }
     }
     Ok(())
-}
-
-/// The string items of the JSON array at `meta[key]`; empty when absent.
-fn meta_strings<'a>(meta: &'a serde_json::Value, key: &str) -> impl Iterator<Item = &'a str> {
-    meta.get(key)
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
 }
 
 use std::io::BufRead;
@@ -600,62 +585,6 @@ pub fn set_task_outcome(
     Ok(())
 }
 
-/// Append an external reference to `tasks.external`. The column is
-/// stored as a comma-separated list — small, append-mostly. A reference
-/// already in the list is not added again, so replaying the events that
-/// carry it is idempotent; an unknown task is a no-op. Acceptable shapes
-/// (loose, not enforced): `beads:claude-memory-rsw`, `github:#42`,
-/// `jira:PROJ-1234`.
-pub fn add_task_external(conn: &Connection, task_id: &str, reference: &str) -> anyhow::Result<()> {
-    let current: Option<Option<String>> = conn
-        .query_row(
-            "SELECT external FROM tasks WHERE task_id = ?1",
-            rusqlite::params![task_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .with_context(|| format!("read external for {task_id}"))?;
-    let Some(current) = current else {
-        return Ok(());
-    };
-    if current
-        .as_deref()
-        .is_some_and(|s| s.split(',').any(|r| r == reference))
-    {
-        return Ok(());
-    }
-
-    let next = match current {
-        Some(s) if !s.is_empty() => format!("{s},{reference}"),
-        _ => reference.to_string(),
-    };
-    conn.execute(
-        "UPDATE tasks SET external = ?1 WHERE task_id = ?2",
-        rusqlite::params![next, task_id],
-    )?;
-    conn.execute(
-        "DELETE FROM task_pack_cache WHERE task_id = ?1",
-        rusqlite::params![task_id],
-    )?;
-    Ok(())
-}
-
-/// Find the task whose `external` list contains exactly `reference` (one of the
-/// comma-separated tokens). Used to make a journal idempotent by external id —
-/// e.g. resolve `loom:t-abc` back to its task. Returns the most recently
-/// touched match, or None.
-pub fn task_id_by_external(conn: &Connection, reference: &str) -> anyhow::Result<Option<String>> {
-    let pattern = format!("%,{reference},%");
-    let id: Option<String> = conn
-        .query_row(
-            "SELECT task_id FROM tasks WHERE ',' || external || ',' LIKE ?1 ORDER BY rowid DESC LIMIT 1",
-            rusqlite::params![pattern],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?;
-    Ok(id)
-}
-
 /// The open task of `project_hash` whose most recent event carries
 /// `meta.session_id == session_id` — the task a live agent session is
 /// working on. `None` when the session has no event on an open task.
@@ -689,19 +618,17 @@ pub struct TaskMetadata {
     pub goal: Option<String>,
     pub outcome: Option<String>,
     pub outcome_tag: Option<String>,
-    pub external: Option<String>,
 }
 
 pub fn task_metadata(conn: &Connection, task_id: &str) -> anyhow::Result<Option<TaskMetadata>> {
     let mut stmt =
-        conn.prepare("SELECT goal, outcome, outcome_tag, external FROM tasks WHERE task_id = ?1")?;
+        conn.prepare("SELECT goal, outcome, outcome_tag FROM tasks WHERE task_id = ?1")?;
     let mut rows = stmt.query(rusqlite::params![task_id])?;
     Ok(match rows.next()? {
         Some(r) => Some(TaskMetadata {
             goal: r.get::<_, Option<String>>(0)?,
             outcome: r.get::<_, Option<String>>(1)?,
             outcome_tag: r.get::<_, Option<String>>(2)?,
-            external: r.get::<_, Option<String>>(3)?,
         }),
         None => None,
     })
@@ -1202,7 +1129,7 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     // v0.26.5: structured artifacts harvested deterministically at close
     // (git/gh: PR url, commit, branch) ride in `event.meta["artifacts"]`.
     // Merge them so reliable refs land without depending on the lossy text
-    // regex — this is what turns a closed task into a clickable Loom card.
+    // regex — this is what puts clickable links on a closed task.
     if let Some(meta_arts) = event
         .meta
         .get("artifacts")
@@ -1960,7 +1887,7 @@ mod tests {
         let conn = open(d.path().join("s.sqlite")).unwrap();
         // Close-time harvest writes deterministic refs into meta.artifacts;
         // the event text itself has no scrapeable tokens.
-        let mut ev = make_text_event("closed: shipped the Loom spine");
+        let mut ev = make_text_event("closed: shipped the pack cleanup");
         ev.meta = serde_json::json!({
             "artifacts": {
                 "pr_urls": ["https://github.com/o/r/pull/51"],
@@ -2794,26 +2721,6 @@ mod tests {
         assert_eq!(parent, None);
     }
 
-    #[test]
-    fn task_id_by_external_resolves_exact_token() {
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        upsert_task_from_event(&conn, &make_open_event("tj-a", "A"), "ph").unwrap();
-        upsert_task_from_event(&conn, &make_open_event("tj-b", "B"), "ph").unwrap();
-        // tj-b carries two external refs incl. the loom one.
-        add_task_external(&conn, "tj-b", "github:#7").unwrap();
-        add_task_external(&conn, "tj-b", "loom:t-xyz").unwrap();
-
-        assert_eq!(
-            task_id_by_external(&conn, "loom:t-xyz").unwrap().as_deref(),
-            Some("tj-b")
-        );
-        // exact token match: a different id does not match
-        assert_eq!(task_id_by_external(&conn, "loom:t-other").unwrap(), None);
-        // no false-positive on a substring of a token
-        assert_eq!(task_id_by_external(&conn, "loom:t-xy").unwrap(), None);
-    }
-
     /// An event of `task_id` stamped with `session` at a fixed `timestamp`.
     fn session_event(task_id: &str, session: &str, timestamp: &str) -> crate::event::Event {
         let mut e = make_text_event("work");
@@ -2936,9 +2843,8 @@ mod tests {
         // A pre-session_id database that has already indexed the whole log.
         let conn = open(&db).unwrap();
         ingest_new_events(&conn, &jsonl, ph).unwrap();
-        // Written straight to SQLite by older versions: the replay must keep them.
+        // Written straight to SQLite by older versions: the replay must keep it.
         set_task_goal(&conn, "tj-up", "legacy goal").unwrap();
-        add_task_external(&conn, "tj-up", "loom:t-legacy").unwrap();
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_events_session_time;
              ALTER TABLE events_index DROP COLUMN session_id;
@@ -2962,7 +2868,6 @@ mod tests {
         );
         let meta = task_metadata(&conn, "tj-up").unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("legacy goal"));
-        assert_eq!(meta.external.as_deref(), Some("loom:t-legacy"));
     }
 
     #[test]
@@ -3167,7 +3072,7 @@ mod tests {
     }
 
     #[test]
-    fn open_meta_goal_and_external_are_restored_by_a_rebuild() {
+    fn open_meta_goal_is_restored_by_a_rebuild() {
         let d = TempDir::new().unwrap();
         let jsonl = d.path().join("events.jsonl");
         let ph = "feedfacefeedface";
@@ -3176,7 +3081,6 @@ mod tests {
         open_ev.meta = serde_json::json!({
             "title": "Goal task",
             "goal": "Ship PKCE",
-            "external": ["loom:t-42", "github:#7"],
         });
         let mut f = std::fs::File::create(&jsonl).unwrap();
         write_event_line(&mut f, &open_ev);
@@ -3187,11 +3091,6 @@ mod tests {
 
         let meta = task_metadata(&conn, "tj-g").unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("Ship PKCE"));
-        assert_eq!(meta.external.as_deref(), Some("loom:t-42,github:#7"));
-        assert_eq!(
-            task_id_by_external(&conn, "loom:t-42").unwrap().as_deref(),
-            Some("tj-g")
-        );
     }
 
     fn amend_event(task_id: &str, meta: serde_json::Value) -> crate::event::Event {
@@ -3220,16 +3119,16 @@ mod tests {
             &mut f,
             &amend_event("tj-am", serde_json::json!({"goal": "second goal"})),
         );
+        // The same amend twice, and one for a task that does not exist: neither may break ingest.
         for _ in 0..2 {
             write_event_line(
                 &mut f,
-                &amend_event("tj-am", serde_json::json!({"external_add": ["beads:x"]})),
+                &amend_event("tj-am", serde_json::json!({"goal": "second goal"})),
             );
         }
-        // An amend for a task that does not exist must not break ingest.
         write_event_line(
             &mut f,
-            &amend_event("tj-ghost", serde_json::json!({"external_add": ["beads:y"]})),
+            &amend_event("tj-ghost", serde_json::json!({"goal": "orphan goal"})),
         );
         drop(f);
 
@@ -3240,7 +3139,6 @@ mod tests {
 
         let meta = task_metadata(&conn, "tj-am").unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("second goal"));
-        assert_eq!(meta.external.as_deref(), Some("beads:x"));
 
         let indexed: i64 = conn
             .query_row(

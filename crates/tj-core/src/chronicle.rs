@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_worktree_registers_only_once_it_links_a_task() {
-        // Every Loom task gets a worktree; most never link anything. Only a
+        // Every task may get a worktree; most never link anything. Only a
         // worktree whose tasks join the history is worth visiting.
         let r = repo();
         write(&r.data, &r.main, &[stars()]);

@@ -196,7 +196,7 @@ task-journal/
 ```
 
 To reset one project's state, delete `state/<hash>.sqlite`; it is rebuilt from
-the log on the next read, goals and external links included. To wipe the whole
+the log on the next read, goals included. To wipe the whole
 journal: `rm -rf <data-dir>`.
 
 ## Troubleshooting

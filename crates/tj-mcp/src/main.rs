@@ -876,30 +876,6 @@ impl TaskJournalServer {
 
                 let task_id = tj_core::new_task_id();
 
-                // Loom spine: when running inside a Loom task session
-                // (LOOM_TASK_ID set), the journal is keyed by that id via an
-                // `loom:<id>` external reference. Resolve it first so repeated
-                // task_create calls (and the whole pipeline) share ONE journal
-                // per board task. Without LOOM_TASK_ID this is a no-op.
-                let loom_ref = std::env::var("LOOM_TASK_ID")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|t| format!("loom:{t}"));
-                if let Some(ref r) = loom_ref {
-                    let conn_arc = cached_open(&state_path)?;
-                    let conn = conn_arc
-                        .lock()
-                        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
-                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                    if let Some(existing) = tj_core::db::task_id_by_external(&conn, r)? {
-                        return Ok(TaskCreateResult {
-                            task_id: existing,
-                            title: p.title.clone(),
-                            ..Default::default()
-                        });
-                    }
-                }
-
                 // Validate --parent before writing the open event: the parent
                 // must exist and the link must not introduce a cycle. Needs the
                 // derived SQLite state, so ingest the JSONL tail first.
@@ -939,14 +915,10 @@ impl TaskJournalServer {
                 if let Some(ref parent_id) = p.parent {
                     event.meta["parent_id"] = serde_json::Value::String(parent_id.clone());
                 }
-                // Goal and the Loom tag ride in the open event, so ingest (and
-                // a rebuild from the JSONL) restores them; later resolves and
-                // the board → journal link find the journal by `loom:<id>`.
+                // The goal rides in the open event, so ingest (and a rebuild
+                // from the JSONL) restores it.
                 if let Some(ref goal) = p.goal {
                     event.meta["goal"] = serde_json::Value::String(goal.clone());
-                }
-                if let Some(ref r) = loom_ref {
-                    event.meta["external"] = serde_json::json!([r]);
                 }
                 if let Some((r, chr)) = &resolved {
                     event.meta["modules"] = serde_json::json!(r.ids);
@@ -2905,15 +2877,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_create_goal_and_loom_ref_survive_a_state_rebuild() {
+    async fn task_create_goal_survives_a_state_rebuild() {
         let _env = handler_env();
         let server = TaskJournalServer;
 
-        let loom_id = format!("t-rebuild-{}", ulid::Ulid::new());
-        std::env::set_var("LOOM_TASK_ID", &loom_id);
         let created = server
             .task_create(Parameters(TaskCreateParams {
-                title: "Loom task".into(),
+                title: "Goal task".into(),
                 initial_context: None,
                 goal: Some("Wire the board".into()),
                 parent: None,
@@ -2921,7 +2891,6 @@ mod tests {
                 modules: None,
             }))
             .await;
-        std::env::remove_var("LOOM_TASK_ID");
         let task = created.unwrap().0.task_id;
 
         // A fresh SQLite rebuilt from the journal alone.
@@ -2932,8 +2901,46 @@ mod tests {
 
         let meta = tj_core::db::task_metadata(&conn, &task).unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("Wire the board"));
-        let by_loom = tj_core::db::task_id_by_external(&conn, &format!("loom:{loom_id}")).unwrap();
-        assert_eq!(by_loom.as_deref(), Some(task.as_str()));
+    }
+
+    #[tokio::test]
+    async fn task_create_ignores_loom_task_id() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+
+        let loom_id = format!("t-ignored-{}", ulid::Ulid::new());
+        std::env::set_var("LOOM_TASK_ID", &loom_id);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let created = server
+                .task_create(Parameters(TaskCreateParams {
+                    title: "Env task".into(),
+                    initial_context: None,
+                    goal: None,
+                    parent: None,
+                    session_id: None,
+                    modules: None,
+                }))
+                .await;
+            ids.push(created.unwrap().0.task_id);
+        }
+        std::env::remove_var("LOOM_TASK_ID");
+
+        assert_ne!(ids[0], ids[1], "the second call must open a new task");
+
+        let (_, events_path, _) = project_paths().unwrap();
+        let journal = std::fs::read_to_string(&events_path).unwrap();
+        for id in &ids {
+            let open = journal
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .find(|v| v["task_id"] == id.as_str() && v["type"] == "open")
+                .expect("open event for the new task");
+            assert!(
+                open["meta"].get("external").is_none(),
+                "open event carries an external ref: {open}"
+            );
+        }
     }
 
     #[tokio::test]

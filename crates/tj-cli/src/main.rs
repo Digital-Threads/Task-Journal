@@ -1067,7 +1067,7 @@ enum Commands {
         /// Maximum number of results.
         #[arg(long, default_value_t = 5)]
         k: usize,
-        /// Emit a JSON array instead of human lines (for tooling / the Loom host).
+        /// Emit a JSON array instead of human lines (for tooling).
         #[arg(long)]
         json: bool,
     },
@@ -1080,7 +1080,7 @@ enum Commands {
         /// Maximum number of results.
         #[arg(long, default_value_t = 5)]
         k: usize,
-        /// Emit a JSON array instead of human lines (for tooling / the Loom host).
+        /// Emit a JSON array instead of human lines (for tooling).
         #[arg(long)]
         json: bool,
     },
@@ -1122,12 +1122,8 @@ enum Commands {
     },
     /// Render and print the resume pack for a task.
     Pack {
-        /// Task id (e.g. tj-7f3a). Optional when --external is given.
-        task_id: Option<String>,
-        /// Resolve the task by an external reference instead of its id
-        /// (e.g. `loom:t-abc`). Mutually exclusive with a positional id.
-        #[arg(long)]
-        external: Option<String>,
+        /// Task id (e.g. tj-7f3a).
+        task_id: String,
         /// Output mode: compact|full.
         #[arg(long, default_value = "compact")]
         mode: String,
@@ -1192,9 +1188,8 @@ enum Commands {
         module_notes: Vec<String>,
     },
     /// Attach a clickable, typed link to a task (doc, deploy, dashboard,
-    /// design, …). Renders under the pack's Artifacts as `[label](url)` so a
-    /// host like the Loom board shows it on the task card. Writes a `finding`
-    /// event carrying the link in `meta.artifacts`.
+    /// design, …). Renders under the pack's Artifacts as `[label](url)`.
+    /// Writes a `finding` event carrying the link in `meta.artifacts`.
     ArtifactAdd {
         task_id: String,
         /// Short tag: `doc`, `deploy`, `dashboard`, `design`, `pr`, …
@@ -1259,17 +1254,6 @@ enum Commands {
         task_id: String,
         /// New goal text (one line). Pass an empty string to clear.
         text: String,
-    },
-    /// Manage external references on a task (beads ids, GitHub PRs,
-    /// JIRA issues — anything that ties this journal entry to work
-    /// outside the journal).
-    External {
-        task_id: String,
-        /// Reference to append, e.g. `beads:claude-memory-rsw`,
-        /// `github:#42`. Append-only; pass multiple times to add
-        /// several references over time.
-        #[arg(long = "add")]
-        add: String,
     },
     /// The project chronicle: modules (parts of the system by meaning) and
     /// their history.
@@ -1803,11 +1787,7 @@ fn real_main() -> Result<()> {
                 }
             }
         },
-        Commands::Pack {
-            task_id,
-            external,
-            mode,
-        } => {
+        Commands::Pack { task_id, mode } => {
             let cwd = std::env::current_dir()?;
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
             let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
@@ -1817,21 +1797,12 @@ fn real_main() -> Result<()> {
             if events_path.exists() {
                 tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
             }
-            // Resolve the target task: explicit id, else by external reference.
-            let resolved = match (task_id, external) {
-                (Some(id), _) => id,
-                (None, Some(ext)) => match tj_core::db::task_id_by_external(&conn, &ext)? {
-                    Some(id) => id,
-                    None => anyhow::bail!("no task with external reference: {ext}"),
-                },
-                (None, None) => anyhow::bail!("a task id or --external is required"),
-            };
             let pmode = match mode.as_str() {
                 "compact" => tj_core::pack::PackMode::Compact,
                 "full" => tj_core::pack::PackMode::Full,
                 other => anyhow::bail!("unknown mode: {other}"),
             };
-            let pack = tj_core::pack::assemble(&conn, &resolved, pmode)?;
+            let pack = tj_core::pack::assemble(&conn, &task_id, pmode)?;
             print!("{}", pack.text);
         }
         Commands::RebuildState => {
@@ -2398,35 +2369,6 @@ fn real_main() -> Result<()> {
             println!("ok");
         }
         Commands::Module { action } => run_module(action)?,
-        Commands::External { task_id, add } => {
-            let cwd = std::env::current_dir()?;
-            let project_hash = tj_core::project_hash::from_path(&cwd)?;
-            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-
-            let conn = tj_core::db::open(&state_path)?;
-            if events_path.exists() {
-                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            }
-            if !tj_core::db::task_exists(&conn, &task_id)? {
-                anyhow::bail!("task not found: {task_id}");
-            }
-
-            let mut event = tj_core::event::Event::new(
-                &task_id,
-                tj_core::event::EventType::Amend,
-                tj_core::event::Author::User,
-                tj_core::event::Source::Cli,
-                format!("external: +{add}"),
-            );
-            event.meta = serde_json::json!({ "external_add": [add] });
-            let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
-            writer.append(&event)?;
-            writer.flush_durable()?;
-
-            tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            println!("ok");
-        }
         Commands::Reclassify { task_id } => {
             // Walk events_index for this task, re-run artifact extraction
             // over each event's text (looked up via search_fts), and
@@ -5024,8 +4966,7 @@ fn run_recall_hook() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Serialize recall hits to a compact JSON array for machine consumers (the Loom
-/// host). Pure — split out so the shape is unit-testable without touching stdout.
+/// Serialize recall hits to a compact JSON array for machine consumers. Pure — split out so the shape is unit-testable without touching stdout.
 fn recall_hits_json(hits: &[tj_core::memory::GlobalHit]) -> String {
     let out: Vec<serde_json::Value> = hits
         .iter()

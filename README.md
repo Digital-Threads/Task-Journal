@@ -176,7 +176,6 @@ task-journal pack tj-x9rz1f --mode full
 | `event <id> --type X --text Y [--suggested] [--session S] [--origin O]` | Append a typed event |
 | `state [--session S]` | The session's active task, counts and latest entries as JSON (what the mod reads) |
 | `event-correct --corrects <eid> --task <id> --text "..."` | Correct an earlier event |
-| `external <id> "..."` | Append an external reference (URL, ticket, linked task) |
 | `close <id> --outcome "..." --outcome-tag done\|abandoned\|superseded [--module-note module=text]` | Close with outcome (and a line of each module's history) |
 | `reopen <id> --reason "..."` | Reopen a closed task |
 | `pack <id> --mode compact\|full` | Render a resume pack |
@@ -289,7 +288,7 @@ PATH), `dream` says so and stops. Model overrides per backend are in the table b
 | `close` | Task completed with outcome and outcome tag |
 | `redirect` | Task re-routed to a different task |
 | `rename` | Task title changed |
-| `amend` | Goal or external references changed (bookkeeping, kept out of packs and search) |
+| `amend` | Goal changed (bookkeeping, kept out of packs and search) |
 
 ## Manual Setup
 

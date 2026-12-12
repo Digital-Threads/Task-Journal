@@ -30,8 +30,8 @@ pub struct Artifacts {
     pub branch_names: Vec<String>,
     /// Clickable, typed links for rendering a task card. Additive to the flat
     /// token vectors above (which still power artifact search / relatedness):
-    /// `links` carries a ready-to-click `{kind,url,label}` so a host like the
-    /// Loom board doesn't reconstruct URLs. Harvested at close (PR/commit/
+    /// `links` carries a ready-to-click `{kind,url,label}` so a consumer
+    /// doesn't reconstruct URLs. Harvested at close (PR/commit/
     /// branch) or attached by the agent via `artifact_add` (doc/deploy/…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ArtifactLink>,

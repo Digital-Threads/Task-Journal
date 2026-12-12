@@ -342,27 +342,17 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     };
     let generated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
 
-    let (title, status, goal, outcome, outcome_tag, external): (
+    let (title, status, goal, outcome, outcome_tag): (
         String,
         String,
-        Option<String>,
         Option<String>,
         Option<String>,
         Option<String>,
     ) = conn
         .query_row(
-            "SELECT title, status, goal, outcome, outcome_tag, external FROM tasks WHERE task_id=?1",
+            "SELECT title, status, goal, outcome, outcome_tag FROM tasks WHERE task_id=?1",
             rusqlite::params![task_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            },
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .with_context(|| format!("task not found: {task_id}"))?;
 
@@ -371,7 +361,6 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     // v0.4.0 task-as-goal block. Goal renders even when empty so the
     // shape is consistent and the absence is visible. Outcome only
     // when closed (avoids "(open)" noise on every active task).
-    // External only when populated.
     let goal_str = goal.as_deref().unwrap_or("(not set)");
     text.push_str(&format!("**Goal**: {goal_str}\n"));
     if status == "closed" {
@@ -381,45 +370,6 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
             .map(|t| format!(" [{t}]"))
             .unwrap_or_default();
         text.push_str(&format!("**Outcome**{tag}: {outcome_str}\n"));
-    }
-    if let Some(ext) = external.as_deref().filter(|s| !s.is_empty()) {
-        // Split out `linked:tj-xxx` entries so the user sees the
-        // task-graph dimension separately from PRs / commit hashes /
-        // beads-ids. Other refs stay in External; linked entries get
-        // their own block annotated with the live status of each
-        // pointer.
-        let (linked, other): (Vec<_>, Vec<_>) = ext
-            .split(',')
-            .map(|s| s.trim())
-            .partition(|s| s.starts_with("linked:") || s.starts_with("linked: "));
-        if !other.is_empty() {
-            text.push_str(&format!(
-                "**External**: {}\n",
-                other
-                    .iter()
-                    .filter(|s| !s.is_empty())
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
-        }
-        if !linked.is_empty() {
-            text.push_str("**Linked**:\n");
-            for entry in linked {
-                let id = entry.trim_start_matches("linked:").trim();
-                let st: Option<String> = conn
-                    .query_row(
-                        "SELECT status FROM tasks WHERE task_id = ?1",
-                        rusqlite::params![id],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                match st {
-                    Some(s) => text.push_str(&format!("- {id} [{s}]\n")),
-                    None => text.push_str(&format!("- {id} [unknown]\n")),
-                }
-            }
-        }
     }
 
     // v0.31.0: the modules of the project chronicle this task belongs to.
@@ -474,9 +424,9 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     text.push('\n');
 
     // Read-through cache of the body. It changes only with this task's own
-    // events (or a child's), and index_event clears it then. The header above
-    // (live status of linked tasks) and the gaps below (pending queue, cwd git
-    // state) change without such an event, so they are rendered every call.
+    // events (or a child's), and index_event clears it then. The gaps below
+    // (pending queue, cwd git state) change without such an event, so they are
+    // rendered every call.
     let cached: Option<(String, i64)> = conn
         .query_row(
             "SELECT text, source_event_count FROM task_pack_cache WHERE task_id=?1 AND mode=?2",
@@ -1525,28 +1475,6 @@ mod tests {
         assert!(line.len() <= 512, "{} bytes: {line}", line.len());
         assert!(line.contains("## Completeness (50)"), "{line}");
         assert!(line.contains("honesty score: 0/100"), "{line}");
-    }
-
-    #[test]
-    fn cached_pack_shows_live_status_of_linked_tasks() {
-        use crate::event::EventType;
-
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open(d.path().join("s.sqlite")).unwrap();
-        open_task(&conn, "tj-a", "A");
-        open_task(&conn, "tj-b", "B");
-        crate::db::add_task_external(&conn, "tj-a", "linked:tj-b").unwrap();
-        assert!(assemble(&conn, "tj-a", PackMode::Compact)
-            .unwrap()
-            .text
-            .contains("- tj-b [open]"));
-
-        // Closing B touches only B's events, so A's cached body stays valid.
-        put(&conn, &ev("tj-b", EventType::Close, "done"));
-
-        let pack = assemble(&conn, "tj-a", PackMode::Compact).unwrap();
-        assert!(pack.metadata.cache_hit);
-        assert!(pack.text.contains("- tj-b [closed]"), "{}", pack.text);
     }
 
     #[test]

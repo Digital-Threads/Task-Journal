@@ -3304,47 +3304,7 @@ fn goal_command_updates_existing_task() {
 }
 
 #[test]
-fn external_add_appends_references() {
-    let dir = assert_fs::TempDir::new().unwrap();
-    let task_id = String::from_utf8(
-        Command::cargo_bin("task-journal")
-            .unwrap()
-            .env("XDG_DATA_HOME", dir.path())
-            .args(["create", "Linked work"])
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone(),
-    )
-    .unwrap()
-    .trim()
-    .to_string();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["external", &task_id, "--add", "beads:claude-memory-rsw"])
-        .assert()
-        .success();
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["external", &task_id, "--add", "github:#42"])
-        .assert()
-        .success();
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &task_id, "--mode", "compact"])
-        .assert()
-        .success()
-        .stdout(contains("**External**: beads:claude-memory-rsw,github:#42"));
-}
-
-#[test]
-fn goal_and_external_survive_deleting_the_state_db() {
+fn goal_survives_deleting_the_state_db() {
     let dir = assert_fs::TempDir::new().unwrap();
     let tj = || {
         let mut cmd = Command::cargo_bin("task-journal").unwrap();
@@ -3372,21 +3332,13 @@ fn goal_and_external_survive_deleting_the_state_db() {
     tj().args(["goal", &task_id, "second goal"])
         .assert()
         .success();
-    tj().args(["external", &task_id, "--add", "beads:rb-1"])
-        .assert()
-        .success();
     wipe_state();
 
     tj().args(["pack", &task_id, "--mode", "full"])
         .assert()
         .success()
         .stdout(contains("**Goal**: second goal"))
-        .stdout(contains("**External**: beads:rb-1"))
         .stdout(contains("amend").not());
-    tj().args(["pack", "--external", "beads:rb-1"])
-        .assert()
-        .success()
-        .stdout(contains("Rebuildable"));
     tj().args(["events", "list"])
         .assert()
         .success()
@@ -4001,8 +3953,7 @@ fn reopen_command_flips_status_back_to_open() {
 fn auto_open_links_to_prior_task_referencing_same_issue() {
     // v0.5.0 Phase C: if a fresh prompt mentions a ticket id that
     // already shows up in the journal, the new auto-opened task gets
-    // an external "linked:tj-other" pointer so the chain is visible
-    // in the pack rather than orphaned.
+    // a note on stderr naming the prior task, so the chain is not orphaned.
     let dir = assert_fs::TempDir::new().unwrap();
     let prior = String::from_utf8(
         Command::cargo_bin("task-journal")
@@ -4061,47 +4012,6 @@ fn auto_open_links_to_prior_task_referencing_same_issue() {
         .assert()
         .success()
         .stderr(contains(format!("reopen {}", prior)));
-
-    // Find the newly auto-opened task and confirm it has a linked
-    // pointer back to the prior in External.
-    let search_out = Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["search", "paygate"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let body = String::from_utf8(search_out).unwrap();
-    let new_id = body
-        .lines()
-        .find(|l| l.starts_with("tj-") && !l.contains(&prior))
-        .map(|s| s.trim().to_string())
-        .expect("auto-opened task must show up in search alongside prior");
-
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &new_id, "--mode", "full"])
-        .assert()
-        .success()
-        // v0.6.0: linked entries surface in their own **Linked** block
-        // instead of mashed into External, with the prior task's
-        // current status annotated next to the id.
-        .stdout(contains("**Linked**:"))
-        .stdout(contains(format!("- {} [closed]", prior)));
-
-    // Goal and link ride in the journal: a state rebuilt from it keeps both.
-    std::fs::remove_dir_all(dir.path().join("task-journal").join("state")).unwrap();
-    Command::cargo_bin("task-journal")
-        .unwrap()
-        .env("XDG_DATA_HOME", dir.path())
-        .args(["pack", &new_id, "--mode", "full"])
-        .assert()
-        .success()
-        .stdout(contains("**Goal**: (not set)").not())
-        .stdout(contains(format!("- {} [closed]", prior)));
 }
 
 #[test]
@@ -8775,8 +8685,8 @@ fn module_lines_stay_out_of_task_views_and_exports() {
             .success()
             .stdout(contains("mod:stars").not());
     }
-    // JSON export too: hosts such as the Loom board group it by task id, and
-    // a module line would turn into a phantom task. The JSONL is the full copy.
+    // JSON export too: consumers group it by task id, and a module line
+    // would turn into a phantom task. The JSONL is the full copy.
     tj().args(["export", "--format", "json"])
         .assert()
         .success()

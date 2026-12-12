@@ -77,8 +77,8 @@ pub fn chronicle_home(dir: &Path) -> Option<PathBuf> {
 pub fn from_path(p: impl AsRef<Path>) -> anyhow::Result<String> {
     let p = p.as_ref();
     // `canonicalize` requires the path to EXIST — it returns ENOENT ("No such
-    // file or directory") otherwise. A Loom task session can resolve its
-    // project dir before the worktree is checked out, which made `task_create`
+    // file or directory") otherwise. A session can resolve its project
+    // dir before the worktree is checked out, which made `task_create`
     // hard-fail on its very first path resolution. When the path is merely
     // absent (not a permission/other error), fall back to a lexical
     // absolutisation that touches no filesystem, so journal resolution still
@@ -118,7 +118,7 @@ mod tests {
     fn nonexistent_path_falls_back_instead_of_erroring() {
         // Regression: `from_path` used to ENOENT on a path that doesn't exist
         // yet (canonicalize requires existence), which made task_create
-        // hard-fail in a Loom session whose worktree wasn't checked out.
+        // hard-fail in a session whose worktree wasn't checked out.
         let base = TempDir::new().unwrap();
         let missing = base.path().join("not/created/yet");
         let h = from_path(&missing).expect("must not fail on a missing path");

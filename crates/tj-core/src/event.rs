@@ -17,10 +17,9 @@ pub enum EventType {
     Close,
     Redirect,
     Rename,
-    /// Changes task metadata after creation: `meta.goal` replaces the goal,
-    /// `meta.external_add` (array of strings) adds external references.
+    /// Changes task metadata after creation: `meta.goal` replaces the goal.
     /// Not reasoning — kept out of packs, search and recall. Written by the
-    /// `goal` / `external` commands, never accepted as a user event type.
+    /// `goal` command, never accepted as a user event type.
     Amend,
     /// A module of the project chronicle (`task_id` = `mod:<id>`): a partial
     /// update of the module's fields in `meta`. Not a task's reasoning — kept

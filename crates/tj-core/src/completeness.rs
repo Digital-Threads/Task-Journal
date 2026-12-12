@@ -252,7 +252,7 @@ pub fn assess_artifacts(arts: &Artifacts, project_root: &Path) -> Vec<Gap> {
 /// Best-effort artifact drift for the current working directory's project.
 /// Returns no gaps unless cwd is a git repo — this avoids false
 /// MissingFile/DeadCommit when a pack is assembled outside its project (e.g.
-/// on the Loom host or in tests where paths resolve against an unrelated cwd).
+/// in tests where paths resolve against an unrelated cwd).
 pub fn artifact_gaps_for_cwd(arts: &Artifacts) -> Vec<Gap> {
     let Ok(cwd) = std::env::current_dir() else {
         return Vec::new();
