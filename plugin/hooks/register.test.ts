@@ -1,6 +1,8 @@
-import { describe, expect, test } from 'claude-code/testing'
+import { describe, expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { On } from 'claude-code'
+
+import type { SessionMemory } from '../types'
 
 const ran = (stdout: string) => ({ exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
 
@@ -147,5 +149,274 @@ describe('an older CLI', () => {
     await sectionOf($)
 
     expect(logged.filter((l) => l.includes('older'))).toHaveLength(2)
+  })
+})
+
+const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: false }
+
+const candidate = (task_id: string, kind: 'task' | 'line' = 'task') => ({
+  task_id,
+  title: `Title of ${task_id}`,
+  goal: `Goal of ${task_id}`,
+  kind,
+  line: null,
+  last_event_at: '2026-12-01T00:00:00Z',
+})
+
+const PICKED = candidate('tj-pick')
+
+// What a test hands the CLI beneath the mod and reads back from the engine.
+type Beneath = {
+  // `task-journal candidates` lists these.
+  candidates?: unknown[]
+  // What the small model answers; a function stands for one that never does.
+  reply?: string | ((next: { signal: AbortSignal }) => Promise<unknown>)
+  // The task `task-journal state` reports without a `--prefer`.
+  active?: () => unknown
+  // What `$.state` holds for the mod when the session starts (a resume).
+  memory?: SessionMemory
+}
+
+// The CLI answers by its subcommand: `state` holds a task named by `--prefer`
+// (or `active`), `candidates` lists `candidates`, `brief` says whose it is.
+function attach(on: On, beneath: Beneath = {}) {
+  const clock = mock.clock(on)
+  const seen = {
+    argv: [] as string[][],
+    stdin: [] as (string | undefined)[],
+    asked: [] as Record<string, unknown>[],
+    sent: [] as Record<string, unknown>[],
+    logged: [] as string[],
+    // The mod's `$.state` value and how every write to it was asked to last.
+    memory: beneath.memory as SessionMemory | undefined,
+    lasts: [] as unknown[],
+    version: beneath.memory === undefined ? 0 : 1,
+    clock,
+  }
+
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.id', () => ({ value: 'session-1' }))
+  on('process.run', (_$, e) => {
+    seen.argv.push([...e.argv])
+    seen.stdin.push(e.init?.stdin)
+    const [, command, arg] = e.argv
+    const prefer = e.argv.includes('--prefer') ? e.argv[e.argv.indexOf('--prefer') + 1] : undefined
+
+    if (command === 'candidates') {
+      return { value: ran(JSON.stringify({ schema: 'tj-candidates/1', current: null, candidates: beneath.candidates ?? [] })) }
+    }
+
+    if (command === 'brief') return { value: ran(`# brief of ${arg}`) }
+
+    const active = prefer !== undefined ? { ...TASK, task_id: prefer, line: null } : (beneath.active?.() ?? null)
+
+    return { value: ran(state(active)) }
+  })
+  on('model.complete', (_$, e, next) => {
+    seen.asked.push(e as unknown as Record<string, unknown>)
+    if (typeof beneath.reply === 'function') return beneath.reply(next as never).then((value) => ({ value }) as never)
+
+    return { value: { isAnswered: true, text: beneath.reply ?? 'none', usage: {} } } as never
+  })
+  on('vcs.detect', () => ({ vcs: 'git', root: '/work', mainRoot: '/work', revision: null, branch: 'feat/refresh', defaultBranch: 'main', remote: null }))
+  on('prompt.submit', (_$, e) => {
+    seen.sent.push(e as unknown as Record<string, unknown>)
+
+    return { text: e.text, context: e.context } as never
+  })
+  on('prompt.compose', () => ({ sections: [] }))
+  on('session.compact', () => ({ messages: [{ role: 'assistant', text: 'summary', toolUses: [] }] }) as never)
+  on('state.get', () => ({ value: { value: seen.memory, version: seen.version } }) as never)
+  on('state.set', (_$, e) => {
+    seen.memory = e.value as SessionMemory
+    seen.lasts.push(e.lasts)
+    seen.version += 1
+
+    return { value: { isSet: true, version: seen.version } } as never
+  })
+  on('ui.log', (_$, e, next) => {
+    seen.logged.push(e.text)
+
+    return next(e)
+  })
+
+  return seen
+}
+
+const submit = ($: Engine, text = 'Fix the refresh bug', origin: { kind: string } = { kind: 'composer' }) =>
+  $.prompt.submit({ text, wait: false, origin } as never)
+
+const contextOf = (seen: { sent: Record<string, unknown>[] }, i: number) => seen.sent[i]?.context as string[] | undefined
+
+const commandsOf = (seen: { argv: string[][] }) => seen.argv.map((a) => a[1])
+
+describe('attaching a session to its task', () => {
+  test('first prompt picks a task and attaches its brief', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+
+    await submit($)
+
+    expect(contextOf(seen, 0)).toEqual(['# brief of tj-pick'])
+    expect(seen.asked).toHaveLength(1)
+    expect(seen.asked[0]).toMatchObject({ model: 'haiku', maxTokens: 50 })
+    expect(seen.asked[0]).not.toHaveProperty('effort')
+    expect(String(seen.asked[0]?.prompt)).toContain('Fix the refresh bug')
+    expect(String(seen.asked[0]?.prompt)).toContain('tj-pick')
+    expect(seen.stdin[commandsOf(seen).indexOf('candidates')]).toBe(
+      JSON.stringify({ prompt: 'Fix the refresh bug', cwd: '/work', branch: 'feat/refresh', files: [] }),
+    )
+    expect(seen.memory).toMatchObject({ pinned: 'tj-pick', prompts: 1, briefDue: false })
+    expect(seen.lasts.length).toBeGreaterThan(0)
+    expect(seen.lasts.every((l) => l === 'transcript')).toBe(true)
+    expect(await band($)).toContain('tj-pick')
+  })
+
+  test('pick waits at most 3 seconds', async ($, on) => {
+    const seen = attach(on, {
+      candidates: [PICKED],
+      // A model that never answers; it lets go when the mod gives up.
+      reply: (next) => new Promise((resolve) => next.signal.addEventListener('abort', () => resolve({ isAnswered: false, reason: 'aborted' }))),
+    })
+    await $.session.start(START)
+
+    let settled = false
+    const sent = submit($).then(() => (settled = true))
+    await seen.clock.advance(2_999)
+    expect(settled).toBe(false)
+
+    await seen.clock.advance(1)
+    await sent
+
+    expect(settled).toBe(true)
+    expect(seen.sent).toHaveLength(1)
+    expect(contextOf(seen, 0)).toBe(undefined)
+    expect(seen.memory).toMatchObject({ pinned: null, prompts: 1 })
+  })
+
+  test('no candidates means no model call', async ($, on) => {
+    const seen = attach(on, { candidates: [] })
+    await $.session.start(START)
+
+    await submit($)
+
+    expect(seen.asked).toHaveLength(0)
+    expect(commandsOf(seen)).not.toContain('brief')
+    expect(contextOf(seen, 0)).toBe(undefined)
+  })
+
+  test('brief rides in the prompt context, not the system prompt', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+    const before = await sectionOf($)
+
+    await submit($)
+
+    expect(contextOf(seen, 0)?.join('\n')).toContain('# brief of tj-pick')
+    expect(await sectionOf($)).toBe(before)
+    expect(await sectionOf($)).not.toContain('tj-pick')
+  })
+
+  test('brief goes once per task', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+
+    await submit($)
+    await submit($, 'And the second thing')
+
+    expect(contextOf(seen, 0)).toHaveLength(1)
+    expect(contextOf(seen, 1)).toBe(undefined)
+    expect(commandsOf(seen).filter((c) => c === 'brief')).toHaveLength(1)
+    expect(commandsOf(seen).filter((c) => c === 'candidates')).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ prompts: 2 })
+  })
+
+  test('brief goes again after a compaction', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+    await submit($)
+
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    await submit($, 'Carry on')
+
+    expect(contextOf(seen, 1)).toEqual(['# brief of tj-pick'])
+  })
+
+  test('a resumed session keeps its pinned task', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick', memory: { ...FRESH, pinned: 'tj-old', prompts: 4 } })
+    await $.session.start(START)
+
+    await submit($, 'Where were we')
+
+    expect(commandsOf(seen)).not.toContain('candidates')
+    expect(seen.asked).toHaveLength(0)
+    expect(contextOf(seen, 0)).toBe(undefined)
+    expect(seen.argv.find((a) => a[1] === 'state')).toContain('tj-old')
+    expect(seen.memory).toMatchObject({ pinned: 'tj-old', prompts: 5 })
+  })
+
+  test('a new session with no memory is due a brief', async ($, on) => {
+    const seen = attach(on)
+    await $.session.start(START)
+
+    expect(seen.memory).toMatchObject({ briefDue: true, prompts: 0, pinned: null })
+  })
+
+  test('a picked line is not pinned', async ($, on) => {
+    const seen = attach(on, { candidates: [candidate('tj-line', 'line')], reply: 'tj-line' })
+    await $.session.start(START)
+
+    await submit($)
+    await submit($, 'Second request')
+
+    expect(contextOf(seen, 0)).toEqual(['# brief of tj-line'])
+    expect(contextOf(seen, 1)).toBe(undefined)
+    expect(seen.memory).toMatchObject({ pinned: null, prompts: 2 })
+    expect(seen.argv.every((a) => !a.includes('--prefer'))).toBe(true)
+  })
+
+  test('no task means the brief stays due', async ($, on) => {
+    let active: unknown = null
+    const seen = attach(on, { candidates: [], active: () => active })
+    on('tool.call', () => ({ result: 'ok' }) as never)
+    await $.session.start(START)
+
+    await submit($)
+    await submit($, 'Still nothing')
+
+    expect(commandsOf(seen)).not.toContain('brief')
+    expect(seen.memory).toMatchObject({ briefDue: true, prompts: 2 })
+
+    // A task appears (the capture made one): its brief goes with the next prompt, once.
+    active = TASK
+    await $.tool.call({ tool: 'mcp__plugin_task-journal_task-journal__task_create', goal: 'Fix refresh' } as never)
+    await submit($, 'Now there is a task')
+    await submit($, 'And again')
+
+    expect(contextOf(seen, 2)).toEqual(['# brief of tj-abc'])
+    expect(contextOf(seen, 3)).toBe(undefined)
+  })
+
+  test('closing the pinned task lets the pin go', async ($, on) => {
+    const seen = attach(on, { memory: { ...FRESH, pinned: 'tj-old', prompts: 4 } })
+    on('tool.call', () => ({ result: 'ok' }) as never)
+    await $.session.start(START)
+    expect(seen.memory).toMatchObject({ pinned: 'tj-old' })
+
+    await $.tool.call({ tool: 'mcp__plugin_task-journal_task-journal__task_close', task_id: 'tj-old' } as never)
+
+    expect(seen.memory).toMatchObject({ pinned: null })
+  })
+
+  test('a prompt that is not the user\'s own passes untouched', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+
+    await submit($, 'A background task finished', { kind: 'task-notification' })
+
+    expect(commandsOf(seen)).toEqual(['state'])
+    expect(seen.asked).toHaveLength(0)
+    expect(contextOf(seen, 0)).toBe(undefined)
+    expect(seen.memory).toMatchObject({ prompts: 0 })
   })
 })

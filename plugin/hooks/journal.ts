@@ -19,6 +19,27 @@ export type JournalState = {
 }
 
 export const STATE_SCHEMA = 'tj-state/2'
+export const CANDIDATES_SCHEMA = 'tj-candidates/1'
+
+// The `task-journal candidates` output: open tasks and lines that may be the
+// work a new session is about, and the task the session is on already.
+export type Candidate = {
+  task_id: string
+  title: string
+  goal: string | null
+  kind: 'task' | 'line'
+  line: string | null
+}
+
+export type Current = {
+  task_id: string
+  title: string
+  goal: string | null
+  line: string | null
+  recent: { event_id: string; type: string; text: string }[]
+}
+
+export type Candidates = { current: Current | null; candidates: Candidate[] }
 
 // `mcp__plugin_task-journal_task-journal__event_add` when the server comes
 // with the plugin, `mcp__task-journal__event_add` when it was wired by hand.
@@ -104,4 +125,96 @@ export function sectionText(session: string): string {
 
 export function compactInstruction(task: ActiveTask): string {
   return `Keep the Task Journal task id ${task.task_id} ("${task.title}") and its goal in the summary, so the work can go on logging to it.`
+}
+
+/** The `task-journal candidates` output, or null when it is not this schema. */
+export function parseCandidates(stdout: string): Candidates | null {
+  let raw: unknown
+  try {
+    raw = JSON.parse(stdout)
+  } catch {
+    return null
+  }
+
+  if (typeof raw !== 'object' || raw === null) return null
+  const v = raw as Record<string, unknown>
+  if (v.schema !== CANDIDATES_SCHEMA) return null
+
+  const text = (x: unknown): string | null => (typeof x === 'string' && x.trim() !== '' ? x : null)
+
+  const candidates: Candidate[] = []
+  for (const c of Array.isArray(v.candidates) ? v.candidates : []) {
+    const r = (c ?? {}) as Record<string, unknown>
+    if (typeof r.task_id !== 'string') continue
+
+    candidates.push({
+      task_id: r.task_id,
+      title: typeof r.title === 'string' ? r.title : r.task_id,
+      goal: text(r.goal),
+      kind: r.kind === 'line' ? 'line' : 'task',
+      line: text(r.line),
+    })
+  }
+
+  const cur = v.current as Record<string, unknown> | null | undefined
+  if (cur === null || cur === undefined || typeof cur.task_id !== 'string') return { current: null, candidates }
+
+  const recent = Array.isArray(cur.recent)
+    ? cur.recent.filter(
+        (r): r is Current['recent'][number] =>
+          typeof r === 'object' &&
+          r !== null &&
+          typeof r.event_id === 'string' &&
+          typeof r.type === 'string' &&
+          typeof r.text === 'string',
+      )
+    : []
+
+  return {
+    current: {
+      task_id: cur.task_id,
+      title: typeof cur.title === 'string' ? cur.title : cur.task_id,
+      goal: text(cur.goal),
+      line: text(cur.line),
+      recent,
+    },
+    candidates,
+  }
+}
+
+// How much of the request and of a goal the small model is shown.
+const PROMPT_CHARS = 1_000
+const GOAL_CHARS = 200
+
+/** What the small model is asked to choose the session's task: one id or `none`. */
+export function pickPrompt(prompt: string, candidates: Candidate[]): string {
+  const list = candidates.map((c) => {
+    const goal = c.goal === null ? '' : ` - ${c.goal.slice(0, GOAL_CHARS)}`
+
+    return `- ${c.task_id} (${c.kind}): ${c.title}${goal}`
+  })
+
+  return [
+    'A coding session just started. Which of these open tasks or lines of work is the first request about?',
+    '',
+    'Request:',
+    prompt.slice(0, PROMPT_CHARS),
+    '',
+    'Tasks and lines:',
+    ...list,
+    '',
+    'Answer with exactly one id from the list, or none if no item fits. No other words.',
+  ].join('\n')
+}
+
+/** The first id of `candidates` the reply names, or null (`none`, or an id not in the list). */
+export function parsePick(reply: string, candidates: Candidate[]): string | null {
+  const ids = new Set(candidates.map((c) => c.task_id))
+
+  return reply.split(/[^\w-]+/).find((word) => ids.has(word)) ?? null
+}
+
+/** Whether a prompt is the user's own: typed, or sent from a phone. No origin counts as typed. */
+export function isOwnPrompt(origin: string | undefined): boolean {
+  return origin === undefined || origin === 'composer' || origin === 'bridge'
 }

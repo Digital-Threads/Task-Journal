@@ -6,19 +6,29 @@
 //   and passes the session id on the journal's writes. The section is the
 //   same for the whole session, so it never costs the prompt cache;
 // - asks the compaction summary to keep the active task's id;
-// - shows the task and its line in a band above the prompt.
+// - shows the task and its line in a band above the prompt;
+// - on a new session's first prompt, picks the task it is about (a small
+//   model chooses among the candidates the CLI lists) and hands the agent the
+//   task's brief in the prompt's context, once per task and again after a
+//   compaction. The brief never goes into the system prompt.
 //
 // It never speaks to the user about a write: no toast, no reminder.
 
 import type { EngineInterface, Register } from 'claude-code'
 
+import type { SessionMemory } from '../types'
 import {
   compactInstruction,
+  isOwnPrompt,
   journalTool,
+  parseCandidates,
+  parsePick,
   parseState,
+  pickPrompt,
   sectionText,
   statusText,
   WRITE_TOOLS,
+  type Candidate,
   type JournalState,
 } from './journal'
 
@@ -26,9 +36,13 @@ import {
 // trying again, so a broken journal costs one spawn a minute, not one a request.
 const RETRY_AFTER_MS = 60_000
 
+// How long the small model has to pick the session's task.
+const PICK_TIMEOUT_MS = 3_000
+
 // What the mod knows about the session it runs in. A module variable: it
 // lives as long as the process, which can outlast the session (a /clear
-// ends it with session.end and goes on), so session.end resets it.
+// ends it with session.end and goes on), so session.end resets it. What must
+// outlive a reload or a /resume is kept in `$.state` (SessionMemory) instead.
 const mod = {
   hasWarned: false,
   // The directory the session started in. The journal's MCP server keeps
@@ -38,9 +52,28 @@ const mod = {
   state: null as JournalState | null,
   session: '',
   retryAt: 0,
-  // The task the session is on. It changes on task_create, on closing it, or
-  // with the session — never because the agent logged to another task.
-  pinned: null as string | null,
+}
+
+// The session's memory in `$.state`, kept with the conversation.
+const MEMORY = { plugin: 'task-journal', key: 'session' } as const
+
+const FRESH: SessionMemory = { pinned: null, capturedTo: null, prompts: 0, workDone: false, failing: [], briefDue: false }
+
+async function recall($: EngineInterface): Promise<SessionMemory> {
+  const { value } = await $.state.get(MEMORY)
+
+  return { ...FRESH, ...value }
+}
+
+async function remember($: EngineInterface, change: Partial<SessionMemory>): Promise<SessionMemory> {
+  const memory = { ...(await recall($)), ...change }
+  await $.state.set(MEMORY, memory, { lasts: 'transcript' })
+
+  return memory
+}
+
+async function workdir($: EngineInterface): Promise<string> {
+  return mod.cwd || (await $.session.cwd())
 }
 
 type CliResult =
@@ -49,12 +82,13 @@ type CliResult =
   | { kind: 'old' }
   | { kind: 'failed'; detail: string }
 
-async function cli($: EngineInterface, argv: string[]): Promise<CliResult> {
+async function cli($: EngineInterface, argv: string[], stdin?: string): Promise<CliResult> {
   let run
   try {
     run = await $.process.run(['task-journal', ...argv], {
-      cwd: mod.cwd || (await $.session.cwd()),
+      cwd: await workdir($),
       timeoutMs: 30_000,
+      ...(stdin === undefined ? {} : { stdin }),
     })
   } catch (err) {
     const detail = String(err)
@@ -85,7 +119,8 @@ function warnOnce($: EngineInterface, result: CliResult): void {
 // is final for the session; any other failure is retried after a pause.
 async function refresh($: EngineInterface): Promise<void> {
   const session = await $.session.id()
-  const prefer = mod.session === session && mod.pinned !== null ? ['--prefer', mod.pinned] : []
+  const memory = await recall($)
+  const prefer = memory.pinned === null ? [] : ['--prefer', memory.pinned]
   const result = await cli($, ['state', '--session', session, ...prefer])
   const state = result.kind === 'ok' ? parseState(result.stdout) : null
 
@@ -104,10 +139,13 @@ async function refresh($: EngineInterface): Promise<void> {
     return
   }
 
-  if (mod.session !== session) mod.pinned = null
   mod.session = session
   mod.state = state
-  mod.pinned = state.active?.task_id ?? null
+
+  // The pin follows the task the CLI reports: it moves when the agent starts
+  // a task, and is let go once the pinned one is closed.
+  const pinned = state.active?.task_id ?? null
+  if (memory.pinned !== pinned) await remember($, { pinned })
   $.ui.invalidate('ui.render')
 }
 
@@ -125,9 +163,71 @@ async function current($: EngineInterface): Promise<JournalState | null> {
   return mod.state
 }
 
+// A failed call is logged, once for a missing or old CLI; never shown to the user.
+function logFailure($: EngineInterface, what: string, result: CliResult): void {
+  if (result.kind === 'ok') return
+
+  if (result.kind === 'failed') $.ui.log(`task-journal: ${what} failed (${result.detail})`)
+  else warnOnce($, result)
+}
+
+// Asks the small model for a reply, and gives up after PICK_TIMEOUT_MS: the
+// request goes on without a pick rather than wait for the model.
+async function ask($: EngineInterface, prompt: string): Promise<string> {
+  const stop = new AbortController()
+  const timer = $.clock.after(PICK_TIMEOUT_MS, () => stop.abort())
+
+  try {
+    const reply = await $.model.complete({ model: 'haiku', prompt, maxTokens: 50 }, { signal: stop.signal })
+
+    return reply.isAnswered ? reply.text : ''
+  } finally {
+    timer.cancel()
+  }
+}
+
+// The task or line a new session's first request is about, if the CLI lists
+// candidates and the small model names one of them.
+async function pickTask($: EngineInterface, prompt: string, session: string): Promise<Candidate | null> {
+  const cwd = await workdir($)
+
+  let branch: string | null = null
+  try {
+    branch = (await $.vcs.detect({ path: cwd }))?.branch ?? null
+  } catch {
+    // No repository, or none the engine can read: the branch is no sign then.
+  }
+
+  const result = await cli($, ['candidates', '--session', session], JSON.stringify({ prompt, cwd, branch, files: [] }))
+  logFailure($, 'listing the candidate tasks', result)
+  if (result.kind !== 'ok') return null
+
+  const found = parseCandidates(result.stdout)
+  if (found === null || found.candidates.length === 0) return null
+
+  const id = parsePick(await ask($, pickPrompt(prompt, found.candidates)), found.candidates)
+
+  return found.candidates.find(c => c.task_id === id) ?? null
+}
+
+async function briefOf($: EngineInterface, taskId: string): Promise<string | null> {
+  const result = await cli($, ['brief', taskId])
+  logFailure($, 'reading the brief', result)
+
+  const text = result.kind === 'ok' ? result.stdout.trim() : ''
+
+  return text === '' ? null : text
+}
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     mod.cwd = e.cwd
+
+    // A new session gets the brief with its first prompt; a resumed one has
+    // its memory back already (it comes ahead of session.start).
+    const { value } = await $.state.get(MEMORY)
+    if (value === undefined) await remember($, { briefDue: true })
+
     await refresh($)
 
     return next(e)
@@ -137,7 +237,6 @@ export const register: Register = on => {
     mod.hasWarned = false
     mod.state = null
     mod.session = ''
-    mod.pinned = null
     mod.retryAt = 0
 
     return next(e)
@@ -176,6 +275,43 @@ export const register: Register = on => {
     }
   })
 
+  on('prompt.submit', async ($, e, next) => {
+    if (!isOwnPrompt(e.origin?.kind)) return next(e)
+
+    const state = await current($)
+    if (state === null) return next(e)
+
+    const memory = await recall($)
+
+    // Only the first request of a session with no task is matched to one; from
+    // then on the task changes through the capture.
+    let picked: Candidate | null = null
+    if (memory.prompts === 0 && state.active === null && memory.pinned === null) {
+      try {
+        picked = await pickTask($, e.text, await $.session.id())
+      } catch (err) {
+        $.ui.log(`task-journal: choosing the session's task failed (${String(err)})`)
+      }
+    }
+
+    // A picked task becomes the session's; a picked line never does: its brief
+    // goes with this prompt and nothing is pinned.
+    if (picked?.kind === 'task') {
+      await remember($, { pinned: picked.task_id, briefDue: true })
+      await refresh($)
+    }
+
+    // With no task there is nothing to brief, and the brief stays due for the
+    // first task the capture creates.
+    const target = picked?.task_id ?? (memory.briefDue ? ((await recall($)).pinned ?? mod.state?.active?.task_id ?? null) : null)
+    const text = target === null ? null : await briefOf($, target)
+    const isBriefSpent = picked?.kind === 'task' || (picked === null && target !== null)
+
+    await remember($, { prompts: (await recall($)).prompts + 1, ...(isBriefSpent ? { briefDue: false } : {}) })
+
+    return next(text === null ? e : { ...e, context: [...(e.context ?? []), text] })
+  })
+
   on('tool.call', async ($, e, next) => {
     const name = journalTool(String(e.tool))
     if (name === undefined) return next(e)
@@ -188,7 +324,9 @@ export const register: Register = on => {
 
     // A new task, or closing the named one, moves the pin; logging to
     // another task does not.
-    if (name === 'task_create' || (name === 'task_close' && args.task_id === mod.pinned)) mod.pinned = null
+    if (name === 'task_create' || (name === 'task_close' && args.task_id === (await recall($)).pinned)) {
+      await remember($, { pinned: null })
+    }
 
     await refresh($)
 
@@ -198,11 +336,13 @@ export const register: Register = on => {
   on('session.compact', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
 
-    const state = await current($)
-    if (state === null || state.active === null) return next(e)
+    const active = (await current($))?.active ?? null
+    const keep = active === null ? null : compactInstruction(active)
+    const compacted = await next(keep === null ? e : { ...e, instructions: e.instructions ? `${e.instructions}\n\n${keep}` : keep })
 
-    const keep = compactInstruction(state.active)
+    // The summary replaces what the model read, the brief with it: it is due again.
+    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, { briefDue: true })
 
-    return next({ ...e, instructions: e.instructions ? `${e.instructions}\n\n${keep}` : keep })
+    return compacted
   })
 }
