@@ -37,7 +37,8 @@
     ".claude-plugin/",
     "hooks/",
     "skills/",
-    "scripts/"
+    "scripts/",
+    "types/"
   ],
   "scripts": {
     "postinstall": "node scripts/postinstall.mjs"

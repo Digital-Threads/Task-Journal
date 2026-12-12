@@ -1,11 +1,12 @@
-// Task Journal mod (Claude Code 2.1.287+). A thin layer over the
+// Task Journal mod (Claude Code 2.1.346+). A thin layer over the
 // `task-journal` CLI: the Rust core stays the only writer of the journal.
 //
-// - keeps the session's active task in the system prompt, so a compaction
-//   cannot lose it, and asks the compaction summary to keep its id;
-// - names the session id in the system prompt, so the agent passes it on
-//   the journal's writes and each session has its own active task;
-// - shows the task in a band above the prompt.
+// - adds one fixed section to the system prompt: the journal records by
+//   itself, the agent reads it on a question and writes only when asked,
+//   and passes the session id on the journal's writes. The section is the
+//   same for the whole session, so it never costs the prompt cache;
+// - asks the compaction summary to keep the active task's id;
+// - shows the task and its line in a band above the prompt.
 //
 // It never speaks to the user about a write: no toast, no reminder.
 
@@ -36,9 +37,8 @@ const mod = {
   state: null as JournalState | null,
   session: '',
   retryAt: 0,
-  // The task the system prompt names. It changes on task_create, on closing
-  // it, or with the session — never because the agent logged to another
-  // task — so the prompt (and the cache behind it) stays put.
+  // The task the session is on. It changes on task_create, on closing it, or
+  // with the session — never because the agent logged to another task.
   pinned: null as string | null,
 }
 
@@ -75,7 +75,7 @@ function warnOnce($: EngineInterface, result: CliResult): void {
     result.kind === 'missing'
       ? 'task-journal: the `task-journal` CLI is not on PATH, so the journal mod is off. Install it with `cargo install task-journal-cli task-journal-mcp`.'
       : result.kind === 'old'
-        ? 'task-journal: the installed `task-journal` CLI is older than this plugin (0.30+ needed), so the journal mod is off. Update it with `cargo install task-journal-cli task-journal-mcp --force`.'
+        ? 'task-journal: the installed `task-journal` CLI is older than this plugin (0.33+ needed), so the journal mod is off. Update it with `cargo install task-journal-cli task-journal-mcp --force`.'
         : `task-journal: reading the journal failed (${result.detail}); the mod will retry in a minute.`
   $.ui.log(text)
 }
@@ -89,7 +89,9 @@ async function refresh($: EngineInterface): Promise<void> {
   const state = result.kind === 'ok' ? parseState(result.stdout) : null
 
   if (state === null) {
-    warnOnce($, result)
+    // An answer in another schema (the first version of the state) means an
+    // older CLI, so it is warned about like one.
+    warnOnce($, result.kind === 'ok' ? { kind: 'old' } : result)
     mod.state = null
     $.ui.invalidate('ui.render')
     if (result.kind === 'failed') {
@@ -161,13 +163,14 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
 
-    const state = await current($)
-    if (state === null) return composed
+    // The section does not depend on the state; this only brings the band up
+    // to date after a /clear, which gives a new session id with no event.
+    await current($)
 
-    const text = sectionText(state, await $.session.id())
+    const text = sectionText(await $.session.id())
 
     return {
-      sections: [...composed.sections, { id: 'task-journal:active', text, scope: 'session' }],
+      sections: [...composed.sections, { id: 'task-journal:session', text, scope: 'session' }],
     }
   })
 

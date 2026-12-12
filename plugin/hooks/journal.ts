@@ -7,16 +7,18 @@ export type ActiveTask = {
   task_id: string
   title: string
   goal: string | null
+  line: { task_id: string; title: string } | null
   counts: Record<string, number>
   recent: JournalEvent[]
 }
 
 export type JournalState = {
-  active: ActiveTask | null
+  project: string
   open_tasks: number
+  active: ActiveTask | null
 }
 
-export const STATE_SCHEMA = 'tj-state/1'
+export const STATE_SCHEMA = 'tj-state/2'
 
 // `mcp__plugin_task-journal_task-journal__event_add` when the server comes
 // with the plugin, `mcp__task-journal__event_add` when it was wired by hand.
@@ -28,7 +30,7 @@ export function journalTool(tool: string): string | undefined {
   return JOURNAL_TOOL.exec(tool)?.[1]
 }
 
-/** The `task-journal state --json` output, or null when it is not one. */
+/** The `task-journal state` output, or null when it is not this schema (an older CLI's too). */
 export function parseState(stdout: string): JournalState | null {
   let raw: unknown
   try {
@@ -41,10 +43,11 @@ export function parseState(stdout: string): JournalState | null {
   const v = raw as Record<string, unknown>
   if (v.schema !== STATE_SCHEMA) return null
 
+  const project = typeof v.project === 'string' ? v.project : ''
   const open = typeof v.open_tasks === 'number' ? v.open_tasks : 0
   const a = v.active as Record<string, unknown> | null | undefined
   if (a === null || a === undefined || typeof a.task_id !== 'string') {
-    return { active: null, open_tasks: open }
+    return { project, active: null, open_tasks: open }
   }
 
   const recent = Array.isArray(a.recent)
@@ -54,11 +57,17 @@ export function parseState(stdout: string): JournalState | null {
       )
     : []
 
+  const l = a.line as Record<string, unknown> | null | undefined
+  const line =
+    typeof l?.task_id === 'string' ? { task_id: l.task_id, title: typeof l.title === 'string' ? l.title : l.task_id } : null
+
   return {
+    project,
     active: {
       task_id: a.task_id,
       title: typeof a.title === 'string' ? a.title : a.task_id,
       goal: typeof a.goal === 'string' && a.goal.trim() !== '' ? a.goal : null,
+      line,
       counts: (a.counts as Record<string, number>) ?? {},
       recent,
     },
@@ -66,41 +75,30 @@ export function parseState(stdout: string): JournalState | null {
   }
 }
 
-// The band above the prompt: the session's task, or nothing while it has none.
+// The band above the prompt: the session's task and the line it belongs to,
+// or nothing while the session has no task.
 export function statusText(state: JournalState): string | null {
   const a = state.active
   if (a === null) return null
 
-  const n = (k: string) => a.counts[k] ?? 0
+  const line = a.line === null ? '' : ` · ↳ ${a.line.title}`
 
-  return `📓 ${a.task_id} · ${n('decision')} decisions · ${n('rejection')} rejected · ${n('evidence')} evidence`
+  return `📓 ${a.task_id} · ${a.title}${line}`
 }
 
 /**
  * The system-prompt section. It sits before the conversation, so every
- * change re-sends the whole conversation uncached: it names only what
- * changes rarely (the task, its title and goal, the session id), never
- * counts or times.
+ * change re-sends the whole conversation uncached: it is the same text for
+ * the whole session and never names the task, which is shown in the band.
  *
  * The agent passes the session id itself: auto mode refuses a call a hook
  * changed after the check, and the MCP server's own id goes stale on /clear.
  */
-export function sectionText(state: JournalState, session: string): string {
-  const pass = `Pass session_id="${session}" to task_create, event_add and task_close.`
-  const a = state.active
-  if (a === null) {
-    return [
-      'Task Journal: no journal task is open in this session.',
-      'When real work starts, resume one with task_search(status="open") or open one with task_create(goal=...).',
-      pass,
-    ].join('\n')
-  }
-
+export function sectionText(session: string): string {
   return [
-    `Task Journal: the active task in this session is ${a.task_id} — "${a.title}".`,
-    `Goal: ${a.goal ?? 'not set yet — pass it when you next call task_create, or ask the user.'}`,
-    `Record each decision, rejection, finding and test result with event_add(task_id="${a.task_id}") the moment it happens; close it with task_close when the work is done.`,
-    pass,
+    "Task Journal records this project's decisions by itself: do not write to it while you work.",
+    'When the user asks why something is the way it is, where a decision came from, or what happened before, read it with task_pack or task_search.',
+    `Write only when the user asks you to. Pass session_id="${session}" to task_create, event_add and task_close.`,
   ].join('\n')
 }
 

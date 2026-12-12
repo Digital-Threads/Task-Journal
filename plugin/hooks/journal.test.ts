@@ -7,16 +7,20 @@ import {
   sectionText,
   statusText,
   WRITE_TOOLS,
+  type ActiveTask,
   type JournalState,
 } from './journal'
 
 const ACTIVE = JSON.stringify({
-  schema: 'tj-state/1',
+  schema: 'tj-state/2',
+  project: 'shop',
+  session_id: 'sess-1',
   open_tasks: 2,
   active: {
     task_id: 'tj-abc',
     title: 'Fix refresh',
     goal: 'Stop dropping the token',
+    line: { task_id: 'tj-line', title: 'Template factory' },
     counts: { decision: 3, rejection: 1, evidence: 0 },
     recent: [{ type: 'decision', text: 'Use <= on expiry' }],
   },
@@ -28,11 +32,21 @@ describe('parseState', () => {
     expect(s?.active?.task_id).toBe('tj-abc')
     expect(s?.active?.recent.length).toBe(1)
     expect(s?.open_tasks).toBe(2)
+    expect(s?.project).toBe('shop')
+  })
+
+  test('reads the line of the task', () => {
+    expect(parseState(ACTIVE)?.active?.line).toEqual({ task_id: 'tj-line', title: 'Template factory' })
+  })
+
+  test('a task outside any line has none', () => {
+    const s = parseState(JSON.stringify({ schema: 'tj-state/2', open_tasks: 1, active: { task_id: 'tj-x', line: null } }))
+    expect(s?.active?.line).toBe(null)
   })
 
   test('no active task is a state, not a failure', () => {
-    const s = parseState(JSON.stringify({ schema: 'tj-state/1', open_tasks: 0, active: null }))
-    expect(s).toEqual({ active: null, open_tasks: 0 })
+    const s = parseState(JSON.stringify({ schema: 'tj-state/2', project: 'shop', open_tasks: 0, active: null }))
+    expect(s).toEqual({ project: 'shop', active: null, open_tasks: 0 })
   })
 
   test('rejects garbage and other schemas', () => {
@@ -40,8 +54,12 @@ describe('parseState', () => {
     expect(parseState(JSON.stringify({ schema: 'tj-state/9', active: null }))).toBe(null)
   })
 
+  test('refuses the first version of the state', () => {
+    expect(parseState(JSON.stringify({ schema: 'tj-state/1', open_tasks: 1, active: null }))).toBe(null)
+  })
+
   test('an empty goal reads as not set', () => {
-    const s = parseState(JSON.stringify({ schema: 'tj-state/1', open_tasks: 1, active: { task_id: 'tj-x', goal: ' ' } }))
+    const s = parseState(JSON.stringify({ schema: 'tj-state/2', open_tasks: 1, active: { task_id: 'tj-x', goal: ' ' } }))
     expect(s?.active?.goal).toBe(null)
     expect(s?.active?.title).toBe('tj-x')
   })
@@ -49,32 +67,34 @@ describe('parseState', () => {
 
 describe('texts', () => {
   const s = parseState(ACTIVE) as JournalState
-  const none: JournalState = { active: null, open_tasks: 3 }
+  const none: JournalState = { project: 'shop', active: null, open_tasks: 3 }
 
-  test('status line names the task and its counts', () => {
-    expect(statusText(s)).toBe('📓 tj-abc · 3 decisions · 1 rejected · 0 evidence')
+  test('status line names the task and its line', () => {
+    expect(statusText(s)).toBe('📓 tj-abc · Fix refresh · ↳ Template factory')
+  })
+
+  test('a task outside a line has no arrow', () => {
+    const solo = { ...s, active: { ...(s.active as ActiveTask), line: null } }
+    expect(statusText(solo)).toBe('📓 tj-abc · Fix refresh')
   })
 
   test('no task in the session, no status line', () => {
     expect(statusText(none)).toBe(null)
-    expect(statusText({ active: null, open_tasks: 0 })).toBe(null)
+    expect(statusText({ project: '', active: null, open_tasks: 0 })).toBe(null)
   })
 
-  test('the prompt section holds nothing that changes per entry', () => {
-    const text = sectionText(s, 'sess-1')
-    expect(text).toContain('tj-abc')
-    expect(text).toContain('Stop dropping the token')
-    expect(text).not.toContain('3 decisions')
-    expect(text).not.toContain('Use <= on expiry')
-  })
-
-  test('the prompt section names the session id, with a task or without one', () => {
-    expect(sectionText(s, 'sess-1')).toContain('session_id="sess-1"')
-    expect(sectionText(none, 'sess-1')).toContain('session_id="sess-1"')
+  test('the prompt section is the fixed text with the session id', () => {
+    expect(sectionText('sess-1')).toBe(
+      [
+        "Task Journal records this project's decisions by itself: do not write to it while you work.",
+        'When the user asks why something is the way it is, where a decision came from, or what happened before, read it with task_pack or task_search.',
+        'Write only when the user asks you to. Pass session_id="sess-1" to task_create, event_add and task_close.',
+      ].join('\n'),
+    )
   })
 
   test('the compaction instruction keeps the task id', () => {
-    expect(compactInstruction(s.active as NonNullable<JournalState['active']>)).toContain('tj-abc')
+    expect(compactInstruction(s.active as ActiveTask)).toContain('tj-abc')
   })
 })
 
@@ -84,18 +104,18 @@ describe('WRITE_TOOLS', () => {
   })
 })
 
-describe('an older CLI', () => {
-  test('state that still carries modules parses, and the band does not show them', () => {
+describe('a newer CLI', () => {
+  test('fields the mod does not know are ignored', () => {
     const s = parseState(
       JSON.stringify({
-        schema: 'tj-state/1',
+        schema: 'tj-state/2',
         open_tasks: 1,
-        active: { task_id: 'tj-a', title: 'T', goal: null, counts: {}, recent: [], modules: ['Stars'] },
+        active: { task_id: 'tj-a', title: 'T', goal: null, line: null, counts: {}, recent: [], modules: ['Stars'] },
         archive: [],
       }),
     ) as JournalState
 
-    expect(statusText(s)).toBe('📓 tj-a · 0 decisions · 0 rejected · 0 evidence')
+    expect(statusText(s)).toBe('📓 tj-a · T')
   })
 })
 

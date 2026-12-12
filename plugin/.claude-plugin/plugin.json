@@ -18,5 +18,17 @@
       "command": "task-journal-mcp"
     }
   },
-  "skills": "./skills/"
+  "skills": "./skills/",
+  "engines": {
+    "claude-code": ">=2.1.346"
+  },
+  "userConfig": {
+    "capture": {
+      "type": "boolean",
+      "title": "Capture decisions",
+      "description": "Let the mod write the decisions, rejections and findings of the session into the journal by itself.",
+      "default": true
+    }
+  },
+  "types": "./types/index.d.ts"
 }
