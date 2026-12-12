@@ -19,9 +19,9 @@ const TASK = {
 // The engine beneath the mod: `task-journal state` answers what `stdout`
 // returns now, another plugin's band sits under the mod's line, and the
 // lines the mod logs are kept in `logged`.
-function session(on: On, stdout: () => string, logged: string[] = []) {
+function session(on: On, stdout: () => string, logged: string[] = [], id: () => string = () => 'session-1') {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
-  on('session.id', () => ({ value: 'session-1' }))
+  on('session.id', () => ({ value: id() }))
   on('process.run', () => ({ value: ran(stdout()) }))
   on('ui.log', (_$, e, next) => {
     logged.push(e.text)
@@ -131,5 +131,21 @@ describe('an older CLI', () => {
     expect(await band($)).toBe('other band')
     expect(logged.filter((l) => l.includes('older'))).toHaveLength(1)
     expect(logged[0]).toContain('cargo install task-journal-cli task-journal-mcp --force')
+  })
+
+  test('a /clear is a new session: the old CLI is logged once more', async ($, on) => {
+    const logged: string[] = []
+    let id = 'session-1'
+    session(on, () => state(TASK, 'tj-state/1'), logged, () => id)
+    on('prompt.compose', () => ({ sections: [] }))
+    on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+    await $.session.start(START)
+    expect(logged.filter((l) => l.includes('older'))).toHaveLength(1)
+
+    await $.session.end({ reason: 'clear', sessionId: id } as never)
+    id = 'session-2'
+    await sectionOf($)
+
+    expect(logged.filter((l) => l.includes('older'))).toHaveLength(2)
   })
 })

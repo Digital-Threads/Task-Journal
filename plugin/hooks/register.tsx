@@ -27,7 +27,8 @@ import {
 const RETRY_AFTER_MS = 60_000
 
 // What the mod knows about the session it runs in. A module variable: it
-// lives as long as the process, which is as long as the session.
+// lives as long as the process, which can outlast the session (a /clear
+// ends it with session.end and goes on), so session.end resets it.
 const mod = {
   hasWarned: false,
   // The directory the session started in. The journal's MCP server keeps
@@ -133,6 +134,7 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    mod.hasWarned = false
     mod.state = null
     mod.session = ''
     mod.pinned = null
