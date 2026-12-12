@@ -20,7 +20,16 @@ use std::path::{Path, PathBuf};
 ///
 /// Falls back to `start` if no marker is found, preserving prior
 /// behaviour for non-git scratch directories.
+///
+/// A linked git worktree maps onto its main checkout, so every worktree of
+/// one repository shares one journal. When the main checkout cannot be found
+/// (its folder was moved or deleted), the worktree keeps its own root.
 pub fn project_root(start: &Path) -> PathBuf {
+    main_checkout(start).unwrap_or_else(|| nearest_root(start))
+}
+
+/// The plain upward walk behind `project_root`, with no worktree mapping.
+fn nearest_root(start: &Path) -> PathBuf {
     let mut cur = start;
     loop {
         let git = cur.join(".git");
@@ -42,7 +51,7 @@ pub fn project_root(start: &Path) -> PathBuf {
 /// gitdir has no `commondir`.
 pub fn main_checkout(dir: &Path) -> Option<PathBuf> {
     let dir = dunce::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let root = project_root(&dir);
+    let root = nearest_root(&dir);
     // A plain file only: a symlinked `.git` could borrow another worktree.
     let dot_git = root.join(".git");
     if !std::fs::symlink_metadata(&dot_git)
@@ -90,14 +99,17 @@ pub fn from_path(p: impl AsRef<Path>) -> anyhow::Result<String> {
         }
         Err(e) => return Err(e).with_context(|| format!("canonicalize {p:?}")),
     };
-    let root = project_root(&canonical);
+    Ok(hash_of(&project_root(&canonical)))
+}
+
+fn hash_of(root: &Path) -> String {
     let bytes = root.as_os_str().as_encoded_bytes();
     let mut h = Sha256::new();
     h.update(bytes);
     let digest = h.finalize();
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     debug_assert_eq!(hex.len(), 16);
-    Ok(hex)
+    hex
 }
 
 #[cfg(test)]
@@ -178,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_finds_the_main_checkout_as_its_main_checkout() {
+    fn main_checkout_maps_a_worktree_to_its_main_repo() {
         let d = tempfile::TempDir::new().unwrap();
         let main = d.path().join("repo");
         let git = |args: &[&str]| {
@@ -211,6 +223,79 @@ mod tests {
         let main_root = dunce::canonicalize(&main).unwrap();
         assert_eq!(main_checkout(&wt.join("deep/dir")), Some(main_root));
         assert_eq!(main_checkout(&main.join("src")), None);
+    }
+
+    /// Run `git` in `dir`; the committer identity is test data, passed per call.
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} in {dir:?}");
+    }
+
+    /// A main checkout `repo` with one commit and a linked worktree `wt` beside it.
+    fn repo_with_worktree(base: &Path) -> (PathBuf, PathBuf) {
+        let main = base.join("repo");
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q"]);
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let wt = base.join("wt");
+        git_in(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        (main, wt)
+    }
+
+    #[test]
+    fn linked_worktree_hashes_like_its_main_checkout() {
+        let d = TempDir::new().unwrap();
+        let (main, wt) = repo_with_worktree(d.path());
+        std::fs::create_dir_all(wt.join("deep/dir")).unwrap();
+
+        let main_hash = from_path(&main).unwrap();
+        assert_eq!(from_path(&wt).unwrap(), main_hash);
+        assert_eq!(from_path(wt.join("deep/dir")).unwrap(), main_hash);
+    }
+
+    #[test]
+    fn worktree_with_missing_main_checkout_keeps_its_own_hash() {
+        let d = TempDir::new().unwrap();
+        let (main, wt) = repo_with_worktree(d.path());
+        std::fs::rename(&main, d.path().join("repo-moved")).unwrap();
+
+        let own_root = dunce::canonicalize(&wt).unwrap();
+        assert_eq!(from_path(&wt).unwrap(), hash_of(&own_root));
+    }
+
+    #[test]
+    fn nested_repo_is_its_own_project() {
+        let d = TempDir::new().unwrap();
+        let outer = d.path().join("outer");
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        git_in(&outer, &["init", "-q"]);
+        git_in(&inner, &["init", "-q"]);
+
+        assert_ne!(from_path(&outer).unwrap(), from_path(&inner).unwrap());
+    }
+
+    #[test]
+    fn task_journal_marker_still_splits() {
+        let d = TempDir::new().unwrap();
+        let (main, wt) = repo_with_worktree(d.path());
+        let sub = wt.join("sub");
+        std::fs::create_dir_all(sub.join(".task-journal")).unwrap();
+
+        let sub_hash = from_path(&sub).unwrap();
+        assert_ne!(sub_hash, from_path(&main).unwrap());
+        assert_eq!(
+            sub_hash,
+            hash_of(&dunce::canonicalize(&sub).unwrap()),
+            "a marked subdirectory keeps its own journal even inside a worktree"
+        );
     }
 
     #[test]
