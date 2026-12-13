@@ -93,6 +93,8 @@ pub fn write(meta: &mut serde_json::Value, p: &Passport) {
         fields.insert("source".into(), serde_json::json!(source));
     }
     if let Some(quote) = &p.quote {
+        // Masked before the cut: a secret cut in two no longer matches.
+        let quote = crate::redact::text(quote);
         let mut kept = quote.chars().take(QUOTE_CHARS).collect::<String>();
         if quote.chars().count() > QUOTE_CHARS {
             kept.push('…');
@@ -379,6 +381,19 @@ mod tests {
             ..Passport::default()
         };
         assert!(check(EventType::Finding, &finding, false).is_err());
+    }
+
+    #[test]
+    fn a_quote_is_masked_before_it_is_cut() {
+        let quote = format!(
+            "{} ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "x".repeat(280)
+        );
+        let mut meta = serde_json::json!({});
+        write(&mut meta, &by_user_with(&quote));
+
+        let kept = meta["quote"].as_str().unwrap();
+        assert!(!kept.contains("ghp_"), "{kept}");
     }
 
     #[test]

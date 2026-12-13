@@ -10,20 +10,32 @@ use std::sync::LazyLock;
 /// What a secret is replaced with.
 pub const MASK: &str = "[redacted]";
 
-/// Each pattern with its replacement: a whole token is masked; where a
-/// name or a URL's user is matched around the secret, groups 1 and 2 keep
-/// what comes before and after it.
-static PATTERNS: LazyLock<Vec<(Regex, String)>> = LazyLock::new(|| {
-    let whole = |p: &str| (Regex::new(p).expect("secret pattern"), MASK.to_string());
-    let kept = |p: &str| {
-        (
-            Regex::new(p).expect("secret pattern"),
-            format!("${{1}}{MASK}${{2}}"),
-        )
-    };
+/// How a rule masks what it matches.
+enum Rule {
+    /// The whole match is a secret.
+    Whole(Regex),
+    /// Groups 1 and 2 stay around the secret between them.
+    Around(Regex),
+    /// Group 1 names a secret and is kept; its value (group 2 in double
+    /// quotes, 3 in single quotes, 4 bare) is masked when it looks like one.
+    Named(Regex),
+}
+
+/// A name that holds a secret: `password`, `DB_PASSWORD`, `SECRET_KEY_BASE`,
+/// `apiKey`, `access_token` and the like.
+const NAME: &str = r"[A-Za-z0-9_]*(?:password|passwd|passphrase|secret|token|api[_\-]?key|apikey|private[_\-]?key|access[_\-]?key)[A-Za-z0-9_]*";
+const FLAG: &str = r"[A-Za-z0-9_\-]*(?:password|passwd|passphrase|secret|token|api[_\-]?key|apikey|private[_\-]?key|access[_\-]?key)[A-Za-z0-9_\-]*";
+const VALUE: &str = r#"(?:"([^"\n]+)"|'([^'\n]+)'|([^\s"'`,;<>(){}\[\]]+))"#;
+
+static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
+    let re = |p: &str| Regex::new(p).expect("secret pattern");
+    let whole = |p: &str| Rule::Whole(re(p));
 
     vec![
-        whole(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+        // A private key, also one cut before its END line.
+        whole(
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[A-Za-z0-9+/=\r\n]*)",
+        ),
         whole(r"\bAKIA[0-9A-Z]{16}\b"),
         whole(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
         whole(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
@@ -34,19 +46,52 @@ static PATTERNS: LazyLock<Vec<(Regex, String)>> = LazyLock::new(|| {
         whole(r"\bAIza[0-9A-Za-z_\-]{30,}"),
         whole(r"\bnpm_[A-Za-z0-9]{36,}\b"),
         whole(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"),
-        kept(r"(?i)\b(bearer\s+)[A-Za-z0-9_\-.=~+/]{20,}()"),
-        kept(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)"),
-        kept(
-            r#"(?i)\b([A-Za-z0-9_]*(?:password|passwd|secret|token|api[_\-]?key|apikey|private[_\-]?key)\s*[:=]\s*["']?)[A-Za-z0-9_\-.+/=!@#$%^&*~]{8,}()"#,
-        ),
+        Rule::Around(re(r"(?i)\b(bearer\s+)[A-Za-z0-9_\-.=~+/]{20,}()")),
+        Rule::Around(re(r"(?i)\b(authorization:\s*basic\s+)[A-Za-z0-9+/=]{8,}()")),
+        // The password of a URL, with or without a user before it.
+        Rule::Around(re(r"\b([a-zA-Z][a-zA-Z0-9+.\-]*://[^\s:/@]*:)[^\s@/]+(@)")),
+        Rule::Named(re(&format!(r#"(?i)\b({NAME}["']?\s*[:=]\s*){VALUE}"#))),
+        Rule::Named(re(&format!(r"(?i)(--{FLAG}(?:\s+|=)){VALUE}"))),
     ]
 });
+
+/// Whether a value after a secret's name is one: at least 8 characters, and
+/// not a plain word, identifier, dotted path, number, URL or file path, which
+/// code names a secret with far more often than it holds one.
+fn looks_secret(value: &str) -> bool {
+    let plain = value
+        .chars()
+        .all(|c| c.is_alphabetic() || matches!(c, '_' | '.' | '-' | '$'))
+        || value.chars().all(|c| c.is_ascii_digit())
+        || ["http://", "https://", "/", "~/", "./"]
+            .iter()
+            .any(|p| value.starts_with(p));
+
+    value.chars().count() >= 8 && !plain
+}
 
 /// `s` with every secret it holds replaced by [`MASK`].
 pub fn text(s: &str) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(s);
-    for (pattern, with) in PATTERNS.iter() {
-        if let Cow::Owned(masked) = pattern.replace_all(&out, with.as_str()) {
+    for rule in RULES.iter() {
+        let masked = match rule {
+            Rule::Whole(re) => re.replace_all(&out, MASK),
+            Rule::Around(re) => re.replace_all(&out, format!("${{1}}{MASK}${{2}}").as_str()),
+            Rule::Named(re) => re.replace_all(&out, |caps: &regex::Captures<'_>| {
+                let (quote, value) = match (caps.get(2), caps.get(3), caps.get(4)) {
+                    (Some(v), _, _) => ("\"", v.as_str()),
+                    (_, Some(v), _) => ("'", v.as_str()),
+                    (_, _, Some(v)) => ("", v.as_str()),
+                    _ => return caps[0].to_string(),
+                };
+                if looks_secret(value) {
+                    format!("{}{quote}{MASK}{quote}", &caps[1])
+                } else {
+                    caps[0].to_string()
+                }
+            }),
+        };
+        if let Cow::Owned(masked) = masked {
             out = Cow::Owned(masked);
         }
     }
@@ -70,15 +115,19 @@ pub fn for_export(e: &mut Event, home: Option<&str>) {
     });
 }
 
-/// `e` with `f` applied to every string in it. An event always serializes;
-/// should the result not read back, `e` is kept as it is.
+/// `e` with `f` applied to every string in it.
 fn map_strings(e: &Event, f: impl Fn(&str) -> String) -> Event {
+    // Should the event not go through JSON, its text is masked at least.
+    let text_only = || Event {
+        text: f(&e.text),
+        ..e.clone()
+    };
     let Ok(mut value) = serde_json::to_value(e) else {
-        return e.clone();
+        return text_only();
     };
     walk(&mut value, &f);
 
-    serde_json::from_value(value).unwrap_or_else(|_| e.clone())
+    serde_json::from_value(value).unwrap_or_else(|_| text_only())
 }
 
 fn walk(value: &mut serde_json::Value, f: &impl Fn(&str) -> String) {
@@ -90,21 +139,26 @@ fn walk(value: &mut serde_json::Value, f: &impl Fn(&str) -> String) {
     }
 }
 
-/// `s` with `home` written as `~` where it is a whole path: followed by a
-/// separator or by nothing that could go on its last folder's name.
+/// `s` with `home` written as `~` where it starts a path: nothing that
+/// could belong to a path comes before it, and nothing that could go on its
+/// last folder's name comes after. A home of `/` alone is left as it is.
 fn tilde(s: &str, home: &str) -> String {
-    let goes_on = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let home = home.trim_end_matches(['/', '\\']);
+    if home.is_empty() {
+        return s.to_string();
+    }
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
 
     while let Some(at) = rest.find(home) {
+        let before = rest[..at].chars().last().or_else(|| out.chars().last());
         let after = &rest[at + home.len()..];
+        let starts = before.is_none_or(|c| !(name(c) || c == '/' || c == '\\'));
+        let ends = !after.chars().next().is_some_and(name);
+
         out.push_str(&rest[..at]);
-        if after.chars().next().is_some_and(goes_on) {
-            out.push_str(home);
-        } else {
-            out.push('~');
-        }
+        out.push_str(if starts && ends { "~" } else { home });
         rest = after;
     }
     out.push_str(rest);
@@ -177,6 +231,69 @@ mod tests {
     }
 
     #[test]
+    fn secrets_in_common_shapes_are_redacted() {
+        let cases = [
+            (
+                r#"{"password": "hunter2hunter2"}"#,
+                format!(r#"{{"password": "{MASK}"}}"#),
+            ),
+            ("SECRET_KEY=Zx9fQ2mPq7", format!("SECRET_KEY={MASK}")),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG",
+                format!("AWS_SECRET_ACCESS_KEY={MASK}"),
+            ),
+            (
+                "SECRET_KEY_BASE: 9f8e7d6c5b4a3f2e",
+                format!("SECRET_KEY_BASE: {MASK}"),
+            ),
+            (
+                "redis://:s3cretPass@cache:6379",
+                format!("redis://:{MASK}@cache:6379"),
+            ),
+            (
+                "mysql --password hunter2hunter2 -u app",
+                format!("mysql --password {MASK} -u app"),
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+                format!("Authorization: Basic {MASK}"),
+            ),
+            ("DB_PASSWORD=ab:cd3fgh9", format!("DB_PASSWORD={MASK}")),
+            ("token: 'p4ss-w0rd-99'", format!("token: '{MASK}'")),
+        ];
+        for (input, masked) in cases {
+            assert_eq!(text(input), masked, "{input}");
+        }
+    }
+
+    #[test]
+    fn code_that_names_a_secret_is_left_alone() {
+        let code = [
+            r#"token="undefined""#,
+            r#"token: "session.vacancy""#,
+            r#"token:"stage.id""#,
+            r#"paytoken = "incoming""#,
+            r#"proxyAuthToken = "settings""#,
+            "privateKey='secret_key'",
+            "csrf_token: required",
+            "Password: optional",
+            "accessToken: Optional<String>",
+            "secret: process.env.SESSION_SECRET",
+            "max_tokens: 100000000",
+            "Basic understanding of the flow",
+        ];
+        for s in code {
+            assert_eq!(text(s), s);
+        }
+    }
+
+    #[test]
+    fn a_private_key_cut_before_its_end_is_redacted() {
+        let cut = "key:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA\nBG5vbmUA";
+        assert_eq!(text(cut), format!("key:\n{MASK}"));
+    }
+
+    #[test]
     fn a_pem_private_key_is_redacted() {
         let key = "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nIBAAK\n-----END RSA PRIVATE KEY-----\nafter";
         assert_eq!(text(key), format!("before\n{MASK}\nafter"));
@@ -220,6 +337,17 @@ mod tests {
         assert_eq!(e.text, format!("see ~/www/p/src/a.rs and {MASK}"));
         assert_eq!(e.refs.files, ["~/www/p/src/a.rs"]);
         assert_eq!(e.meta["source"]["transcript"], "~/.claude/x.jsonl");
+    }
+
+    #[test]
+    fn a_home_dir_is_replaced_only_where_a_path_starts() {
+        let mut e = sample("/srv/backup/home/user/x and \"/home/user/y\"");
+        for_export(&mut e, Some("/home/user/"));
+        assert_eq!(e.text, "/srv/backup/home/user/x and \"~/y\"");
+
+        let mut root = sample("/etc/hosts and /");
+        for_export(&mut root, Some("/"));
+        assert_eq!(root.text, "/etc/hosts and /");
     }
 
     #[test]

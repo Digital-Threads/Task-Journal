@@ -440,7 +440,10 @@ describe('tails', () => {
 describe('a reply with no capture', () => {
   test('its failure quotes the reply\'s start on one line', () => {
     expect(noCapture('the capture', 'I cannot\n  say.')).toBe('the capture failed (the reply held no capture JSON): "I cannot say."')
-    expect(noCapture('the capture', 'x'.repeat(300))).toBe(`the capture failed (the reply held no capture JSON): "${'x'.repeat(199)}…"`)
+    // A long reply is cut at a space, so no half of a word (a token, say) is left.
+    const words = `${'word '.repeat(39)}ghp_${'a'.repeat(36)} end`
+    expect(noCapture('the capture', words)).toBe(`the capture failed (the reply held no capture JSON): "${'word '.repeat(39).trim()}…"`)
+    expect(noCapture('the capture', 'x'.repeat(300))).toBe('the capture failed (the reply held no capture JSON): "…"')
     expect(noCapture('the tail capture', '  ')).toBe('the tail capture failed (the reply was empty)')
   })
 })

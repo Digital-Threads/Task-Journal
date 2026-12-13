@@ -105,7 +105,10 @@ export function noCapture(what: string, reply: string): string {
   const text = reply.replace(/\s+/g, ' ').trim()
   if (text === '') return `${what} failed (the reply was empty)`
 
-  const start = text.length > REPLY_CHARS ? `${text.slice(0, REPLY_CHARS - 1)}…` : text
+  // A long reply is cut at its last space before the limit: a word cut in
+  // half could be a token too short to be recognised and masked.
+  const cut = text.slice(0, REPLY_CHARS - 1)
+  const start = text.length > REPLY_CHARS ? `${cut.slice(0, Math.max(cut.lastIndexOf(' '), 0)).trimEnd()}…` : text
 
   return `${what} failed (the reply held no capture JSON): "${start}"`
 }
