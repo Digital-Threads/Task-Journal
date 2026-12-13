@@ -77,20 +77,19 @@ static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Whether a part of a name, split at `_` and where a lowercase letter meets
-/// an uppercase one, is a secret's word: `SESSION_SECRET`, `accessToken`,
-/// not `SESSION_TOKENIZER`.
+/// an uppercase one, is a secret's word (`key` only after `api`, `private`,
+/// `access` or `secret`): `SESSION_SECRET`, `accessToken`, `AWS_ACCESS_KEY`,
+/// not `SESSION_TOKENIZER` or `purple_monkey_key`.
 fn names_a_secret(name: &str) -> bool {
-    const WORDS: [&str; 9] = [
+    const WORDS: [&str; 6] = [
         "password",
         "passwd",
         "passphrase",
         "secret",
-        "secrets",
         "token",
-        "tokens",
-        "key",
         "apikey",
     ];
+    const BEFORE_KEY: [&str; 4] = ["api", "private", "access", "secret"];
     let mut parts = vec![String::new()];
     let mut prev = '_';
     for c in name.chars() {
@@ -106,7 +105,10 @@ fn names_a_secret(name: &str) -> bool {
         prev = c;
     }
 
-    parts.iter().any(|p| WORDS.contains(&p.as_str()))
+    parts.iter().enumerate().any(|(i, p)| {
+        WORDS.contains(&p.as_str())
+            || (p == "key" && i > 0 && BEFORE_KEY.contains(&parts[i - 1].as_str()))
+    })
 }
 
 /// Whether a value after a secret's name is plain, and stays. A secret written
@@ -363,6 +365,8 @@ mod tests {
             ("secret=Hello.World", format!("secret={MASK}")),
             ("secret: TOKEN_8F3K2_9X7Q", format!("secret: {MASK}")),
             ("token: SUPER_TOKENIZED_PASS", format!("token: {MASK}")),
+            ("password: purple_monkey_key", format!("password: {MASK}")),
+            ("secret: MONKEY_SECRETS", format!("secret: {MASK}")),
             // A URL kept for its name still loses the secret in it.
             (
                 "token_url=https://auth.example.com/cb?token=abc123def456",
@@ -400,6 +404,7 @@ mod tests {
             r#"password: "${DB_PASSWORD}""#,
             "token: accessToken",
             "secret: SESSION_SECRET",
+            "api_key: AWS_ACCESS_KEY",
             "Basic understanding of the flow",
         ];
         for s in code {
