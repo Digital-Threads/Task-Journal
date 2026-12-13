@@ -45,7 +45,7 @@ impl JsonlWriter {
     }
 
     pub fn append(&mut self, event: &Event) -> anyhow::Result<()> {
-        let mut line = serde_json::to_string(event).context("serialize event")?;
+        let mut line = line_of(event)?;
         line.push('\n');
         let mut guard = self.lock.write().context("acquire exclusive file lock")?;
 
@@ -73,7 +73,7 @@ impl JsonlWriter {
         }
         let mut block = String::new();
         for event in events {
-            block.push_str(&serde_json::to_string(event).context("serialize event")?);
+            block.push_str(&line_of(event)?);
             block.push('\n');
         }
         let mut guard = self.lock.write().context("acquire exclusive file lock")?;
@@ -101,7 +101,7 @@ impl JsonlWriter {
     ) -> anyhow::Result<bool> {
         const TAIL: u64 = 16 * 1024;
 
-        let mut line = serde_json::to_string(event).context("serialize event")?;
+        let mut line = line_of(event)?;
         line.push('\n');
         let mut guard = self.lock.write().context("acquire exclusive file lock")?;
 
@@ -158,6 +158,12 @@ fn ends_without_newline(file: &mut File) -> std::io::Result<bool> {
     Ok(last[0] != b'\n')
 }
 
+/// The log line of `event`, its secrets masked: every write goes through
+/// here, so nothing reaches the journal unmasked (see [`crate::redact`]).
+fn line_of(event: &Event) -> anyhow::Result<String> {
+    serde_json::to_string(&crate::redact::event(event)).context("serialize event")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +178,25 @@ mod tests {
             Source::Cli,
             text.into(),
         )
+    }
+
+    #[test]
+    fn every_way_of_writing_masks_secrets() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let key = "AKIAIOSFODNN7EXAMPLE";
+
+        let mut w = JsonlWriter::open(&path).unwrap();
+        w.append(&sample_event(&format!("one {key}"))).unwrap();
+        w.append_all(&[sample_event(&format!("two {key}"))])
+            .unwrap();
+        w.append_unless(&sample_event(&format!("three {key}")), |_| false)
+            .unwrap();
+        drop(w);
+
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(!body.contains(key), "{body}");
+        assert_eq!(body.matches(crate::redact::MASK).count(), 3, "{body}");
     }
 
     #[test]

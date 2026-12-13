@@ -1293,7 +1293,8 @@ fn real_main() -> Result<()> {
                 written: 0,
                 tasks: Vec::new(),
                 dropped: Vec::new(),
-                failed,
+                // The reason can quote the model's reply, and so the conversation.
+                failed: failed.map(|why| tj_core::redact::text(&why).into_owned()),
             };
 
             // A failure the mod reports: noted, and nothing else happens.
@@ -1527,7 +1528,13 @@ fn real_main() -> Result<()> {
                 anyhow::bail!("no events file at {events_path:?}");
             }
 
-            let all_events = read_events_lenient(&events_path, "export")?;
+            // An export leaves the machine: secrets that older versions
+            // let into the journal are masked, and the home dir reads `~`.
+            let mut all_events = read_events_lenient(&events_path, "export")?;
+            let home = std::env::home_dir().map(|h| h.display().to_string());
+            for event in &mut all_events {
+                tj_core::redact::for_export(event, home.as_deref());
+            }
 
             // Filter to specific task if requested.
             let events: Vec<&tj_core::event::Event> = if let Some(ref tid) = task {

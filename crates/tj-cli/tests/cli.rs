@@ -4033,3 +4033,70 @@ fn archive_refuses_a_local_like_dir() {
     assert!(data.path().join("bin/tool").is_file());
     assert!(data.path().join("state/nvim/shada/main.shada").is_file());
 }
+
+#[test]
+fn export_masks_secrets_of_old_entries_and_hides_the_home_dir() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task_id = tj_out(xdg.path(), proj.path(), &["create", "Export masking"]);
+
+    // An entry written before the journal masked secrets: straight into the log.
+    let mut old = tj_core::event::Event::new(
+        task_id.clone(),
+        tj_core::event::EventType::Finding,
+        tj_core::event::Author::Agent,
+        tj_core::event::Source::Cli,
+        "the key AKIAIOSFODNN7EXAMPLE sits in /home/tester/www/app/.env".into(),
+    );
+    old.refs.files = vec!["/home/tester/www/app/.env".into()];
+    append_jsonl_line(xdg.path(), &serde_json::to_string(&old).unwrap());
+
+    for format in ["md", "json", "html"] {
+        let out = Command::cargo_bin("task-journal")
+            .unwrap()
+            .env("XDG_DATA_HOME", xdg.path())
+            .env("HOME", "/home/tester")
+            .current_dir(proj.path())
+            .args(["export", "--format", format])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let out = String::from_utf8(out).unwrap();
+
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{format}: {out}");
+        assert!(out.contains("[redacted]"), "{format}: {out}");
+        if cfg!(unix) {
+            assert!(!out.contains("/home/tester"), "{format}: {out}");
+            assert!(out.contains("~/www/app/.env"), "{format}: {out}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_capture_keeps_no_secret_in_its_reason() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "capture",
+            "--session",
+            "s1",
+            "--from",
+            "2026-12-13T10:00:00Z",
+            "--to",
+            "2026-12-13T10:05:00Z",
+            "--failed",
+            "the capture failed (the reply held no capture JSON): \"export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\"",
+        ],
+    );
+
+    let runs = captures_json(xdg.path(), proj.path(), &[]);
+    let failed = runs[0]["failed"].as_str().unwrap();
+    assert!(!failed.contains("ghp_"), "{failed}");
+    assert!(failed.contains("GITHUB_TOKEN=[redacted]"), "{failed}");
+}
