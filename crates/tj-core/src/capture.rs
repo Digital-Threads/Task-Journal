@@ -44,17 +44,21 @@ pub struct Group {
     pub close: Option<Close>,
 }
 
-/// `{"id": "tj-…"}`, or `{"new": {"title", "goal", "line"}}`.
+/// `{"id": "tj-…", "topic"}`, or `{"new": {"title", "goal", "line", "topic"}}`.
+/// A topic is kept for a task in a line only, and for an existing task only
+/// while it has none.
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "RefShape<NewTask>")]
 pub enum TaskRef {
     Existing {
         id: String,
+        topic: Option<String>,
     },
     New {
         title: String,
         goal: Option<String>,
         line: Option<LineRef>,
+        topic: Option<String>,
     },
 }
 
@@ -88,6 +92,8 @@ pub struct Entry {
     pub supersedes: Option<String>,
     /// The user's own words, on a call the user made.
     pub quote: Option<String>,
+    /// What a decision or rejection is about; ignored on other entries.
+    pub topic: Option<String>,
     /// The entry is about the whole line: it goes to the task's line.
     #[serde(default, deserialize_with = "nullable")]
     pub for_line: bool,
@@ -111,6 +117,8 @@ pub struct Close {
 struct RefShape<N> {
     id: Option<String>,
     new: Option<N>,
+    #[serde(default)]
+    topic: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +126,8 @@ struct NewTask {
     title: String,
     goal: Option<String>,
     line: Option<LineRef>,
+    #[serde(default)]
+    topic: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,11 +141,15 @@ impl TryFrom<RefShape<NewTask>> for TaskRef {
 
     fn try_from(shape: RefShape<NewTask>) -> Result<Self, String> {
         match (shape.id, shape.new) {
-            (Some(id), None) => Ok(Self::Existing { id }),
+            (Some(id), None) => Ok(Self::Existing {
+                id,
+                topic: shape.topic,
+            }),
             (None, Some(new)) => Ok(Self::New {
                 title: new.title,
                 goal: new.goal,
                 line: new.line,
+                topic: new.topic,
             }),
             _ => Err("a group's `task` needs either `id` or `new`".into()),
         }
@@ -184,7 +198,13 @@ pub struct CapturePlan {
     /// The session's task after the capture: the task of the last group that
     /// carried anything and was not dropped.
     pub current_task: Option<String>,
+    /// The first characters of each line rule written with neither files nor
+    /// a topic: it reaches no file, and the person can mark it.
+    pub unmarked: Vec<String>,
 }
+
+/// An unmarked rule is noted by this many of its first characters.
+const UNMARKED_CHARS: usize = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dropped {
@@ -217,6 +237,7 @@ pub fn plan(
         ctx,
         seen: HashMap::new(),
         new_lines: HashMap::new(),
+        topics_given: HashSet::new(),
         plan: CapturePlan::default(),
     };
     for group in &input.tasks {
@@ -235,6 +256,8 @@ struct Planner<'a> {
     /// The lines this capture opens, by normalized title: a new line has no
     /// id yet, so groups that name the same new line repeat its title.
     new_lines: HashMap<String, String>,
+    /// The tasks this capture gives a topic, so a second group gives none.
+    topics_given: HashSet<String>,
     plan: CapturePlan,
 }
 
@@ -328,7 +351,7 @@ impl Planner<'_> {
         };
 
         match task {
-            TaskRef::Existing { id } => {
+            TaskRef::Existing { id, topic } => {
                 let row = self.task_row(id)?;
                 let kind = match row.as_ref().map(|(k, s)| (k.as_str(), s.as_str())) {
                     None => return Ok(Err(dropped(id, format!("task {id} does not exist")))),
@@ -346,14 +369,24 @@ impl Planner<'_> {
                     crate::lines::line_of(self.conn, id)?.map(|(line, _)| line)
                 };
 
+                let mut opens = Vec::new();
+                if !on_line && line_id.is_some() {
+                    opens.extend(self.first_topic(id, topic.as_deref())?);
+                }
+
                 Ok(Ok(Target {
                     task_id: id.clone(),
                     line_id,
-                    opens: Vec::new(),
+                    opens,
                     on_line,
                 }))
             }
-            TaskRef::New { title, goal, line } => {
+            TaskRef::New {
+                title,
+                goal,
+                line,
+                topic,
+            } => {
                 let mut opens = Vec::new();
                 let line_id = match line {
                     None => None,
@@ -384,7 +417,13 @@ impl Planner<'_> {
                         }
                     }
                 };
-                let open = self.open(TaskKind::Task, title, goal.as_deref(), line_id.as_deref());
+                let mut open =
+                    self.open(TaskKind::Task, title, goal.as_deref(), line_id.as_deref());
+                if let Some(topic) = topic.as_deref().and_then(crate::scope::topic) {
+                    if line_id.is_some() {
+                        open.meta["topic"] = serde_json::json!(topic);
+                    }
+                }
                 let task_id = open.task_id.clone();
                 opens.push(open);
 
@@ -428,10 +467,14 @@ impl Planner<'_> {
             }
         };
 
-        let passport = match self.passport(entry) {
+        let mut passport = match self.passport(entry) {
             Ok(p) => p,
             Err(reason) => return Ok(Err(reason)),
         };
+        let is_call = matches!(kind, EventType::Decision | EventType::Rejection);
+        if !is_call {
+            passport.topic = None;
+        }
         if let Err(reason) = passport::check(kind, &passport, true) {
             return Ok(Err(reason));
         }
@@ -450,7 +493,41 @@ impl Planner<'_> {
         event.refs.prs = entry.prs.clone();
         event.supersedes = entry.supersedes.clone();
 
+        let has_topic = passport
+            .topic
+            .as_deref()
+            .and_then(crate::scope::topic)
+            .is_some();
+        if on_line && is_call && entry.files.is_empty() && !has_topic {
+            let head = entry.text.chars().take(UNMARKED_CHARS).collect();
+            self.plan.unmarked.push(head);
+        }
+
         Ok(Ok(event))
+    }
+
+    /// The `amend` giving `task_id` its topic, when one is given and the task
+    /// has none yet.
+    fn first_topic(&mut self, task_id: &str, topic: Option<&str>) -> anyhow::Result<Option<Event>> {
+        let Some(topic) = topic.and_then(crate::scope::topic) else {
+            return Ok(None);
+        };
+        if crate::scope::task_topic(self.conn, task_id)?.is_some()
+            || !self.topics_given.insert(task_id.to_string())
+        {
+            return Ok(None);
+        }
+
+        let mut amend = Event::new(
+            task_id,
+            EventType::Amend,
+            Author::Agent,
+            Source::Capture,
+            "topic".to_string(),
+        );
+        amend.meta = serde_json::json!({ "topic": topic });
+
+        Ok(Some(amend))
     }
 
     fn checkpoint(&mut self, checkpoint: &Checkpoint, task_id: &str) -> Option<Event> {
@@ -558,6 +635,7 @@ impl Planner<'_> {
                 .quote
                 .clone()
                 .filter(|q| !q.trim().is_empty() && decided_by == Some(DecidedBy::User)),
+            topic: entry.topic.clone(),
             ..self.source_only()
         })
     }
@@ -734,6 +812,153 @@ mod tests {
             .unwrap_or_else(|| panic!("no event `{text}` in {:?}", plan.events))
     }
 
+    fn amends(plan: &CapturePlan) -> Vec<&Event> {
+        plan.events
+            .iter()
+            .filter(|e| e.event_type == EventType::Amend)
+            .collect()
+    }
+
+    #[test]
+    fn a_new_task_in_a_line_gets_its_topic() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-l", json!({"title": "World", "kind": "line"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"new": {"title": "Fonts", "goal": "G", "line": {"id": "tj-l"}, "topic": " Harry "}},
+                 "entries": [finding("in the line")]},
+                {"task": {"new": {"title": "Loose", "goal": "G", "line": null, "topic": "harry"}},
+                 "entries": [finding("in no line")]}
+            ]}),
+        );
+
+        let opens: Vec<&Event> = plan
+            .events
+            .iter()
+            .filter(|e| e.event_type == EventType::Open)
+            .collect();
+        assert_eq!(opens[0].meta["topic"], "harry");
+        assert!(opens[1].meta.get("topic").is_none(), "{:?}", opens[1].meta);
+    }
+
+    #[test]
+    fn an_existing_task_gets_a_topic_only_when_it_has_none() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-l", json!({"title": "World", "kind": "line"}));
+        open(
+            &conn,
+            "tj-t",
+            json!({"title": "Fonts", "parent_id": "tj-l"}),
+        );
+        open(&conn, "tj-x", json!({"title": "Loose"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"id": "tj-t", "topic": "Engine"}, "entries": [finding("first")]},
+                {"task": {"id": "tj-x", "topic": "engine"}, "entries": [finding("loose")]}
+            ]}),
+        );
+        let set = amends(&plan);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert_eq!(set[0].task_id, "tj-t");
+        assert_eq!(set[0].meta["topic"], "engine");
+        assert!(set[0].meta.get("session_id").is_none());
+        apply(&conn, &plan.events);
+        assert_eq!(
+            crate::scope::task_topic(&conn, "tj-t").unwrap().as_deref(),
+            Some("engine")
+        );
+
+        let again = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t", "topic": "other"}, "entries": [finding("second")]}]}),
+        );
+        assert!(amends(&again).is_empty(), "{:?}", again.events);
+    }
+
+    #[test]
+    fn an_entry_keeps_its_topic_normalised() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-t", json!({"title": "Fonts"}));
+        let mut call = decision("One font", false);
+        call["topic"] = json!(" Fonts ");
+        let mut seen = finding("Two fonts load");
+        seen["topic"] = json!("fonts");
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t"}, "entries": [call, seen]}]}),
+        );
+
+        assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
+        assert_eq!(event(&plan, "One font").meta["topic"], "fonts");
+        assert!(event(&plan, "Two fonts load").meta.get("topic").is_none());
+    }
+
+    #[test]
+    fn an_empty_topic_is_dropped_and_the_entry_kept() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-t", json!({"title": "Fonts"}));
+        let mut call = decision("One font", false);
+        call["topic"] = json!("  ");
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t"}, "entries": [call]}]}),
+        );
+
+        assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
+        assert!(event(&plan, "One font").meta.get("topic").is_none());
+    }
+
+    #[test]
+    fn a_rule_without_a_mark_is_kept_and_noted() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-l", json!({"title": "World", "kind": "line"}));
+        open(
+            &conn,
+            "tj-t",
+            json!({"title": "Fonts", "parent_id": "tj-l"}),
+        );
+        let long = "Templates are en, ru and hy only. ".repeat(6);
+        let bare = decision(&long, true);
+        let mut with_files = decision("Fonts live in packages/fonts", true);
+        with_files["files"] = json!(["packages/fonts/"]);
+        let mut with_topic = decision("One engine per world", true);
+        with_topic["topic"] = json!("engine");
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t"}, "entries": [bare, with_files, with_topic]}]}),
+        );
+
+        assert_eq!(event(&plan, &long).task_id, "tj-l");
+        assert_eq!(plan.unmarked.len(), 1, "{:?}", plan.unmarked);
+        assert_eq!(plan.unmarked[0].chars().count(), 120);
+        assert!(long.starts_with(&plan.unmarked[0]));
+    }
+
+    #[test]
+    fn a_file_outside_the_project_is_kept() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-t", json!({"title": "Fonts"}));
+        let mut seen = finding("The hosts file maps the API");
+        seen["files"] = json!(["/etc/hosts", "src/a.rs"]);
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t"}, "entries": [seen]}]}),
+        );
+
+        assert_eq!(
+            event(&plan, "The hosts file maps the API").refs.files,
+            ["/etc/hosts", "src/a.rs"]
+        );
+    }
+
     #[test]
     fn input_takes_the_spec_shape() {
         let input: CaptureInput = serde_json::from_value(json!({"tasks": [
@@ -752,7 +977,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(input.tasks.len(), 4);
-        assert!(matches!(&input.tasks[0].task, TaskRef::Existing { id } if id == "tj-1"));
+        assert!(matches!(&input.tasks[0].task, TaskRef::Existing { id, .. } if id == "tj-1"));
         assert_eq!(input.tasks[0].entries[0].r#type, "decision");
         assert!(input.tasks[0].entries[0].files.is_empty());
         assert!(input.tasks[0].close.is_none());

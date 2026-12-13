@@ -33,6 +33,9 @@ struct CaptureReport {
     schema: &'static str,
     written: usize,
     dropped: Vec<tj_core::capture::Dropped>,
+    /// Line rules written with neither files nor a topic.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unmarked: Vec<String>,
     state: tj_core::session_state::SessionState,
 }
 
@@ -1358,6 +1361,7 @@ fn real_main() -> Result<()> {
                     current: None,
                     candidates: Vec::new(),
                     recorded: Vec::new(),
+                    topics: Default::default(),
                 }
             };
 
@@ -1381,6 +1385,7 @@ fn real_main() -> Result<()> {
                 written: 0,
                 tasks: Vec::new(),
                 dropped: Vec::new(),
+                unmarked: Vec::new(),
                 // The reason can quote the model's reply, and so the conversation.
                 failed: failed.map(|why| tj_core::redact::text(&why).into_owned()),
             };
@@ -1398,6 +1403,7 @@ fn real_main() -> Result<()> {
                     run.written = report.written;
                     run.tasks = tasks.clone();
                     run.dropped = report.dropped.clone();
+                    run.unmarked = report.unmarked.clone();
                 }
                 Ok(None) => {}
                 Err(e) => run.failed = Some(format!("{e:#}")),
@@ -2133,6 +2139,7 @@ fn capture(
         schema: tj_core::capture::SCHEMA,
         written: plan.events.len(),
         dropped: plan.dropped,
+        unmarked: plan.unmarked,
         state,
     };
 
@@ -2167,6 +2174,9 @@ fn print_capture_run(run: &tj_core::capture_log::CaptureRun, with_project: bool)
             one_line(&dropped.text, 100),
             dropped.reason
         );
+    }
+    for rule in &run.unmarked {
+        println!("  rule without a mark: {}", one_line(rule, 120));
     }
 }
 

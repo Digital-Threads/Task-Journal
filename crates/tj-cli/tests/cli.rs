@@ -2990,7 +2990,7 @@ fn candidates_reads_signs_from_stdin() {
     let empty = candidates_out(xdg.path(), proj.path(), &[], "");
     assert_eq!(
         empty,
-        "{\"schema\":\"tj-candidates/1\",\"current\":null,\"candidates\":[],\"recorded\":[]}\n"
+        "{\"schema\":\"tj-candidates/1\",\"current\":null,\"candidates\":[],\"recorded\":[],\"topics\":{}}\n"
     );
     assert!(!xdg
         .path()
@@ -4410,4 +4410,36 @@ fn event_keeps_a_topic_on_a_decision() {
         .find(|v| v["event_id"] == id.as_str())
         .unwrap();
     assert_eq!(entry["meta"]["topic"], "fonts");
+}
+
+#[test]
+fn captures_lists_a_rule_without_a_mark() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+
+    let input = serde_json::json!({"tasks": [{
+        "task": {"id": task},
+        "entries": [{
+            "type": "decision", "text": "Templates are en, ru and hy only",
+            "why": "the owner said so", "decided_by": "user", "grew_from": "fonts",
+            "for_line": true
+        }]
+    }]});
+    let out = capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+    assert_eq!(
+        out["unmarked"],
+        serde_json::json!(["Templates are en, ru and hy only"])
+    );
+
+    let runs = captures_json(xdg.path(), proj.path(), &[]);
+    assert_eq!(
+        runs[0]["unmarked"],
+        serde_json::json!(["Templates are en, ru and hy only"])
+    );
+    let text = tj_out(xdg.path(), proj.path(), &["captures"]);
+    assert!(
+        text.contains("rule without a mark: Templates are en, ru and hy only"),
+        "{text}"
+    );
 }

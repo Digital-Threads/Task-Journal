@@ -31,6 +31,9 @@ pub struct CaptureRun {
     /// Entries not written, each with its reason.
     #[serde(default)]
     pub dropped: Vec<Dropped>,
+    /// Line rules written with neither files nor a topic.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmarked: Vec<String>,
     /// Why the run wrote nothing: the mod got no capture, or the CLI refused it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<String>,
@@ -122,6 +125,7 @@ mod tests {
             written: 0,
             tasks: vec![],
             dropped: vec![],
+            unmarked: vec![],
             failed: failed.map(Into::into),
         }
     }

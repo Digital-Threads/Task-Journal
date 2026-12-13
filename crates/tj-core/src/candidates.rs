@@ -4,7 +4,7 @@
 //! task with its recent entries. It is fast and deterministic: no git, no
 //! model, the caller passes the signs in.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ pub struct Candidate {
     /// The line this task belongs to; `None` for a task outside any line and
     /// for a line.
     pub line: Option<String>,
+    /// What the task is about within its line.
+    pub topic: Option<String>,
     pub last_event_at: String,
 }
 
@@ -51,6 +53,7 @@ pub struct Current {
     pub title: String,
     pub goal: Option<String>,
     pub line: Option<String>,
+    pub topic: Option<String>,
     /// The latest entries by time, oldest first. No `open` / `amend`
     /// bookkeeping and no corrected entries.
     pub recent: Vec<RecentEntry>,
@@ -83,6 +86,9 @@ pub struct Candidates {
     /// first (the latest 50): a capture must not write it again. No `open` /
     /// `amend` bookkeeping and no corrected entries.
     pub recorded: Vec<RecordedEntry>,
+    /// The topics in use in each line `current` or a candidate names (or
+    /// is): a capture reuses them.
+    pub topics: BTreeMap<String, Vec<String>>,
 }
 
 // Weights. The tiers cannot overlap: one branch-named id beats any number of
@@ -145,14 +151,30 @@ pub fn candidates(
     let mut list = Vec::with_capacity(scored.len());
     for (_, row) in scored {
         let line = crate::lines::line_of(conn, &row.task_id)?.map(|(id, _)| id);
+        let topic = crate::scope::task_topic(conn, &row.task_id)?;
         list.push(Candidate {
             task_id: row.task_id,
             title: row.title,
             goal: row.goal.filter(|g| !g.trim().is_empty()),
             kind: row.kind,
             line,
+            topic,
             last_event_at: row.last_event_at,
         });
+    }
+
+    let lines = current
+        .iter()
+        .filter_map(|c| c.line.clone())
+        .chain(list.iter().filter_map(|c| match c.kind {
+            TaskKind::Line => Some(c.task_id.clone()),
+            TaskKind::Task => c.line.clone(),
+        }))
+        .collect::<BTreeSet<_>>();
+    let mut topics = BTreeMap::new();
+    for line in lines {
+        let in_use = crate::scope::line_topics(conn, &line)?;
+        topics.insert(line, in_use);
     }
 
     let recorded = match session_id {
@@ -165,6 +187,7 @@ pub fn candidates(
         current,
         candidates: list,
         recorded,
+        topics,
     })
 }
 
@@ -250,6 +273,7 @@ fn current_task(conn: &Connection, task_id: &str) -> anyhow::Result<Current> {
         title,
         goal: goal.filter(|g| !g.trim().is_empty()),
         line,
+        topic: crate::scope::task_topic(conn, task_id)?,
         recent,
     })
 }
@@ -424,6 +448,33 @@ mod tests {
         let mut e = event(id, EventType::Finding, "touched files");
         e.meta = serde_json::json!({ "artifacts": { "files": files } });
         put(conn, e, ts);
+    }
+
+    #[test]
+    fn candidates_list_the_topics_of_their_lines() {
+        let (_dir, conn) = conn();
+        open_line(&conn, "tj-l", "World", "01");
+        let mut t = event("tj-t", EventType::Open, "Fonts");
+        t.meta = serde_json::json!({ "title": "Fonts", "parent_id": "tj-l", "topic": "Harry" });
+        put(&conn, t, "02");
+        let mut rule = event("tj-l", EventType::Decision, "Templates are en, ru, hy");
+        rule.meta = serde_json::json!({ "topic": "templates" });
+        put(&conn, rule, "03");
+        open(&conn, "tj-x", "Loose", None, "04");
+        note(&conn, "tj-x", "here", Some("s1"), "05");
+
+        let c = candidates(&conn, "p", Some("s1"), None, &Signs::default()).unwrap();
+
+        let fonts = c.candidates.iter().find(|c| c.task_id == "tj-t").unwrap();
+        assert_eq!(fonts.topic.as_deref(), Some("harry"));
+        assert_eq!(c.current.as_ref().unwrap().topic, None);
+        assert_eq!(
+            c.topics,
+            BTreeMap::from([(
+                "tj-l".to_string(),
+                vec!["harry".to_string(), "templates".to_string()]
+            )])
+        );
     }
 
     fn ids(c: &Candidates) -> Vec<&str> {
