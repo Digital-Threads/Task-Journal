@@ -8,9 +8,11 @@
 use crate::db::TaskKind;
 use crate::event::Refs;
 use crate::passport::{self, DecidedBy};
+use crate::scope::{self, Mark};
 use anyhow::Context;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum PackMode {
@@ -56,6 +58,8 @@ pub const BRIEF_ENTRY_CAP: usize = 2_000;
 /// The whole `## Line decisions` section body: about 35 rules at one line
 /// each, as a long-lived line gathers.
 pub const BRIEF_LINE_DECISIONS_CAP: usize = 4_000;
+/// The whole `## From other tasks` section body.
+pub const BRIEF_OTHER_TASKS_CAP: usize = 3_000;
 /// The whole `## Tasks in this line` section body.
 pub const BRIEF_LINE_TASKS_CAP: usize = 3_000;
 
@@ -469,7 +473,27 @@ fn cache_format() -> String {
     format!("{PACK_FORMAT}+{}", today())
 }
 
-/// Section 3: the decisions of the task's line that still stand, newest first.
+/// What a rule's mark says: `topic · file, file`, or either part alone.
+fn mark_label(mark: &Mark) -> String {
+    let files = mark.files.join(", ");
+    match &mark.topic {
+        Some(topic) if files.is_empty() => topic.clone(),
+        Some(topic) => format!("{topic} · {files}"),
+        None => files,
+    }
+}
+
+/// Whether some path of `a` and some path of `b` are the same file, or one
+/// is a folder holding the other.
+fn files_meet(a: &[String], b: &[String]) -> bool {
+    a.iter()
+        .any(|x| b.iter().any(|y| scope::covers(x, y) || scope::covers(y, x)))
+}
+
+/// Section 3: the decisions of the task's line that still stand, newest
+/// first. A brief gives in full, with why, the rules about the task's topic
+/// or files; by first sentence the rules with no mark; and counts the rest
+/// by topic on one line. Full gives every rule in full with its mark.
 fn render_line_decisions(
     conn: &Connection,
     task_id: &str,
@@ -486,7 +510,7 @@ fn render_line_decisions(
          WHERE d.task_id=?1 AND d.status='active' AND ei.corrected_by IS NULL
          ORDER BY d.decision_id DESC",
     )?;
-    let items = stmt
+    let rows = stmt
         .query_map(rusqlite::params![line_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -494,22 +518,130 @@ fn render_line_decisions(
                 r.get::<_, Option<String>>(2)?,
             ))
         })?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .map(|(id, text, detail)| {
-            let by = passport::read(&parse_detail(detail).meta)
-                .decided_by
-                .map(|by| format!(" ({})", decided_by_name(by)))
-                .unwrap_or_default();
-            // A brief names every rule of the line by its first sentence, so
-            // a long line still shows them all; the full text is in the pack.
-            let text = match mode {
-                PackMode::Brief => headline(&text),
-                PackMode::Full => text,
-            };
-            format!("- {id} {text}{by}\n")
-        })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+
+    let topic = scope::task_topic(conn, task_id)?;
+    let files = scope::task_files(conn, task_id)?;
+    let mut about = Vec::new();
+    let mut unmarked = Vec::new();
+    let mut others: HashMap<String, usize> = HashMap::new();
+    for (id, text, detail) in rows {
+        let p = passport::read(&parse_detail(detail).meta);
+        let by = p
+            .decided_by
+            .map(|by| format!(" ({})", decided_by_name(by)))
+            .unwrap_or_default();
+        let mark = scope::mark_of(conn, &id)?;
+        let label = if mark.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", mark_label(&mark))
+        };
+
+        if mode == PackMode::Full {
+            about.push(format!("- {id} {text}{label}{by}\n"));
+        } else if mark.is_empty() {
+            unmarked.push(format!("- {id} {}{by}\n", headline(&text)));
+        } else if (mark.topic.is_some() && mark.topic == topic) || files_meet(&mark.files, &files) {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = clip_inline(&flat, BRIEF_ENTRY_CAP, clipped);
+            let why = p.why.map(|w| format!("  Why: {w}\n")).unwrap_or_default();
+            about.push(format!("- {id} {text}{label}{by}\n{why}"));
+        } else {
+            let key = mark.topic.unwrap_or_else(|| "(no topic)".into());
+            *others.entry(key).or_default() += 1;
+        }
+    }
+
+    about.extend(unmarked);
+
+    let mut counted = others.into_iter().collect::<Vec<_>>();
+    counted.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
+    let other_topics = if counted.is_empty() {
+        String::new()
+    } else {
+        let list = counted
+            .iter()
+            .map(|(topic, n)| format!("{topic} ({n})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("Other topics: {list}; task_pack(\"{line_id}\") gives them all.\n")
+    };
+
+    let note = match mode {
+        PackMode::Brief => format!(
+            "In full: the rules about this task's topic or files; first sentence: the rules \
+             with no mark. All in full: task_pack(\"{line_id}\")\n"
+        ),
+        PackMode::Full => String::new(),
+    };
+
+    let list = if about.is_empty() {
+        String::new()
+    } else {
+        capped_list(
+            mode,
+            &about,
+            mode.cap(BRIEF_LINE_DECISIONS_CAP)
+                .saturating_sub(mode.size(&note) + mode.size(&other_topics)),
+            |n| format!("- … {n} older line decisions: task_pack(\"{line_id}\")\n"),
+            clipped,
+        )
+    };
+
+    Ok(format!("\n## Line decisions\n{note}{list}{other_topics}"))
+}
+
+/// Section 4: the decisions and rejections of the line's other tasks, open
+/// or closed, of the task's topic or about its files, newest first; with
+/// `after`, only the ones written after it.
+fn render_other_tasks(
+    conn: &Connection,
+    task_id: &str,
+    mode: PackMode,
+    after: Option<&str>,
+    clipped: &mut bool,
+) -> anyhow::Result<String> {
+    let Some((line_id, _)) = crate::lines::line_of(conn, task_id)? else {
+        return Ok(String::new());
+    };
+    let topic = scope::task_topic(conn, task_id)?;
+    let files = scope::task_files(conn, task_id)?;
+    if topic.is_none() && files.is_empty() {
+        return Ok(String::new());
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT e.event_id, e.task_id, t.title FROM events_index e
+         JOIN tasks t ON t.task_id = e.task_id
+         LEFT JOIN decisions d ON d.decision_id = e.event_id
+         WHERE t.parent_id = ?1 AND e.task_id != ?2
+           AND e.type IN ('decision', 'rejection') AND e.corrected_by IS NULL
+           AND (d.status IS NULL OR d.status = 'active')
+           AND (?3 IS NULL OR e.timestamp > ?3)
+         ORDER BY e.timestamp DESC, e.event_id DESC",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![line_id, task_id, after], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut items = Vec::new();
+    for (id, task, title) in rows {
+        let same_topic = topic.is_some() && scope::topic_of(conn, &id)? == topic;
+        if same_topic || files_meet(&scope::mark_of(conn, &id)?.files, &files) {
+            let text = headline(&event_text(conn, &id)?);
+            items.push(format!("- {id} {text} — task {task}: {title}\n"));
+        }
+    }
     if items.is_empty() {
         return Ok(String::new());
     }
@@ -517,18 +649,12 @@ fn render_line_decisions(
     let list = capped_list(
         mode,
         &items,
-        mode.cap(BRIEF_LINE_DECISIONS_CAP),
-        |n| format!("- … {n} older line decisions: task_pack(\"{line_id}\")\n"),
+        mode.cap(BRIEF_OTHER_TASKS_CAP),
+        |n| format!("- … and {n} more: task_pack(\"{line_id}\") lists the tasks of the line\n"),
         clipped,
     );
-    let note = match mode {
-        PackMode::Brief => {
-            format!("First sentence of each; the full text: task_pack(\"{line_id}\")\n")
-        }
-        PackMode::Full => String::new(),
-    };
 
-    Ok(format!("\n## Line decisions\n{note}{list}"))
+    Ok(format!("\n## From other tasks\n{list}"))
 }
 
 /// Section 5: the tasks of a line, open first.
@@ -541,13 +667,36 @@ fn render_line_tasks(
     if crate::db::task_kind(conn, task_id)? != Some(TaskKind::Line) {
         return Ok(String::new());
     }
-    let items = crate::db::children_of(conn, task_id)?
-        .iter()
-        .map(|k| format!("- [{}] {} — {}\n", k.status, k.task_id, k.title))
-        .collect::<Vec<_>>();
-    if items.is_empty() {
+    let children = crate::db::children_of(conn, task_id)?;
+    if children.is_empty() {
         return Ok(String::new());
     }
+
+    // Grouped under their topics by name, then the ones with none; a line
+    // whose tasks have no topic at all lists them as before.
+    let mut groups: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    for k in &children {
+        let topic = scope::task_topic(conn, &k.task_id)?;
+        let item = format!("- [{}] {} — {}\n", k.status, k.task_id, k.title);
+        groups.entry(topic).or_default().push(item);
+    }
+    let items = if groups.keys().all(Option::is_none) {
+        groups.into_values().flatten().collect::<Vec<_>>()
+    } else {
+        let none = groups.remove(&None);
+        let named = groups
+            .into_iter()
+            .map(|(t, items)| (t.unwrap_or_default(), items));
+        named
+            .chain(none.map(|items| ("(no topic)".to_string(), items)))
+            .flat_map(|(topic, items)| {
+                items.into_iter().enumerate().map(move |(i, item)| match i {
+                    0 => format!("### {topic}\n{item}"),
+                    _ => item,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
 
     let list = capped_list(
         mode,
@@ -742,6 +891,13 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
             let mut head = render_header(conn, task_id, mode, &mut clipped)?;
             head.push_str(&render_where_we_are(conn, task_id, mode, &mut clipped)?);
             head.push_str(&render_line_decisions(conn, task_id, mode, &mut clipped)?);
+            head.push_str(&render_other_tasks(
+                conn,
+                task_id,
+                mode,
+                None,
+                &mut clipped,
+            )?);
             let tasks = render_line_tasks(conn, task_id, mode, &mut clipped)?;
             let entries = history(conn, task_id, None, mode, &mut clipped)?;
 
@@ -803,14 +959,16 @@ pub fn since(conn: &Connection, task_id: &str, since: &str) -> anyhow::Result<St
     let mut clipped = false;
     let title = clip_inline(&title, BRIEF_TITLE_CAP, &mut clipped);
     let entries = history(conn, task_id, Some(&after), PackMode::Brief, &mut clipped)?;
-    if entries.is_empty() {
+    let others = render_other_tasks(conn, task_id, PackMode::Brief, Some(&after), &mut clipped)?;
+    if entries.is_empty() && others.is_empty() {
         return Ok(format!(
             "# {title}  [status: {status}]\n\nBack to this task: nothing new since {when}.\n"
         ));
     }
 
-    let head =
-        format!("# {title}  [status: {status}]\n\nBack to this task: what is new since {when}.\n");
+    let head = format!(
+        "# {title}  [status: {status}]\n\nBack to this task: what is new since {when}.\n{others}"
+    );
     let (text, _) = fit(PackMode::Brief, &head, &entries, "", clipped);
 
     Ok(text)
@@ -1385,6 +1543,318 @@ mod tests {
 
         let full = assemble(&conn, "tj-t", PackMode::Full).unwrap();
         assert!(section(&full.text, "Line decisions").contains("Its long reasoning goes on."));
+    }
+
+    /// A line `tj-line` with task `tj-t` in it; `topic` is the task's.
+    fn line_with_task(conn: &Connection, topic: Option<&str>) {
+        open_line(conn, "tj-line", "World");
+        sibling(conn, "tj-t", "Fonts", topic, 0);
+    }
+
+    /// A task of `tj-line` opened at `minute`, with `topic`.
+    fn sibling(conn: &Connection, task: &str, title: &str, topic: Option<&str>, minute: usize) {
+        let mut e = ev_at(task, EventType::Open, "x", minute);
+        e.meta = serde_json::json!({ "title": title, "parent_id": "tj-line", "topic": topic });
+        put(conn, &e);
+    }
+
+    /// A decision in `task` at `minute`, governing `files` with `topic`.
+    fn rule(
+        conn: &Connection,
+        task: &str,
+        text: &str,
+        files: &[&str],
+        topic: Option<&str>,
+        minute: usize,
+    ) -> crate::event::Event {
+        let mut e = ev_at(task, EventType::Decision, text, minute);
+        e.refs.files = files.iter().map(|f| f.to_string()).collect();
+        e.meta = serde_json::json!({ "why": "the owner said so", "decided_by": "user" });
+        if let Some(topic) = topic {
+            e.meta["topic"] = serde_json::json!(topic);
+        }
+        put(conn, &e);
+        e
+    }
+
+    fn touched(conn: &Connection, task: &str, file: &str, minute: usize) {
+        let mut e = ev_at(task, EventType::Finding, &format!("read {file}"), minute);
+        e.refs.files = vec![file.into()];
+        put(conn, &e);
+    }
+
+    #[test]
+    fn a_rule_about_the_tasks_topic_is_shown_in_full_with_its_why() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("templates"));
+        let text = "Templates are en, ru and hy only. Georgian and CJK fonts stay out.";
+        let r = rule(&conn, "tj-line", text, &[], Some("Templates"), 1);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        assert!(
+            decisions.contains(&format!(
+                "- {} {text} [templates] (user)\n  Why: the owner said so\n",
+                r.event_id
+            )),
+            "{decisions}"
+        );
+
+        let full = assemble(&conn, "tj-t", PackMode::Full).unwrap();
+        assert!(
+            section(&full.text, "Line decisions").contains(&format!("{text} [templates] (user)")),
+            "{}",
+            full.text
+        );
+    }
+
+    #[test]
+    fn a_rule_about_the_tasks_files_is_shown_in_full() {
+        let (_d, conn) = db();
+        line_with_task(&conn, None);
+        touched(&conn, "tj-t", "templates/hy/index.html", 1);
+        let text = "Fonts live in packages. Each world loads its own.";
+        let r = rule(
+            &conn,
+            "tj-line",
+            text,
+            &["templates/", "packages/fonts/"],
+            Some("fonts"),
+            2,
+        );
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(
+            section(&brief.text, "Line decisions").contains(&format!(
+                "- {} {text} [fonts · templates/, packages/fonts/] (user)\n",
+                r.event_id
+            )),
+            "{}",
+            brief.text
+        );
+    }
+
+    #[test]
+    fn rules_of_other_topics_are_counted_on_one_line() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        rule(
+            &conn,
+            "tj-line",
+            "Templates one. More.",
+            &[],
+            Some("templates"),
+            1,
+        );
+        rule(
+            &conn,
+            "tj-line",
+            "Templates two. More.",
+            &[],
+            Some("templates"),
+            2,
+        );
+        rule(
+            &conn,
+            "tj-line",
+            "Engine one. More.",
+            &[],
+            Some("engine"),
+            3,
+        );
+        rule(
+            &conn,
+            "tj-line",
+            "A file rule. More.",
+            &["src/x.rs"],
+            None,
+            4,
+        );
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        assert!(
+            decisions.ends_with(
+                "Other topics: templates (2), (no topic) (1), engine (1); task_pack(\"tj-line\") gives them all.\n"
+            ),
+            "{decisions}"
+        );
+        for gone in ["Templates one", "Engine one", "A file rule"] {
+            assert!(!decisions.contains(gone), "{decisions}");
+        }
+    }
+
+    #[test]
+    fn a_rule_without_a_mark_keeps_its_first_sentence() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        let r = rule(&conn, "tj-line", "Rule one. More text here.", &[], None, 1);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        assert!(
+            decisions.contains(&format!("- {} Rule one. (user)\n", r.event_id)),
+            "{decisions}"
+        );
+        assert!(!decisions.contains("Other topics"), "{decisions}");
+    }
+
+    #[test]
+    fn a_closed_task_of_the_same_topic_shows_its_decisions() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        touched(&conn, "tj-t", "templates/x.html", 1);
+        sibling(&conn, "tj-u", "Castle", Some("Harry"), 2);
+        let castle = rule(
+            &conn,
+            "tj-u",
+            "Use the castle map. Details follow.",
+            &[],
+            None,
+            3,
+        );
+        put(&conn, &ev_at("tj-u", EventType::Close, "done", 4));
+        sibling(&conn, "tj-v", "Shared", None, 5);
+        let shared = rule(
+            &conn,
+            "tj-v",
+            "Templates load once.",
+            &["templates/"],
+            None,
+            6,
+        );
+        sibling(&conn, "tj-w", "Engine", Some("engine"), 7);
+        rule(&conn, "tj-w", "Engine rule.", &["engine/"], None, 8);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let others = section(&brief.text, "From other tasks");
+        assert!(
+            others.contains(&format!(
+                "- {} Use the castle map. — task tj-u: Castle\n",
+                castle.event_id
+            )),
+            "{others}"
+        );
+        assert!(
+            others.contains(&format!(
+                "- {} Templates load once. — task tj-v: Shared\n",
+                shared.event_id
+            )),
+            "{others}"
+        );
+        assert!(
+            others.find("tj-v").unwrap() < others.find("tj-u").unwrap(),
+            "newest first: {others}"
+        );
+        assert!(!others.contains("Engine rule"), "{others}");
+        assert_eq!(
+            headings(&brief.text),
+            ["From other tasks", "History", "More"]
+        );
+    }
+
+    #[test]
+    fn a_task_of_another_topic_and_files_shows_nothing() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        touched(&conn, "tj-t", "templates/x.html", 1);
+        sibling(&conn, "tj-w", "Engine", Some("engine"), 2);
+        rule(&conn, "tj-w", "Engine rule.", &["engine/"], None, 3);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(!brief.text.contains("From other tasks"), "{}", brief.text);
+    }
+
+    #[test]
+    fn a_sibling_decision_reaches_a_cached_brief_at_once() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        sibling(&conn, "tj-u", "Castle", Some("harry"), 1);
+        let first = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(!first.text.contains("castle map"), "{}", first.text);
+
+        rule(&conn, "tj-u", "Use the castle map.", &[], None, 2);
+
+        let second = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(!second.metadata.cache_hit);
+        assert!(
+            second.text.contains("Use the castle map."),
+            "{}",
+            second.text
+        );
+    }
+
+    #[test]
+    fn since_brings_a_sibling_decision_written_after_it() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        sibling(&conn, "tj-u", "Castle", Some("harry"), 1);
+        rule(&conn, "tj-u", "Old castle rule.", &[], None, 2);
+        rule(&conn, "tj-u", "Use the castle map.", &[], None, 5);
+
+        let text = since(&conn, "tj-t", "2026-01-01T00:03:00Z").unwrap();
+        let others = section(&text, "From other tasks");
+        assert!(
+            others.contains("Use the castle map. — task tj-u: Castle"),
+            "{text}"
+        );
+        assert!(!others.contains("Old castle rule"), "{text}");
+
+        let later = since(&conn, "tj-t", "2026-01-01T00:06:00Z").unwrap();
+        assert!(later.contains("nothing new since"), "{later}");
+    }
+
+    #[test]
+    fn a_lines_tasks_are_grouped_by_topic() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "World");
+        sibling(&conn, "tj-a", "A", Some("templates"), 1);
+        sibling(&conn, "tj-b", "B", Some("engine"), 2);
+        sibling(&conn, "tj-c", "C", None, 3);
+        sibling(&conn, "tj-d", "D", Some("templates"), 4);
+        put(&conn, &ev_at("tj-d", EventType::Close, "done", 5));
+
+        let brief = assemble(&conn, "tj-line", PackMode::Brief).unwrap();
+        let tasks = section(&brief.text, "Tasks in this line");
+        assert_eq!(
+            tasks.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "### engine",
+                "- [open] tj-b — B",
+                "### templates",
+                "- [open] tj-a — A",
+                "- [closed] tj-d — D",
+                "### (no topic)",
+                "- [open] tj-c — C",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_brief_stays_within_its_budget_with_many_rules_and_siblings() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        for i in 0..60 {
+            let text = format!(
+                "Rule {i:02} about Harry. {}",
+                "Reasoning goes on. ".repeat(15)
+            );
+            rule(&conn, "tj-line", &text, &[], Some("harry"), i + 1);
+        }
+        sibling(&conn, "tj-u", "Castle", Some("harry"), 100);
+        for i in 0..40 {
+            let text = format!("Castle call {i:02}. {}", "More words. ".repeat(10));
+            rule(&conn, "tj-u", &text, &[], None, 101 + i);
+        }
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        assert!(
+            brief.text.chars().count() <= BRIEF_BUDGET,
+            "{}",
+            brief.text.chars().count()
+        );
+        assert!(brief.text.contains("## From other tasks"), "{}", brief.text);
+        assert!(brief.text.contains("## More"));
     }
 
     #[test]
