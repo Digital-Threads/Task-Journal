@@ -1595,7 +1595,9 @@ mod tests {
         .unwrap_err()
         .to_string();
 
-        assert!(err.contains("metrics/m.json"), "{err}");
+        // Named as the message names it, with the platform's separator.
+        let name = Path::new("metrics").join("m.json");
+        assert!(err.contains(&format!("{name:?}")), "{err}");
         assert_eq!(fs::read(&path).unwrap(), vec![b'Y'; size as usize]);
         // Files before it in the report matched and are gone; the rest stay.
         assert!(!root.join("chronicle/2026/01/day.md").exists());
@@ -1638,7 +1640,7 @@ mod tests {
             err.contains("events/") && err.contains("memory.sqlite"),
             "{err}"
         );
-        assert!(err.contains(&root.display().to_string()), "{err}");
+        assert!(err.contains(&format!("{root:?}")), "{err}");
         assert_eq!(
             fs::read(root.join("Documents/thesis.txt")).unwrap(),
             b"my thesis"
