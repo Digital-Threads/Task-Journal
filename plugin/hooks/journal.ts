@@ -388,7 +388,7 @@ export function capturePrompt(input: {
     '    "alternatives": [{"option": "…", "chosen": false, "rationale": "…"}], "grew_from": "…", "files": [], "commits": [], "prs": [], "supersedes": null, "for_line": false}],',
     '  "checkpoint": {"now": "…", "next": "…"} | null, "close": {"outcome": "…"} | null}]}',
     '',
-    '- One group per task the work was on, in time order. Work on a task or line listed below goes under its id; other work gets a new task, in a listed line when it belongs to one.',
+    '- One group per task the work was on, in time order. Work on a task or line listed below goes under its id; other work gets a new task, in a listed line when it belongs to one. New tasks that belong to one new line each name it with the same title: it is opened once.',
     '- A decision or a rejection needs why, decided_by (who decided) and grew_from (the request or problem it came from). alternatives (what else was weighed, and why not) go on a decision only; a rejection gives its reason in why.',
     '- files, commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line.',
     "- When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry's id; the old one then stops counting.",

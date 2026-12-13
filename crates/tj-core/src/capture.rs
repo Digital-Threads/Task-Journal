@@ -214,6 +214,7 @@ pub fn plan(
         conn,
         ctx,
         seen: HashMap::new(),
+        new_lines: HashMap::new(),
         plan: CapturePlan::default(),
     };
     for group in &input.tasks {
@@ -229,6 +230,9 @@ struct Planner<'a> {
     /// Normalized entry texts per (task, type): the journal's, loaded on
     /// first use, plus every entry accepted so far.
     seen: HashMap<(String, &'static str), HashSet<String>>,
+    /// The lines this capture opens, by normalized title: a new line has no
+    /// id yet, so groups that name the same new line repeat its title.
+    new_lines: HashMap<String, String>,
     plan: CapturePlan,
 }
 
@@ -315,7 +319,7 @@ impl Planner<'_> {
 
     /// Resolves a group's task; `Err` drops the whole group. A database error
     /// is the outer `Err`: it fails the plan rather than dropping the group.
-    fn target(&self, task: &TaskRef) -> anyhow::Result<Result<Target, Dropped>> {
+    fn target(&mut self, task: &TaskRef) -> anyhow::Result<Result<Target, Dropped>> {
         let dropped = |text: &str, reason: String| Dropped {
             text: text.to_string(),
             reason: format!("{reason}; the group is dropped"),
@@ -365,10 +369,17 @@ impl Planner<'_> {
                         Some(id.clone())
                     }
                     Some(LineRef::New { title, goal }) => {
-                        let open = self.open(TaskKind::Line, title, goal.as_deref(), None);
-                        let id = open.task_id.clone();
-                        opens.push(open);
-                        Some(id)
+                        let key = normalize(title);
+                        if let Some(id) = self.new_lines.get(&key) {
+                            Some(id.clone())
+                        } else {
+                            let open = self.open(TaskKind::Line, title, goal.as_deref(), None);
+                            let id = open.task_id.clone();
+                            opens.push(open);
+                            self.new_lines.insert(key, id.clone());
+
+                            Some(id)
+                        }
                     }
                 };
                 let open = self.open(TaskKind::Task, title, goal.as_deref(), line_id.as_deref());
@@ -772,6 +783,39 @@ mod tests {
             crate::lines::line_of(&conn, &task.task_id).unwrap(),
             Some((line.task_id.clone(), "Auth".to_string()))
         );
+    }
+
+    #[test]
+    fn two_new_tasks_naming_the_same_new_line_share_one_line() {
+        let (_dir, conn) = conn();
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"new": {"title": "Fix refresh", "goal": null,
+                                  "line": {"new": {"title": "Auth", "goal": "Login works"}}}},
+                 "entries": [], "checkpoint": null, "close": null},
+                {"task": {"new": {"title": "Fix logout", "goal": null,
+                                  "line": {"new": {"title": " auth ", "goal": "Other goal"}}}},
+                 "entries": [], "checkpoint": null, "close": null}
+            ]}),
+        );
+
+        let lines: Vec<_> = plan
+            .events
+            .iter()
+            .filter(|e| e.meta["kind"] == "line")
+            .collect();
+        assert_eq!(lines.len(), 1, "{:?}", plan.events);
+        assert_eq!(lines[0].meta["goal"], "Login works");
+        let tasks: Vec<_> = plan
+            .events
+            .iter()
+            .filter(|e| e.event_type == EventType::Open && e.meta["kind"] != "line")
+            .collect();
+        assert_eq!(tasks.len(), 2);
+        for task in tasks {
+            assert_eq!(task.meta["parent_id"], lines[0].task_id.as_str());
+        }
     }
 
     #[test]
