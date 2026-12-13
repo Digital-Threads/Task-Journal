@@ -157,9 +157,10 @@ conversation.
 
 **Secrets stay out.** Before an entry is written, keys and tokens of known formats,
 private keys, the password in a URL, a Bearer or Basic authorization and the value
-after names such as `password=` or `SECRET_KEY=` become `[redacted]`. A value after a
-name is masked only when it looks like a secret (8 characters or more, not a plain
-word, number or path), so code that names a token stays readable. The journal is append-only, so this happens before the write.
+after names such as `password=` or `SECRET_KEY=` become `[redacted]`. A value after
+such a name stays only when it is clearly no secret: a keyword, a lowercase word, a
+reference such as `process.env.SESSION_SECRET` or `$GITHUB_TOKEN`, a short number, or
+a path after a name like `SECRET_FILE`. The journal is append-only, so this happens before the write.
 `export` masks entries written before this rule too, and writes your home folder as
 `~`.
 

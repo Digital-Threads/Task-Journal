@@ -101,9 +101,13 @@ classifier and everything that only served them are gone.
   tokens of known formats (AWS, GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe,
   Google, npm, JWT), private keys, the password in `scheme://user:password@`, a
   Bearer or Basic authorization, and the value after names such as `password=`,
-  `api_key:`, `SECRET_KEY=` or `--token` become `[redacted]`. A value after a name
-  is masked when it looks like a secret: 8 characters or more, and not a plain
-  word, a number or a path, so code that names a token stays as it is.
+  `api_key:`, `SECRET_KEY=` or `--token` become `[redacted]`. A value after such a
+  name stays only when it is clearly no secret: a keyword (`undefined`,
+  `required`), a lowercase word of up to 16 letters, a reference
+  (`process.env.SESSION_SECRET`, `$GITHUB_TOKEN`, `accessToken`), a number of up
+  to 4 digits or a longer one after a name that counts (`max_tokens`), or a path
+  or URL after a name that holds one (`SECRET_FILE=/run/secrets/db`), whose own
+  secrets are still masked.
   `export` in `md`, `json` and `html` masks entries written before this, and
   writes the home folder as `~`; `export --format sqlite` stays a full copy.
 - **A band above the prompt** shows the session's task and its line.
