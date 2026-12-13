@@ -41,6 +41,7 @@ import {
   parseCapture,
   parseCaptured,
   droppedLines,
+  noCapture,
   parsePick,
   parseState,
   pickPrompt,
@@ -493,7 +494,7 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    await noteFailed($, segment, 'the capture failed (the reply held no capture JSON)')
+    await noteFailed($, segment, noCapture('the capture', reply.text))
 
     return 'failed'
   }

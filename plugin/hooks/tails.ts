@@ -15,6 +15,7 @@ import {
   parseCaptured,
   parseExcerpt,
   droppedLines,
+  noCapture,
   type CliResult,
 } from './journal'
 
@@ -149,7 +150,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    await cli.noteFailed(segment, 'the tail capture failed (the reply held no capture JSON)', cwd)
+    await cli.noteFailed(segment, noCapture('the tail capture', reply.text), cwd)
 
     return 'failed'
   }

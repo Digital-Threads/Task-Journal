@@ -637,9 +637,9 @@ describe('capturing the conversation', () => {
 
     expect(captures(seen)).toHaveLength(0)
     expect(failures(seen)).toEqual([
-      ['task-journal', 'capture', '--session', 'session-1', '--from', STARTED, '--to', NOW, '--failed', 'the capture failed (the reply held no capture JSON)'],
+      ['task-journal', 'capture', '--session', 'session-1', '--from', STARTED, '--to', NOW, '--failed', 'the capture failed (the reply held no capture JSON): "I cannot say."'],
     ])
-    expect(seen.logged).toEqual(['task-journal: the capture failed (the reply held no capture JSON)'])
+    expect(seen.logged).toEqual(['task-journal: the capture failed (the reply held no capture JSON): "I cannot say."'])
   })
 
   test('two prompts do not', async ($, on) => {
@@ -1448,9 +1448,9 @@ describe("a session's tail", () => {
 
     expect(captures(seen)).toHaveLength(0)
     expect(storedTails(seen)).toEqual([TAIL])
-    expect(seen.logged).toEqual(['task-journal: the tail capture failed (the reply held no capture JSON)'])
+    expect(seen.logged).toEqual(['task-journal: the tail capture failed (the reply held no capture JSON): "I cannot say."'])
     expect(failures(seen)).toEqual([
-      ['task-journal', 'capture', '--session', 'session-0', '--from', TAIL.from, '--to', TAIL_EXCERPT.to, '--failed', 'the tail capture failed (the reply held no capture JSON)'],
+      ['task-journal', 'capture', '--session', 'session-0', '--from', TAIL.from, '--to', TAIL_EXCERPT.to, '--failed', 'the tail capture failed (the reply held no capture JSON): "I cannot say."'],
     ])
     expect(seen.cwds[seen.argv.findIndex((a) => a.includes('--failed'))]).toBe(TAIL.cwd)
   })

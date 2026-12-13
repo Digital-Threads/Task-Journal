@@ -96,6 +96,20 @@ export type Captured = { written: number; dropped: Dropped[]; state: JournalStat
 // How much of a dropped entry's text its log line shows.
 const DROPPED_CHARS = 100
 
+// Characters of a reply with no capture kept in the failure, to see what the
+// model wrote instead.
+const REPLY_CHARS = 200
+
+/** Why a reply held no capture, with the reply's start on one line; `what` names the capture. */
+export function noCapture(what: string, reply: string): string {
+  const text = reply.replace(/\s+/g, ' ').trim()
+  if (text === '') return `${what} failed (the reply was empty)`
+
+  const start = text.length > REPLY_CHARS ? `${text.slice(0, REPLY_CHARS - 1)}…` : text
+
+  return `${what} failed (the reply held no capture JSON): "${start}"`
+}
+
 /** One log line per entry a capture dropped; `what` names the capture. */
 export function droppedLines(what: string, dropped: Dropped[]): string[] {
   return dropped.map(d => {

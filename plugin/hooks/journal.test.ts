@@ -9,6 +9,7 @@ import {
   isTail,
   isWorkDone,
   journalTool,
+  noCapture,
   normalizeCommand,
   parseCandidates,
   parseCapture,
@@ -433,5 +434,13 @@ describe('tails', () => {
     expect(parseExcerpt('{"text":1,"to":null}')).toBe(null)
     expect(parseExcerpt('{"text":"x"}')).toBe(null)
     expect(parseExcerpt('not json')).toBe(null)
+  })
+})
+
+describe('a reply with no capture', () => {
+  test('its failure quotes the reply\'s start on one line', () => {
+    expect(noCapture('the capture', 'I cannot\n  say.')).toBe('the capture failed (the reply held no capture JSON): "I cannot say."')
+    expect(noCapture('the capture', 'x'.repeat(300))).toBe(`the capture failed (the reply held no capture JSON): "${'x'.repeat(199)}…"`)
+    expect(noCapture('the tail capture', '  ')).toBe('the tail capture failed (the reply was empty)')
   })
 })
