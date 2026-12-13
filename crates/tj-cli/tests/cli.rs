@@ -4213,3 +4213,34 @@ fn decisions_lists_the_agents_calls_since_a_day() {
         .assert()
         .failure();
 }
+
+#[test]
+fn brief_since_shows_only_what_is_new() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Since task"]);
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["event", &task, "--type", "finding", "--text", "A new fact"],
+    );
+
+    let all = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["brief", &task, "--since", "2000-01-01T00:00:00Z"],
+    );
+    assert!(
+        all.contains("Back to this task: what is new since"),
+        "{all}"
+    );
+    assert!(all.contains("A new fact"), "{all}");
+
+    let none = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["brief", &task, "--since", "2999-01-01T00:00:00Z"],
+    );
+    assert!(none.contains("nothing new since"), "{none}");
+    assert!(!none.contains("A new fact"), "{none}");
+}

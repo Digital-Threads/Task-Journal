@@ -334,20 +334,22 @@ fn decided_by_name(by: DecidedBy) -> &'static str {
 }
 
 /// The task's own events by time, without `open`, and without the ones a
-/// correction retired.
+/// correction retired; with `after`, only the ones written after it.
 fn history(
     conn: &Connection,
     task_id: &str,
+    after: Option<&str>,
     mode: PackMode,
     clipped: &mut bool,
 ) -> anyhow::Result<Vec<Entry>> {
     let mut stmt = conn.prepare(
         "SELECT event_id, timestamp, type, detail FROM events_index
          WHERE task_id=?1 AND type NOT IN ('open','amend') AND corrected_by IS NULL
+           AND (?2 IS NULL OR timestamp > ?2)
          ORDER BY timestamp ASC, event_id ASC",
     )?;
     let rows = stmt
-        .query_map(rusqlite::params![task_id], |r| {
+        .query_map(rusqlite::params![task_id, after], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -729,7 +731,7 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
             head.push_str(&render_where_we_are(conn, task_id, mode, &mut clipped)?);
             head.push_str(&render_line_decisions(conn, task_id, mode, &mut clipped)?);
             let tasks = render_line_tasks(conn, task_id, mode, &mut clipped)?;
-            let entries = history(conn, task_id, mode, &mut clipped)?;
+            let entries = history(conn, task_id, None, mode, &mut clipped)?;
 
             let (text, truncated) = fit(mode, &head, &entries, &tasks, clipped);
             let event_count: usize = conn.query_row(
@@ -766,6 +768,40 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
             truncated,
         },
     })
+}
+
+/// What a session that already read the task's brief gets when it comes
+/// back to the task: the task's entries written after `since` (an RFC 3339
+/// time), within the brief's budget, or one line when there are none.
+pub fn since(conn: &Connection, task_id: &str, since: &str) -> anyhow::Result<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(since)
+        .map_err(|e| anyhow::anyhow!("`since` must be an RFC 3339 time, got `{since}`: {e}"))?;
+    let after = at
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let when = at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+    let (title, status): (String, String) = conn
+        .query_row(
+            "SELECT title, status FROM tasks WHERE task_id=?1",
+            rusqlite::params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .with_context(|| format!("task not found: {task_id}"))?;
+
+    let mut clipped = false;
+    let title = clip_inline(&title, BRIEF_TITLE_CAP, &mut clipped);
+    let entries = history(conn, task_id, Some(&after), PackMode::Brief, &mut clipped)?;
+    if entries.is_empty() {
+        return Ok(format!(
+            "# {title}  [status: {status}]\n\nBack to this task: nothing new since {when}.\n"
+        ));
+    }
+
+    let head =
+        format!("# {title}  [status: {status}]\n\nBack to this task: what is new since {when}.\n");
+    let (text, _) = fit(PackMode::Brief, &head, &entries, "", clipped);
+
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -1201,6 +1237,41 @@ mod tests {
             assemble(&conn, "tj-t", PackMode::Brief).unwrap().text,
             first.text
         );
+    }
+
+    #[test]
+    fn since_lists_only_the_entries_written_after_it() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev_at("tj-t", EventType::Decision, "Old call", 1));
+        put(&conn, &ev_at("tj-t", EventType::Finding, "New fact", 5));
+
+        let text = since(&conn, "tj-t", "2026-01-01T00:03:00.000Z").unwrap();
+
+        assert!(text.starts_with("# T  [status: open]\n"), "{text}");
+        assert!(
+            text.contains("Back to this task: what is new since "),
+            "{text}"
+        );
+        assert!(section(&text, "History").contains("New fact"), "{text}");
+        assert!(!text.contains("Old call"), "{text}");
+        assert!(!text.contains("## Where we are"), "{text}");
+    }
+
+    #[test]
+    fn since_with_nothing_new_is_one_line() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev_at("tj-t", EventType::Decision, "Old call", 1));
+
+        let text = since(&conn, "tj-t", "2026-01-01T00:03:00+00:00").unwrap();
+
+        assert!(
+            text.starts_with("# T  [status: open]\n\nBack to this task: nothing new since "),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(since(&conn, "tj-t", "yesterday").is_err());
     }
 
     #[test]

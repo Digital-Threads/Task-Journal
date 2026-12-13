@@ -147,6 +147,7 @@ const FRESH: SessionMemory = {
   briefDue: true,
   anchor: null,
   hasActivity: false,
+  seen: {},
 }
 
 async function recall($: EngineInterface): Promise<SessionMemory> {
@@ -244,7 +245,8 @@ async function refresh($: EngineInterface): Promise<void> {
   // was resumed: other sessions may have moved its task on meanwhile, so the
   // agent gets a fresh brief with the next prompt.
   const isResumed = mod.session !== session && (memory.pinned !== null || memory.capturedTo !== null)
-  if (isResumed && !memory.briefDue) await remember($, () => ({ briefDue: true }))
+  const isSeenEmpty = Object.keys(memory.seen).length === 0
+  if (isResumed && (!memory.briefDue || !isSeenEmpty)) await remember($, () => ({ briefDue: true, seen: {} }))
 
   mod.session = session
   mod.state = state
@@ -370,8 +372,9 @@ async function pickTask($: EngineInterface, prompt: string, session: string): Pr
   return found.candidates.find(c => c.task_id === id) ?? null
 }
 
-async function briefOf($: EngineInterface, taskId: string): Promise<string | null> {
-  const result = await cli($, ['brief', taskId])
+// The task's brief, or with `since` only what is new in it since then.
+async function briefOf($: EngineInterface, taskId: string, since?: string): Promise<string | null> {
+  const result = await cli($, ['brief', taskId, ...(since === undefined ? [] : ['--since', since])])
   logFailure($, 'reading the brief', result)
 
   const text = result.kind === 'ok' ? result.stdout.trim() : ''
@@ -676,14 +679,22 @@ export const register: Register = (on, options) => {
     if (picked !== null) target = picked.task_id
     else if (memory.briefDue) target = memory.pinned ?? state.active?.task_id ?? null
 
-    const text = target === null ? null : await briefOf($, target)
+    // A task whose brief the model read already gets only what is new in it.
+    const at = new Date(await $.clock.now()).toISOString()
+    const text = target === null ? null : await briefOf($, target, memory.seen[target])
 
     // The brief is spent once it went with a task. A picked line's brief goes
     // once too (the pick runs on the first prompt only), but briefDue stays
     // true: the line is no task of the session, so the first real task the
     // capture creates still gets its brief. With no task at all it stays due too.
     const isSpent = picked === null ? target !== null : picked.kind === 'task'
-    if (isSpent) await remember($, () => ({ briefDue: false }))
+    const sent = text === null ? null : target
+    if (isSpent || sent !== null) {
+      await remember($, m => ({
+        ...(isSpent ? { briefDue: false } : {}),
+        ...(sent === null ? {} : { seen: { ...m.seen, [sent]: at } }),
+      }))
+    }
 
     return next(text === null ? e : { ...e, context: [...(e.context ?? []), briefContext(text)] })
   })
@@ -773,7 +784,7 @@ export const register: Register = (on, options) => {
     const compacted = await next(keep === null ? e : { ...e, instructions: e.instructions ? `${e.instructions}\n\n${keep}` : keep })
 
     // The summary replaces what the model read, the brief with it: it is due again.
-    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, () => ({ briefDue: true }))
+    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, () => ({ briefDue: true, seen: {} }))
 
     return compacted
   })

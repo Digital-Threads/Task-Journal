@@ -161,6 +161,7 @@ const FRESH: SessionMemory = {
   briefDue: false,
   anchor: null,
   hasActivity: false,
+  seen: {},
 }
 
 const candidate = (task_id: string, kind: 'task' | 'line' = 'task') => ({
@@ -822,6 +823,54 @@ describe('capturing the conversation', () => {
 
     expect(contextOf(seen, 3)).toEqual(briefFor('tj-new'))
     expect(seen.memory).toMatchObject({ pinned: 'tj-new', briefDue: false })
+  })
+
+  test('a task the session saw already gets only what is new when the session comes back to it', async ($, on) => {
+    const replies = [
+      { tasks: [{ task: { new: { title: 'Token cache', goal: 'Cache refresh tokens', line: null } }, entries: [] }] },
+      { tasks: [{ task: { id: 'tj-abc' }, entries: [] }] },
+    ]
+    const seen = attach(on, {
+      active: () => TASK,
+      forked: async () => ({ isAnswered: true, text: JSON.stringify(replies.shift()), usage: {} }),
+    })
+    await $.session.start(START)
+    await prompts($)
+    const firstAt = seen.memory?.seen['tj-abc']
+    expect(firstAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/)
+
+    await endTurn($)
+    await seen.clock.settle()
+    await submit($, 'Go on')
+    await prompts($, 2)
+    await endTurn($)
+    await seen.clock.settle()
+    await submit($, 'Back to the refresh')
+
+    const briefs = seen.argv.filter((a) => a[1] === 'brief')
+    expect(briefs).toEqual([
+      ['task-journal', 'brief', 'tj-abc'],
+      ['task-journal', 'brief', 'tj-new'],
+      ['task-journal', 'brief', 'tj-abc', '--since', firstAt as string],
+    ])
+  })
+
+  test('after a compaction or on resume the brief is whole again', async ($, on) => {
+    const seen = attach(on, {
+      candidates: [PICKED],
+      reply: 'tj-pick',
+      memory: { ...FRESH, pinned: 'tj-old', prompts: 1, seen: { 'tj-old': STARTED } },
+    })
+    await $.session.start(START)
+    await submit($, 'Where were we')
+
+    await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'hi', toolUses: [] }] } as never)
+    await submit($, 'Carry on')
+
+    expect(seen.argv.filter((a) => a[1] === 'brief')).toEqual([
+      ['task-journal', 'brief', 'tj-old'],
+      ['task-journal', 'brief', 'tj-old'],
+    ])
   })
 
   test('only one capture runs at a time', async ($, on) => {

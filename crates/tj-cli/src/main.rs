@@ -678,6 +678,10 @@ enum Commands {
         /// Output mode: brief|full (`compact` is the old name of `brief`).
         #[arg(long, default_value = "brief")]
         mode: String,
+        /// Only what is new since this time (RFC 3339): for a session that
+        /// read the brief already and comes back to the task.
+        #[arg(long, conflicts_with = "mode")]
+        since: Option<String>,
     },
     /// Append a typed event to a task.
     Event {
@@ -1122,7 +1126,11 @@ fn real_main() -> Result<()> {
                 }
             }
         },
-        Commands::Brief { task_id, mode } => {
+        Commands::Brief {
+            task_id,
+            mode,
+            since,
+        } => {
             let cwd = std::env::current_dir()?;
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
             let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
@@ -1140,6 +1148,10 @@ fn real_main() -> Result<()> {
                     print!("{}", tj_core::legacy::render_history(&task_id, &hits));
                     return Ok(());
                 }
+            }
+            if let Some(since) = since {
+                print!("{}", tj_core::pack::since(&conn, &task_id, &since)?);
+                return Ok(());
             }
             let pack = tj_core::pack::assemble(&conn, &task_id, pmode)?;
             print!("{}", pack.text);

@@ -28,6 +28,10 @@ export type SessionMemory = {
   // capture's mark, or the mark fell inside one: the segment holds something
   // to capture even with no prompt of the user's own and no work done.
   hasActivity: boolean
+  // When each task's brief last went to the model (ISO-8601, UTC), by task
+  // id: coming back to a task brings only what is new since. Emptied when
+  // the model may have lost what it read (a compaction, a resume).
+  seen: Record<string, string>
 }
 
 // What a session left uncaptured, kept in `$.store` (key `task-journal.tails`,

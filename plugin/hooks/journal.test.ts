@@ -390,6 +390,7 @@ describe('tails', () => {
     briefDue: false,
     anchor: null,
     hasActivity: false,
+    seen: {},
   }
   const where = { session: 's1', transcript: '/t/s1.jsonl', project: 'shop', cwd: '/work', at: 1_000 }
 
