@@ -4158,7 +4158,7 @@ fn why_lists_the_decisions_about_a_pr_or_a_file() {
     assert!(by_file.contains("Keep register.tsx small"), "{by_file}");
 
     let none = tj_out(xdg.path(), proj.path(), &["why", "nothing.rs"]);
-    assert_eq!(none, "No decision or rejection here is about nothing.rs.");
+    assert_eq!(none, "Nothing here is about nothing.rs.");
 
     // A folder with no journal gets an answer and no empty state DB.
     let elsewhere = assert_fs::TempDir::new().unwrap();
@@ -4442,4 +4442,131 @@ fn captures_lists_a_rule_without_a_mark() {
         text.contains("rule without a mark: Templates are en, ru and hy only"),
         "{text}"
     );
+}
+
+#[test]
+fn why_lists_the_tasks_then_the_decisions() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (line, task) = line_and_task(xdg.path(), proj.path());
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["event", &line, "--type", "finding", "--text", "x"],
+    );
+    decide(
+        xdg.path(),
+        proj.path(),
+        &task,
+        "Send the brief once",
+        "agent",
+        "#71",
+    );
+    let other = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["create", "Review", "--goal", "Read PR 71"],
+    );
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &other,
+            "--type",
+            "finding",
+            "--text",
+            "PR #71 needs a test",
+        ],
+    );
+
+    let out = tj_out(xdg.path(), proj.path(), &["why", "71"]);
+    let (tasks, decisions) = out.split_once("\n\n").expect(&out);
+    assert!(tasks.starts_with("Tasks:\n"), "{out}");
+    assert!(
+        tasks.contains(&format!("task {task} [open]: Fonts")),
+        "{out}"
+    );
+    assert!(tasks.contains(&format!("Line: {line} World")), "{out}");
+    assert!(
+        tasks.contains(&format!("task {other} [open]: Review")),
+        "{out}"
+    );
+    assert!(tasks.contains("Goal: Read PR 71"), "{out}");
+    assert!(decisions.contains("Send the brief once"), "{out}");
+}
+
+#[test]
+fn why_finds_a_decision_by_its_marks_folder() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+    let decision = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Templates are en, ru, hy only",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["mark", &decision, "--files", "templates/"],
+    );
+
+    let out = tj_out(xdg.path(), proj.path(), &["why", "templates/hy/index.html"]);
+    assert!(out.contains("Templates are en, ru, hy only"), "{out}");
+    assert!(out.contains("Mark: templates/"), "{out}");
+}
+
+#[test]
+fn decisions_lists_the_unmarked_rules() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (line, task) = line_and_task(xdg.path(), proj.path());
+    decide(xdg.path(), proj.path(), &line, "Bare line rule", "user", "");
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &line,
+            "--type",
+            "decision",
+            "--text",
+            "Marked line rule",
+            "--why",
+            "w",
+            "--decided-by",
+            "user",
+            "--topic",
+            "fonts",
+        ],
+    );
+    decide(xdg.path(), proj.path(), &task, "A task call", "agent", "");
+
+    let unmarked = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["decisions", "--rules", "--unmarked"],
+    );
+    assert!(unmarked.contains("Bare line rule"), "{unmarked}");
+    assert!(!unmarked.contains("Marked line rule"), "{unmarked}");
+    assert!(!unmarked.contains("A task call"), "{unmarked}");
+
+    let rules = tj_out(xdg.path(), proj.path(), &["decisions", "--rules"]);
+    assert!(
+        rules.contains("Bare line rule") && rules.contains("Marked line rule"),
+        "{rules}"
+    );
+    assert!(!rules.contains("A task call"), "{rules}");
 }

@@ -8,7 +8,7 @@
 use crate::db::TaskKind;
 use crate::event::Refs;
 use crate::passport::{self, DecidedBy};
-use crate::scope::{self, Mark};
+use crate::scope;
 use anyhow::Context;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -473,16 +473,6 @@ fn cache_format() -> String {
     format!("{PACK_FORMAT}+{}", today())
 }
 
-/// What a rule's mark says: `topic · file, file`, or either part alone.
-fn mark_label(mark: &Mark) -> String {
-    let files = mark.files.join(", ");
-    match &mark.topic {
-        Some(topic) if files.is_empty() => topic.clone(),
-        Some(topic) => format!("{topic} · {files}"),
-        None => files,
-    }
-}
-
 /// Whether some path of `a` and some path of `b` are the same file, or one
 /// is a folder holding the other.
 fn files_meet(a: &[String], b: &[String]) -> bool {
@@ -538,7 +528,7 @@ fn render_line_decisions(
         let label = if mark.is_empty() {
             String::new()
         } else {
-            format!(" [{}]", mark_label(&mark))
+            format!(" [{}]", mark.label())
         };
 
         if mode == PackMode::Full {

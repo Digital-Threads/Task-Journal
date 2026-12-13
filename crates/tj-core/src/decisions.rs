@@ -1,14 +1,16 @@
 //! Reading decisions back: the ones about a file, a commit or a PR
-//! (`task-journal why`, `task_search about=`), and the ones a given party
-//! made (`task-journal decisions`). A decision here is a `decision` or a
+//! (`task-journal why`, `task_search about=`) with the tasks where it
+//! appears, and the ones a given party made (`task-journal decisions`). A decision here is a `decision` or a
 //! `rejection` that no correction retired; one a later decision replaced is
 //! still listed, with what replaced it.
 
 use crate::event::Refs;
 use crate::passport::{self, DecidedBy, Passport};
+use crate::scope::Mark;
 use regex::Regex;
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 
 /// One decision as it is read back.
@@ -19,14 +21,32 @@ pub struct Found {
     pub task_title: String,
     /// The task's status: `open` or `closed`.
     pub task_status: String,
+    /// The task is a line: the decision is a rule of the line.
+    pub in_line_itself: bool,
     pub timestamp: String,
     /// `decision` or `rejection`.
     pub kind: String,
     pub text: String,
     pub passport: Passport,
     pub refs: Refs,
+    /// What it governs; see [`crate::scope::mark_of`].
+    pub mark: Mark,
     /// The decision that replaced this one, if one did.
     pub superseded_by: Option<String>,
+}
+
+/// A task in which something appears, for `task-journal why`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskHit {
+    pub task_id: String,
+    pub title: String,
+    pub goal: Option<String>,
+    /// `open` or `closed`.
+    pub status: String,
+    /// The line the task is in, as `(id, title)`.
+    pub line: Option<(String, String)>,
+    /// The task's latest entry.
+    pub last_at: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -40,7 +60,7 @@ struct Detail {
 /// Every decision of the journal, newest first.
 fn all(conn: &Connection) -> anyhow::Result<Vec<Found>> {
     let mut stmt = conn.prepare(
-        "SELECT e.event_id, e.task_id, t.title, t.status, e.timestamp, e.type, e.detail, d.superseded_by
+        "SELECT e.event_id, e.task_id, t.title, t.status, e.timestamp, e.type, e.detail, d.superseded_by, t.kind
          FROM events_index e
          JOIN tasks t ON t.task_id = e.task_id
          LEFT JOIN decisions d ON d.decision_id = e.event_id
@@ -58,34 +78,42 @@ fn all(conn: &Connection) -> anyhow::Result<Vec<Found>> {
                 r.get::<_, String>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut found = Vec::with_capacity(rows.len());
-    for (event_id, task_id, task_title, task_status, timestamp, kind, detail, superseded_by) in rows
+    for (
+        event_id,
+        task_id,
+        task_title,
+        task_status,
+        timestamp,
+        kind,
+        detail,
+        superseded_by,
+        task_kind,
+    ) in rows
     {
         let detail: Detail = detail
             .and_then(|d| serde_json::from_str(&d).ok())
             .unwrap_or_default();
-        let text = conn
-            .query_row(
-                "SELECT text FROM search_fts WHERE rowid=?1",
-                rusqlite::params![crate::db::fts_rowid(&event_id)],
-                |r| r.get::<_, String>(0),
-            )
-            .unwrap_or_default();
+        let text = text_of(conn, &event_id);
+        let mark = crate::scope::mark_of(conn, &event_id)?;
 
         found.push(Found {
             event_id,
             task_id,
             task_title,
             task_status,
+            in_line_itself: task_kind == "line",
             timestamp,
             kind,
             text,
             passport: passport::read(&detail.meta),
             refs: detail.refs,
+            mark,
             superseded_by,
         });
     }
@@ -93,28 +121,116 @@ fn all(conn: &Connection) -> anyhow::Result<Vec<Found>> {
     Ok(found)
 }
 
+fn text_of(conn: &Connection, event_id: &str) -> String {
+    conn.query_row(
+        "SELECT text FROM search_fts WHERE rowid=?1",
+        rusqlite::params![crate::db::fts_rowid(event_id)],
+        |r| r.get::<_, String>(0),
+    )
+    .unwrap_or_default()
+}
+
 /// The decisions about `what` (a file path, a commit or a PR), newest first,
-/// at most `limit`. See [`refers`] for what counts as about.
+/// at most `limit`. See [`refers`] for what counts as about; the files of a
+/// decision's mark count as its refs.
 pub fn about(conn: &Connection, what: &str, limit: usize) -> anyhow::Result<Vec<Found>> {
     Ok(all(conn)?
         .into_iter()
-        .filter(|f| refers(&f.refs, &f.text, what))
+        .filter(|f| {
+            let mut refs = f.refs.clone();
+            refs.files.extend(f.mark.files.iter().cloned());
+            refers(&refs, &f.text, what)
+        })
         .take(limit)
         .collect())
 }
 
-/// The decisions `by` made (anyone's when `None`) at or after `since` (an
-/// RFC 3339 UTC time as the journal writes it), newest first, at most `limit`.
-pub fn made(
-    conn: &Connection,
-    by: Option<DecidedBy>,
-    since: Option<&str>,
-    limit: usize,
-) -> anyhow::Result<Vec<Found>> {
+/// The tasks with an entry about `what`, newest first, at most `limit`: by
+/// the entry's refs, the artifacts the index took from it (commits, PR
+/// links, files, tracker ids) or its text. A corrected entry does not count.
+pub fn tasks_about(conn: &Connection, what: &str, limit: usize) -> anyhow::Result<Vec<TaskHit>> {
+    let rows: Vec<(String, String, Option<String>, Option<String>)> = conn
+        .prepare(
+            "SELECT event_id, task_id, detail, artifacts FROM events_index
+             WHERE corrected_by IS NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+
+    let issue = what.trim().trim_start_matches('#');
+    let mut hits = HashSet::new();
+    for (event_id, task_id, detail, artifacts) in rows {
+        if hits.contains(&task_id) {
+            continue;
+        }
+        let mut refs = detail
+            .and_then(|d| serde_json::from_str::<Detail>(&d).ok())
+            .unwrap_or_default()
+            .refs;
+        let artifacts: crate::artifacts::Artifacts = artifacts
+            .and_then(|a| serde_json::from_str(&a).ok())
+            .unwrap_or_default();
+        refs.commits.extend(artifacts.commit_hashes);
+        refs.prs.extend(artifacts.pr_urls);
+        refs.files.extend(artifacts.files);
+        let names_issue = artifacts
+            .linked_issues
+            .iter()
+            .any(|i| i.eq_ignore_ascii_case(issue));
+
+        if names_issue || refers(&refs, &text_of(conn, &event_id), what) {
+            hits.insert(task_id);
+        }
+    }
+
+    let mut tasks = Vec::with_capacity(hits.len());
+    for task_id in hits {
+        let (title, goal, status, last_at) = conn.query_row(
+            "SELECT title, goal, status, last_event_at FROM tasks WHERE task_id = ?1",
+            [&task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let line = crate::lines::line_of(conn, &task_id)?;
+        tasks.push(TaskHit {
+            task_id,
+            title,
+            goal,
+            status,
+            line,
+            last_at,
+        });
+    }
+    tasks.sort_by(|a, b| {
+        b.last_at
+            .cmp(&a.last_at)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
+    tasks.truncate(limit);
+
+    Ok(tasks)
+}
+
+/// Which decisions `made` lists.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Pick<'a> {
+    /// Only the calls this party made.
+    pub by: Option<DecidedBy>,
+    /// Only the calls at or after this RFC 3339 UTC time.
+    pub since: Option<&'a str>,
+    /// Only the decisions and rejections of lines themselves.
+    pub rules: bool,
+    /// Only the ones with an empty mark: no files and no topic.
+    pub unmarked: bool,
+}
+
+/// The decisions `pick` selects, newest first, at most `limit`.
+pub fn made(conn: &Connection, pick: Pick<'_>, limit: usize) -> anyhow::Result<Vec<Found>> {
     Ok(all(conn)?
         .into_iter()
-        .filter(|f| by.is_none() || f.passport.decided_by == by)
-        .filter(|f| since.is_none_or(|s| at_or_after(&f.timestamp, s)))
+        .filter(|f| pick.by.is_none() || f.passport.decided_by == pick.by)
+        .filter(|f| pick.since.is_none_or(|s| at_or_after(&f.timestamp, s)))
+        .filter(|f| !pick.rules || f.in_line_itself)
+        .filter(|f| !pick.unmarked || f.mark.is_empty())
         .take(limit)
         .collect())
 }
@@ -145,18 +261,18 @@ pub fn refers(refs: &Refs, text: &str, what: &str) -> bool {
         return false;
     }
 
-    let by_ref = refs
-        .files
-        .iter()
-        .chain(&refs.commits)
-        .chain(&refs.prs)
-        .map(|r| norm(r))
-        .any(|r| {
-            r == wanted
-                || r.ends_with(&format!("/{wanted}"))
-                || wanted.ends_with(&format!("/{r}"))
-                || (is_hash(&r) && is_hash(&wanted) && prefixes(&r, &wanted))
-        });
+    // A file ref ending in `/` is a folder: it covers what is in it.
+    let folders = refs.files.iter().map(|f| (f, f.trim().ends_with('/')));
+    let others = refs.commits.iter().chain(&refs.prs).map(|r| (r, false));
+    let by_ref = folders.chain(others).any(|(r, folder)| {
+        let r = norm(r);
+        r == wanted
+            || r.ends_with(&format!("/{wanted}"))
+            || wanted.ends_with(&format!("/{r}"))
+            || (is_hash(&r) && is_hash(&wanted) && prefixes(&r, &wanted))
+            || (folder
+                && (wanted.starts_with(&format!("{r}/")) || wanted.contains(&format!("/{r}/"))))
+    });
 
     by_ref || in_text(text, &wanted)
 }
@@ -218,16 +334,42 @@ fn as_whole(text: &str, name: &str) -> bool {
     })
 }
 
-/// A decision as the CLI prints it and `task_search about=` returns it:
-/// when, what and where, then its passport.
-pub fn render(f: &Found) -> String {
-    let when = chrono::DateTime::parse_from_rfc3339(&f.timestamp)
+/// `at` (RFC 3339) in local time to the minute; as given when it does not
+/// parse.
+fn local(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at)
         .map(|t| {
             t.with_timezone(&chrono::Local)
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
         })
-        .unwrap_or_else(|_| f.timestamp.clone());
+        .unwrap_or_else(|_| at.to_string())
+}
+
+/// A task as `task-journal why` prints it: when it last moved, its id,
+/// status and title, then its goal and its line.
+pub fn render_task(t: &TaskHit) -> String {
+    let mut out = format!(
+        "{}  task {} [{}]: {}\n",
+        local(&t.last_at),
+        t.task_id,
+        t.status,
+        t.title
+    );
+    if let Some(goal) = t.goal.as_deref().filter(|g| !g.trim().is_empty()) {
+        out.push_str(&format!("  Goal: {goal}\n"));
+    }
+    if let Some((id, title)) = &t.line {
+        out.push_str(&format!("  Line: {id} {title}\n"));
+    }
+
+    out
+}
+
+/// A decision as the CLI prints it and `task_search about=` returns it:
+/// when, what and where, then its passport.
+pub fn render(f: &Found) -> String {
+    let when = local(&f.timestamp);
     let mut out = format!(
         "{when}  {} {}  task {}: {}\n{}\n",
         f.kind, f.event_id, f.task_id, f.task_title, f.text
@@ -243,6 +385,10 @@ pub fn render(f: &Found) -> String {
             DecidedBy::Together => "together",
         };
         out.push_str(&format!("Decided by: {by}\n"));
+    }
+    // A mark that only repeats the refs' files says nothing new.
+    if f.mark.topic.is_some() || (!f.mark.is_empty() && f.mark.files != f.refs.files) {
+        out.push_str(&format!("Mark: {}\n", f.mark.label()));
     }
     if let Some(quote) = &f.passport.quote {
         out.push_str(&format!("Quote: \"{quote}\"\n"));
@@ -395,20 +541,64 @@ mod tests {
 
         let texts = |found: Vec<Found>| found.into_iter().map(|f| f.text).collect::<Vec<_>>();
         assert_eq!(
-            texts(made(&conn, Some(DecidedBy::Agent), None, 10).unwrap()),
+            texts(
+                made(
+                    &conn,
+                    Pick {
+                        by: Some(DecidedBy::Agent),
+                        since: None,
+                        ..Pick::default()
+                    },
+                    10
+                )
+                .unwrap()
+            ),
             ["Agent late", "Agent early"]
         );
         assert_eq!(
-            texts(made(&conn, None, Some("2026-12-05T00:00:00.000Z"), 10).unwrap()),
+            texts(
+                made(
+                    &conn,
+                    Pick {
+                        by: None,
+                        since: Some("2026-12-05T00:00:00.000Z"),
+                        ..Pick::default()
+                    },
+                    10
+                )
+                .unwrap()
+            ),
             ["Agent late", "User late"]
         );
         // The same moment with an offset, and without milliseconds.
         assert_eq!(
-            texts(made(&conn, None, Some("2026-12-05T14:00:00+04:00"), 10).unwrap()),
+            texts(
+                made(
+                    &conn,
+                    Pick {
+                        by: None,
+                        since: Some("2026-12-05T14:00:00+04:00"),
+                        ..Pick::default()
+                    },
+                    10
+                )
+                .unwrap()
+            ),
             ["Agent late", "User late"]
         );
         assert_eq!(
-            texts(made(&conn, None, Some("2026-12-05T10:00:00Z"), 10).unwrap()),
+            texts(
+                made(
+                    &conn,
+                    Pick {
+                        by: None,
+                        since: Some("2026-12-05T10:00:00Z"),
+                        ..Pick::default()
+                    },
+                    10
+                )
+                .unwrap()
+            ),
             ["Agent late", "User late"]
         );
     }
@@ -423,13 +613,158 @@ mod tests {
         put(&conn, &old);
         put(&conn, &new);
 
-        let found = made(&conn, None, None, 10).unwrap();
+        let found = made(
+            &conn,
+            Pick {
+                by: None,
+                since: None,
+                ..Pick::default()
+            },
+            10,
+        )
+        .unwrap();
         let replaced = found.iter().find(|f| f.text == "Use A").unwrap();
         assert_eq!(
             replaced.superseded_by.as_deref(),
             Some(new.event_id.as_str())
         );
         assert!(render(replaced).contains(&format!("Replaced by: {}", new.event_id)));
+    }
+
+    #[test]
+    fn a_folder_ref_matches_a_file_in_it() {
+        let r = refs(&["templates/"], &[], &[]);
+
+        for what in [
+            "templates/x.html",
+            "templates/hy/index.html",
+            "/home/u/app/templates/x.html",
+            "templates",
+        ] {
+            assert!(refers(&r, "", what), "{what}");
+        }
+        for what in ["templates.rs", "templatesx/a.html", "other/x.html"] {
+            assert!(!refers(&r, "", what), "{what}");
+        }
+    }
+
+    #[test]
+    fn about_finds_a_decision_by_its_marks_folder() {
+        let (_d, conn) = db();
+        open(&conn, "tj-a", "Task A");
+        let e = call(
+            "tj-a",
+            EventType::Decision,
+            "Templates are en, ru, hy only",
+            "user",
+            1,
+        );
+        put(&conn, &e);
+        let mut mark = Event::new(
+            "tj-a",
+            EventType::Amend,
+            Author::User,
+            Source::Cli,
+            "mark".into(),
+        );
+        mark.meta = serde_json::json!({ "decision": e.event_id, "files": ["templates/"], "topic": "templates" });
+        put(&conn, &mark);
+
+        let found = about(&conn, "templates/hy/index.html", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].event_id, e.event_id);
+    }
+
+    #[test]
+    fn tasks_about_finds_a_task_by_a_commit_a_pr_a_tracker_id_and_a_file() {
+        let (_d, conn) = db();
+        let at = |task: &str, kind: EventType, text: &str, day: u32| {
+            let mut e = Event::new(task, kind, Author::Agent, Source::Cli, text.into());
+            e.timestamp = format!("2026-12-{day:02}T10:00:00.000Z");
+            e
+        };
+        let mut line = at("tj-l", EventType::Open, "x", 1);
+        line.meta = serde_json::json!({ "title": "World", "kind": "line" });
+        put(&conn, &line);
+        for (task, day) in [("tj-a", 2), ("tj-b", 3), ("tj-d", 5), ("tj-e", 6)] {
+            let mut e = at(task, EventType::Open, "x", day);
+            e.meta = serde_json::json!({ "title": format!("Task {task}"), "goal": "G" });
+            put(&conn, &e);
+        }
+        let mut c = at("tj-c", EventType::Open, "x", 4);
+        c.meta = serde_json::json!({ "title": "Task tj-c", "parent_id": "tj-l" });
+        put(&conn, &c);
+
+        let mut commit = at("tj-a", EventType::Finding, "fixed it", 7);
+        commit.refs.commits = vec!["1a2b3c4d".into()];
+        put(&conn, &commit);
+        let mut close = at("tj-b", EventType::Close, "done", 8);
+        close.meta =
+            serde_json::json!({ "artifacts": { "pr_urls": ["https://github.com/o/r/pull/71"] } });
+        put(&conn, &close);
+        put(
+            &conn,
+            &at("tj-c", EventType::Finding, "Fixed DEV-4173 in the API", 9),
+        );
+        let mut file = at("tj-d", EventType::Finding, "read it", 10);
+        file.refs.files = vec!["src/a.rs".into()];
+        put(&conn, &file);
+        let wrong = at("tj-e", EventType::Finding, "touches src/a.rs", 11);
+        put(&conn, &wrong);
+        let mut fix = at("tj-e", EventType::Correction, "no", 12);
+        fix.corrects = Some(wrong.event_id.clone());
+        put(&conn, &fix);
+
+        let ids = |what: &str| {
+            tasks_about(&conn, what, 10)
+                .unwrap()
+                .into_iter()
+                .map(|h| h.task_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("1a2b3c4"), ["tj-a"]);
+        assert_eq!(ids("71"), ["tj-b"]);
+        assert_eq!(ids("DEV-4173"), ["tj-c"]);
+        assert_eq!(ids("src/a.rs"), ["tj-d"]);
+        assert!(ids("nothing.rs").is_empty());
+
+        let c = &tasks_about(&conn, "DEV-4173", 10).unwrap()[0];
+        assert_eq!(c.line, Some(("tj-l".to_string(), "World".to_string())));
+        assert_eq!(c.status, "open");
+        let a = &tasks_about(&conn, "1a2b3c4", 10).unwrap()[0];
+        assert_eq!(a.goal.as_deref(), Some("G"));
+        assert_eq!(a.title, "Task tj-a");
+    }
+
+    #[test]
+    fn render_shows_the_mark() {
+        let (_d, conn) = db();
+        open(&conn, "tj-a", "Task A");
+        let mut e = call("tj-a", EventType::Decision, "One font", "user", 1);
+        e.meta["topic"] = serde_json::json!("templates");
+        e.refs.files = vec!["templates/".into()];
+        put(&conn, &e);
+        let mut plain = call("tj-a", EventType::Decision, "Read it", "agent", 2);
+        plain.refs.files = vec!["src/a.rs".into()];
+        put(&conn, &plain);
+
+        let found = made(
+            &conn,
+            Pick {
+                by: None,
+                since: None,
+                ..Pick::default()
+            },
+            2,
+        )
+        .unwrap();
+        let marked = render(found.iter().find(|f| f.text == "One font").unwrap());
+        assert!(
+            marked.contains("Decided by: user\nMark: templates · templates/\n"),
+            "{marked}"
+        );
+        let unmarked = render(found.iter().find(|f| f.text == "Read it").unwrap());
+        assert!(!unmarked.contains("Mark:"), "{unmarked}");
     }
 
     #[test]
@@ -441,7 +776,18 @@ mod tests {
         e.refs.prs = vec!["#71".into()];
         put(&conn, &e);
 
-        let text = render(&made(&conn, None, None, 1).unwrap()[0]);
+        let text = render(
+            &made(
+                &conn,
+                Pick {
+                    by: None,
+                    since: None,
+                    ..Pick::default()
+                },
+                1,
+            )
+            .unwrap()[0],
+        );
         assert!(
             text.contains(&format!(
                 "decision {}  task tj-a: Task A\nShip as 1.0\n",

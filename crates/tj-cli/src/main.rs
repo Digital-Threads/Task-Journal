@@ -873,8 +873,9 @@ enum Commands {
         #[arg(long, conflicts_with = "event_type")]
         archive: bool,
     },
-    /// The decisions and rejections about a file, a commit or a PR, newest
-    /// first: the ones that have it in their refs or name it in their text.
+    /// The tasks where a file, a commit, a PR or a tracker id appears, then
+    /// the decisions and rejections about it, newest first: the ones that
+    /// have it in their refs or their mark or name it in their text.
     Why {
         /// A file path (relative or full), a commit hash (7 digits or more)
         /// or a PR (its number, `#number` or URL).
@@ -895,6 +896,12 @@ enum Commands {
         /// The calls of every project on this machine, not just this one.
         #[arg(long)]
         all_projects: bool,
+        /// Only the rules: the decisions and rejections of lines themselves.
+        #[arg(long)]
+        rules: bool,
+        /// Only the ones with no mark: no files and no topic.
+        #[arg(long)]
+        unmarked: bool,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -1737,12 +1744,25 @@ fn real_main() -> Result<()> {
             }
         }
         Commands::Why { what, limit } => {
-            let found = match project_journal()? {
-                Some(conn) => tj_core::decisions::about(&conn, &what, limit)?,
-                None => Vec::new(),
+            let (tasks, found) = match project_journal()? {
+                Some(conn) => (
+                    tj_core::decisions::tasks_about(&conn, &what, limit)?,
+                    tj_core::decisions::about(&conn, &what, limit)?,
+                ),
+                None => (Vec::new(), Vec::new()),
             };
-            if found.is_empty() {
-                println!("No decision or rejection here is about {what}.");
+            if tasks.is_empty() && found.is_empty() {
+                println!("Nothing here is about {what}.");
+            }
+
+            if !tasks.is_empty() {
+                println!("Tasks:");
+                for t in &tasks {
+                    print!("{}", tj_core::decisions::render_task(t));
+                }
+                if !found.is_empty() {
+                    println!();
+                }
             }
             print_decisions(&found);
         }
@@ -1750,15 +1770,23 @@ fn real_main() -> Result<()> {
             by,
             since,
             all_projects,
+            rules,
+            unmarked,
             limit,
         } => {
             let since = since.as_deref().map(since_time).transpose()?;
+            let pick = tj_core::decisions::Pick {
+                by,
+                since: since.as_deref(),
+                rules,
+                unmarked,
+            };
             let mut found = Vec::new();
             if all_projects {
                 let state_dir = tj_core::paths::state_dir()?;
                 for hash in tj_core::db::list_all_projects(&state_dir)? {
                     let made = journal_of(&hash).and_then(|conn| match conn {
-                        Some(conn) => tj_core::decisions::made(&conn, by, since.as_deref(), limit),
+                        Some(conn) => tj_core::decisions::made(&conn, pick, limit),
                         None => Ok(Vec::new()),
                     });
                     match made {
@@ -1769,7 +1797,7 @@ fn real_main() -> Result<()> {
                 found.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
                 found.truncate(limit);
             } else if let Some(conn) = project_journal()? {
-                found = tj_core::decisions::made(&conn, by, since.as_deref(), limit)?;
+                found = tj_core::decisions::made(&conn, pick, limit)?;
             }
 
             if found.is_empty() {

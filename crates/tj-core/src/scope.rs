@@ -57,6 +57,16 @@ impl Mark {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty() && self.topic.is_none()
     }
+
+    /// `topic · file, file`, or either part alone.
+    pub fn label(&self) -> String {
+        let files = self.files.join(", ");
+        match &self.topic {
+            Some(topic) if files.is_empty() => topic.clone(),
+            Some(topic) => format!("{topic} · {files}"),
+            None => files,
+        }
+    }
 }
 
 /// The `refs.files` of an `events_index.detail`.

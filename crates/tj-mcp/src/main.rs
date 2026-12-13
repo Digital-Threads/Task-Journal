@@ -227,9 +227,10 @@ pub struct TaskSearchParams {
     /// Search the journal kept by versions before 1.0 (read-only): the old
     /// logs of the project and of its git worktrees.
     pub archive: Option<bool>,
-    /// A file path, a commit or a PR: lists the decisions and rejections
-    /// about it instead of tasks, newest first; each hit's `kind` is the
-    /// entry's type and `text` the entry with its why. `query` is ignored.
+    /// A file path, a commit, a PR or a tracker id: lists the decisions and
+    /// rejections about it, newest first, each hit's `kind` the entry's type
+    /// and `text` the entry with its why; then the tasks where it appears,
+    /// `kind` `task`. `query` is ignored.
     pub about: Option<String>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -296,6 +297,19 @@ fn about_search_hit(found: &tj_core::decisions::Found) -> TaskSearchHit {
         goal: None,
         kind: Some(found.kind.clone()),
         text: Some(tj_core::decisions::render(found)),
+    }
+}
+
+/// A task where `about` appears, after the decision hits: `kind` is `task`.
+fn task_about_hit(hit: &tj_core::decisions::TaskHit) -> TaskSearchHit {
+    TaskSearchHit {
+        task_id: hit.task_id.clone(),
+        title: hit.title.clone(),
+        status: hit.status.clone(),
+        last_event_at: hit.last_at.clone(),
+        goal: hit.goal.clone(),
+        kind: Some("task".into()),
+        text: None,
     }
 }
 
@@ -544,7 +558,7 @@ impl TaskJournalServer {
 
     #[tool(
         name = "task_search",
-        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit. `about`: a file path, commit or PR — lists the decisions and rejections about it instead, each with its why in `text`."
+        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit. `about`: a file path, commit, PR or tracker id — lists the decisions and rejections about it instead, each with its why in `text`, then the tasks where it appears (`kind` task)."
     )]
     async fn task_search(
         &self,
@@ -585,8 +599,11 @@ impl TaskJournalServer {
                         .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
                     let found = tj_core::decisions::about(&conn, what, 50)?;
+                    let tasks = tj_core::decisions::tasks_about(&conn, what, 50)?;
 
-                    return Ok(found.iter().map(about_search_hit).collect());
+                    let mut hits = found.iter().map(about_search_hit).collect::<Vec<_>>();
+                    hits.extend(tasks.iter().map(task_about_hit));
+                    return Ok(hits);
                 }
                 if p.archive == Some(true) {
                     if p.status.is_some() || p.event_type.is_some() {
@@ -2371,7 +2388,11 @@ mod tests {
             .await
             .unwrap()
             .0;
-        assert_eq!(res.tasks.len(), 2, "one hit per decision");
+        let decisions = res
+            .tasks
+            .iter()
+            .filter(|t| t.kind.as_deref() == Some("decision"));
+        assert_eq!(decisions.count(), 2, "one hit per decision");
         assert_eq!(res.results, std::slice::from_ref(&task), "each task once");
         // Two writes in one millisecond have no set order: find the hit.
         let hit = res
@@ -2399,6 +2420,41 @@ mod tests {
             }))
             .await;
         assert!(both.is_err(), "`about` reads the new journal only");
+    }
+
+    #[tokio::test]
+    async fn task_search_about_lists_tasks_too() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Review PR").await;
+        server
+            .event_add(Parameters(EventAddParams {
+                task_id: task.clone(),
+                event_type: "finding".into(),
+                text: "PR #72 needs a test".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let res = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("72".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let hits: Vec<_> = res
+            .tasks
+            .iter()
+            .filter(|t| t.kind.as_deref() == Some("task"))
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", res.tasks);
+        assert_eq!(hits[0].task_id, task);
+        assert_eq!(hits[0].title, "Review PR");
+        assert_eq!(hits[0].status, "open");
+        assert_eq!(res.results, [task]);
     }
 
     #[test]
