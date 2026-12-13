@@ -2,6 +2,7 @@ import { describe, expect, test } from 'claude-code/testing'
 
 import {
   capturePrompt,
+  commitOf,
   compactInstruction,
   isCheckCommand,
   isOwnPrompt,
@@ -18,6 +19,8 @@ import {
   parsePick,
   parseState,
   pickPrompt,
+  prsOf,
+  relativeTo,
   sectionText,
   statusText,
   tailOf,
@@ -167,8 +170,8 @@ const CANDIDATES = JSON.stringify({
 })
 
 const LIST: Candidate[] = [
-  { task_id: 'tj-abc', title: 'Fix refresh', goal: 'Stop dropping the token', kind: 'task', line: null },
-  { task_id: 'tj-line', title: 'Template factory', goal: null, kind: 'line', line: null },
+  { task_id: 'tj-abc', title: 'Fix refresh', goal: 'Stop dropping the token', kind: 'task', line: null, topic: null },
+  { task_id: 'tj-line', title: 'Template factory', goal: null, kind: 'line', line: null, topic: null },
 ]
 
 describe('parseCandidates', () => {
@@ -194,7 +197,23 @@ describe('parseCandidates', () => {
       current: null,
       candidates: [],
       recorded: [],
+      topics: {},
     })
+  })
+
+  test('reads the topics of the lines, of the task and of the candidates', () => {
+    const c = parseCandidates(
+      JSON.stringify({
+        schema: 'tj-candidates/1',
+        current: { task_id: 'tj-now', title: 'Now', line: 'tj-line', topic: 'auth', recent: [] },
+        candidates: [{ task_id: 'tj-abc', title: 'Fix', kind: 'task', line: 'tj-line', topic: 'tokens' }, { task_id: 'tj-def', title: 'Other' }],
+        topics: { 'tj-line': ['auth', 'tokens', 7], 'tj-empty': [], 'tj-bad': 'auth' },
+      }),
+    )
+
+    expect(c?.current?.topic).toBe('auth')
+    expect(c?.candidates.map((x) => x.topic)).toEqual(['tokens', null])
+    expect(c?.topics).toEqual({ 'tj-line': ['auth', 'tokens'], 'tj-empty': [] })
   })
 
   test('rejects garbage, other schemas and entries without an id', () => {
@@ -311,11 +330,49 @@ describe('parseCapture', () => {
   })
 })
 
+describe('commitOf', () => {
+  test('reads the hash of a commit, a first one included', () => {
+    expect(commitOf('[main 1a2b3c4] Fix\n 1 file changed, 2 insertions(+)')).toBe('1a2b3c4')
+    expect(commitOf('[feat/x (root-commit) 9f8e7d6] Init')).toBe('9f8e7d6')
+  })
+
+  test('no commit is null', () => {
+    expect(commitOf('On branch main\nnothing to commit, working tree clean')).toBe(null)
+  })
+})
+
+describe('prsOf', () => {
+  test('reads the pull request addresses gh prints', () => {
+    const output = 'Creating pull request for feat/x into main in o/r\n\nhttps://github.com/o/r/pull/71\n'
+
+    expect(prsOf(output)).toEqual(['https://github.com/o/r/pull/71'])
+    expect(prsOf('✓ Merged pull request #71')).toEqual([])
+  })
+})
+
+describe('relativeTo', () => {
+  test('a file under the root is given from the root', () => {
+    expect(relativeTo('/work', '/work/src/a.rs')).toBe('src/a.rs')
+    expect(relativeTo('/work/', '/work/src/a.rs')).toBe('src/a.rs')
+    expect(relativeTo('C:\\work', 'C:\\work\\src\\a.rs')).toBe('src/a.rs')
+  })
+
+  test('a file outside the root, or one that climbs out of it, is null', () => {
+    expect(relativeTo('/work', '/elsewhere/x')).toBe(null)
+    expect(relativeTo('/work', '/workshop/x')).toBe(null)
+    expect(relativeTo('/work', '../x')).toBe(null)
+    expect(relativeTo('/work', '/work/../x')).toBe(null)
+    expect(relativeTo('/work', '/work')).toBe(null)
+  })
+})
+
+const NO_FACTS = { files: [], commits: [], prs: [] }
+
 describe('capturePrompt', () => {
   const candidates = parseCandidates(CANDIDATES) as Candidates
 
   test('names the mark, what is recorded, the candidates, the last answer and the JSON asked for', () => {
-    const text = capturePrompt({ candidates, lastAnswer: 'Moved the token check to the refresh handler', from: '2026-12-12T10:00:00.000Z', anchor: null })
+    const text = capturePrompt({ candidates, lastAnswer: 'Moved the token check to the refresh handler', from: '2026-12-12T10:00:00.000Z', anchor: null, facts: NO_FACTS })
 
     expect(text).toContain('2026-12-12T10:00:00.000Z')
     expect(text).toContain('tj-now')
@@ -329,15 +386,15 @@ describe('capturePrompt', () => {
   })
 
   test('no mark means the whole conversation', () => {
-    expect(capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null })).toContain('whole conversation')
+    expect(capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })).toContain('whole conversation')
   })
 
   test('a long answer is cut', () => {
-    expect(capturePrompt({ candidates, lastAnswer: 'x'.repeat(100_000), from: null, anchor: null }).length).toBeLessThan(15_000)
+    expect(capturePrompt({ candidates, lastAnswer: 'x'.repeat(100_000), from: null, anchor: null, facts: NO_FACTS }).length).toBeLessThan(15_000)
   })
 
   test("everything the session recorded counts as recorded, once, whatever its task", () => {
-    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null })
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
 
     expect(text).toContain('ev-2 tj-line decision: One auth client for the line')
     expect(text).toContain('ev-3 tj-abc finding: The token expires after 5 minutes')
@@ -345,7 +402,7 @@ describe('capturePrompt', () => {
   })
 
   test('the mark is the message the segment starts with, whoever sent it', () => {
-    const text = capturePrompt({ candidates, lastAnswer: '', from: '2026-12-12T10:00:00.000Z', anchor: 'Now make the "refresh" retry' })
+    const text = capturePrompt({ candidates, lastAnswer: '', from: '2026-12-12T10:00:00.000Z', anchor: 'Now make the "refresh" retry', facts: NO_FACTS })
 
     expect(text).toContain('from the message that begins "Now make the \\"refresh\\" retry"')
     expect(text).not.toContain("the user's message")
@@ -353,7 +410,7 @@ describe('capturePrompt', () => {
   })
 
   test('a replaced decision is named by its id, and only the user closes a task', () => {
-    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null })
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
 
     expect(text).toContain(
       'When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry\'s id; the old one then stops counting.',
@@ -363,6 +420,42 @@ describe('capturePrompt', () => {
       'close: only when the user says in words that the task is finished or dropped. A commit, a push or passing tests finish a step, not the task — write a checkpoint instead.',
     )
     expect(text).not.toContain('close: only when the user said the task is done')
+  })
+
+  test("the capture prompt lists the lines' topics and asks for topics", () => {
+    const topics = { ...candidates, topics: { 'tj-line': ['auth', 'tokens'], 'tj-empty': [] } }
+    const text = capturePrompt({ candidates: topics, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).toContain('Topics of the lines:\ntj-line: auth, tokens\ntj-empty: (none)')
+    expect(text).toContain('{"id": "tj-…", "topic": "…"}')
+    expect(text).toContain('"topic": "…" | null')
+    expect(text).toContain(
+      '- topic: one or two lowercase words for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. A decision with for_line true always gets files and a topic.',
+    )
+  })
+
+  test('the topic of the task and of each candidate is shown', () => {
+    const withTopics = {
+      ...candidates,
+      current: { ...(candidates.current as NonNullable<Candidates['current']>), line: 'tj-line', topic: 'auth' },
+      candidates: candidates.candidates.map((c) => (c.task_id === 'tj-abc' ? { ...c, topic: 'tokens' } : c)),
+    }
+    const text = capturePrompt({ candidates: withTopics, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).toContain('tj-now (in line tj-line, topic auth): Current work')
+    expect(text).toContain('- tj-abc (task in line tj-line, topic tokens): Fix refresh')
+  })
+
+  test('the capture prompt lists the facts of the segment, (none) where there are none', () => {
+    const facts = { files: ['src/a.rs', '/etc/hosts'], commits: ['1a2b3c4'], prs: [] }
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts })
+
+    expect(text).toContain(
+      'Facts of this segment (files read or changed, commits, pull requests):\nfiles: src/a.rs, /etc/hosts\ncommits: 1a2b3c4\nprs: (none)',
+    )
+    expect(text).toContain(
+      '- files: what the entry is about — code that changed, a document the work followed — paths from the project root; a folder ends with / when a rule holds for all of it. Take them from the facts below and the conversation; not every file that was read.',
+    )
   })
 })
 

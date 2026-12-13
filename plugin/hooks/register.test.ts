@@ -688,6 +688,38 @@ describe('capturing the conversation', () => {
     expect(seen.memory).toMatchObject({ workDone: false, capturedTo: NOW })
   })
 
+  test("a capture gets the segment's files, commits and PRs, and the next one starts with none", async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    on('tool.call', (_$, e) => {
+      const { command } = e as unknown as { command?: string }
+      if (command === undefined) return { result: {} } as never
+
+      const stdout = command.startsWith('git commit') ? '[main 1a2b3c4] x\n 1 file changed' : 'https://github.com/o/r/pull/71\n'
+
+      return { result: { stdout, stderr: '' } } as never
+    })
+    await $.session.start(START)
+    await submit($)
+
+    await $.tool.call({ tool: 'Read', file_path: '/work/src/a.rs' } as never)
+    await $.tool.call({ tool: 'Edit', file_path: '/work/src/b.rs', old_string: 'a', new_string: 'b' } as never)
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m x' } as never)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --title x --body y' } as never)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(String(seen.forks[0]?.prompt)).toContain(
+      'files: src/a.rs, src/b.rs\ncommits: 1a2b3c4\nprs: https://github.com/o/r/pull/71',
+    )
+
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(2)
+    expect(String(seen.forks[1]?.prompt)).toContain('files: (none)\ncommits: (none)\nprs: (none)')
+  })
+
   test('a failing then passing test run triggers a capture', async ($, on) => {
     const seen = attach(on, { active: () => TASK })
     let isFixed = false

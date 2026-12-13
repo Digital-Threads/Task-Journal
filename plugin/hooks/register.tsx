@@ -31,6 +31,7 @@ import {
   anchorOf,
   briefContext,
   capturePrompt,
+  commitOf,
   compactInstruction,
   isCheckCommand,
   isOwnPrompt,
@@ -45,6 +46,8 @@ import {
   parsePick,
   parseState,
   pickPrompt,
+  prsOf,
+  relativeTo,
   sectionText,
   statusText,
   tailOf,
@@ -113,6 +116,11 @@ const mod = {
   // The files the main thread read or changed since the last capture: a sign
   // of which task the work is on.
   files: new Set<string>(),
+  // The commits made and the pull requests opened or merged since the last
+  // capture, from the output of the commands that made them: facts the
+  // capture's model may link its entries to.
+  commits: new Set<string>(),
+  prs: new Set<string>(),
   // The main thread's last answer. A fork replays the request that produced
   // it, so the answer itself is not in what the fork reads.
   lastAnswer: '',
@@ -346,12 +354,15 @@ async function ask($: EngineInterface, prompt: string): Promise<string> {
   }
 }
 
-async function branchOf($: EngineInterface, cwd: string): Promise<string | null> {
+// The branch and the working copy's root of the repository `cwd` is in.
+async function repoOf($: EngineInterface, cwd: string): Promise<{ branch: string | null; root: string | null }> {
   try {
-    return (await $.vcs.detect({ path: cwd }))?.branch ?? null
+    const found = await $.vcs.detect({ path: cwd })
+
+    return { branch: found?.branch ?? null, root: found?.root ?? null }
   } catch {
     // No repository, or none the engine can read: the branch is no sign then.
-    return null
+    return { branch: null, root: null }
   }
 }
 
@@ -359,7 +370,7 @@ async function branchOf($: EngineInterface, cwd: string): Promise<string | null>
 // candidates and the small model names one of them.
 async function pickTask($: EngineInterface, prompt: string, session: string): Promise<Candidate | null> {
   const cwd = await workdir($)
-  const branch = await branchOf($, cwd)
+  const { branch } = await repoOf($, cwd)
 
   const result = await cli($, ['candidates', '--session', session], JSON.stringify({ prompt, cwd, branch, files: [] }))
   logFailure($, 'listing the candidate tasks', result)
@@ -394,8 +405,17 @@ async function briefOf($: EngineInterface, taskId: string, since?: string): Prom
 // A Bash command's moment: a commit or a PR, a check that failed, or that
 // check passing later (a fix, which is work done too). Most commands are
 // none of these, and the memory is written only on a change.
-async function noteCommand($: EngineInterface, raw: string, isError: boolean): Promise<void> {
+async function noteCommand($: EngineInterface, raw: string, isError: boolean, output: string): Promise<void> {
   const command = normalizeCommand(raw)
+
+  // A commit or a pull request is a fact even when a later part of the
+  // command failed; another command's output that looks like one is not.
+  if (isWorkDone(command)) {
+    const commit = commitOf(output)
+    if (commit !== null) mod.commits.add(commit)
+    for (const pr of prsOf(output)) mod.prs.add(pr)
+  }
+
   const isDone = !isError && isWorkDone(command)
   const isCheck = isCheckCommand(command)
   if (!isDone && !isCheck) return
@@ -465,7 +485,10 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   const memory = await recall($)
   const from = memory.capturedTo ?? new Date((await $.session.usage()).startedAt).toISOString()
   const cwd = await workdir($)
-  const signs = { prompt: null, cwd, branch: await branchOf($, cwd), files: [...mod.files] }
+  const repo = await repoOf($, cwd)
+  const signs = { prompt: null, cwd, branch: repo.branch, files: [...mod.files] }
+  const commits = [...mod.commits]
+  const prs = [...mod.prs]
 
   // The candidates are listed under the session's pinned task, as the band and
   // the brief name it.
@@ -487,7 +510,10 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
     return 'failed'
   }
 
-  const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo, anchor: memory.anchor })
+  // Files inside the working copy are given from its root, as entries name them.
+  const files = signs.files.map((file) => (repo.root === null ? null : relativeTo(repo.root, file)) ?? file)
+  const facts = { files, commits, prs }
+  const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo, anchor: memory.anchor, facts })
   const reply = await $.model.fork({ prompt }, { signal })
   if (signal.reason === SESSION_ENDED) return 'none'
   if (!reply.isAnswered) {
@@ -540,6 +566,8 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
     ...(active !== undefined && active !== m.pinned ? { pinned: active, briefDue: true } : {}),
   }))
   for (const file of signs.files) mod.files.delete(file)
+  for (const commit of commits) mod.commits.delete(commit)
+  for (const pr of prs) mod.prs.delete(pr)
 
   // The band follows the task the CLI reads under the pin.
   if (report.written > 0) await refresh($)
@@ -605,6 +633,8 @@ export const register: Register = (on, options) => {
     mod.session = ''
     mod.retryAt = 0
     mod.files.clear()
+    mod.commits.clear()
+    mod.prs.clear()
     mod.lastAnswer = ''
     mod.pausedUntil = 0
     mod.isTurnRunning = false
@@ -721,8 +751,9 @@ export const register: Register = (on, options) => {
       // outcome yet: one sent there, and one moved there while it ran (by the
       // user, its timeout or a queued message), whose result names the task.
       if (e.tool === 'Bash') {
-        const movedTo = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
-        if (e.run_in_background !== true && movedTo === undefined) await noteCommand($, e.command, ran.isError === true)
+        const result = ran.result as { stdout?: string; stderr?: string; backgroundTaskId?: string } | undefined
+        const output = result === undefined ? (ran.text ?? '') : `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+        if (e.run_in_background !== true && result?.backgroundTaskId === undefined) await noteCommand($, e.command, ran.isError === true, output)
       } else if (e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write') mod.files.add(e.file_path)
       else if (e.tool === 'NotebookEdit') mod.files.add(e.notebook_path)
 

@@ -32,6 +32,7 @@ export type Candidate = {
   goal: string | null
   kind: 'task' | 'line'
   line: string | null
+  topic: string | null
 }
 
 export type Current = {
@@ -39,13 +40,15 @@ export type Current = {
   title: string
   goal: string | null
   line: string | null
+  topic: string | null
   recent: { event_id: string; type: string; text: string }[]
 }
 
 // An entry the session wrote already, in any task or line.
 export type Recorded = { event_id: string; task_id: string; type: string; text: string }
 
-export type Candidates = { current: Current | null; candidates: Candidate[]; recorded: Recorded[] }
+// `topics`: the topics of each line named, by the line's id.
+export type Candidates = { current: Current | null; candidates: Candidate[]; recorded: Recorded[]; topics: Record<string, string[]> }
 
 // The `task-journal capture` input, the JSON the capture's model answers
 // (`CaptureInput` in crates/tj-core/src/capture.rs). Typed as the core keeps
@@ -55,11 +58,11 @@ export type Candidates = { current: Current | null; candidates: Candidate[]; rec
 export type CaptureInput = { tasks: CaptureGroup[] }
 
 // A task or line by its id, or a new one.
-export type CaptureRef<New> = { id: string } | { new: New }
+export type CaptureRef<New> = { id: string; topic?: string | null } | { new: New }
 
 export type CaptureLine = { title: string; goal?: string | null }
 
-export type CaptureTask = { title: string; goal?: string | null; line?: CaptureRef<CaptureLine> | null }
+export type CaptureTask = { title: string; goal?: string | null; topic?: string | null; line?: CaptureRef<CaptureLine> | null }
 
 export type CaptureGroup = {
   task: CaptureRef<CaptureTask>
@@ -78,6 +81,7 @@ export type CaptureEntry = {
   alternatives?: { option: string; chosen: boolean; rationale: string }[] | null
   grew_from?: string | null
   files?: string[] | null
+  topic?: string | null
   commits?: string[] | null
   prs?: string[] | null
   // The id of an earlier entry this one replaces.
@@ -260,7 +264,14 @@ export function parseCandidates(stdout: string): Candidates | null {
       goal: text(r.goal),
       kind: r.kind === 'line' ? 'line' : 'task',
       line: text(r.line),
+      topic: text(r.topic),
     })
+  }
+
+  const topics: Record<string, string[]> = {}
+  const listed = typeof v.topics === 'object' && v.topics !== null ? (v.topics as Record<string, unknown>) : {}
+  for (const [line, list] of Object.entries(listed)) {
+    if (Array.isArray(list)) topics[line] = list.filter((t): t is string => typeof t === 'string')
   }
 
   const recorded = Array.isArray(v.recorded)
@@ -276,7 +287,7 @@ export function parseCandidates(stdout: string): Candidates | null {
     : []
 
   const cur = v.current as Record<string, unknown> | null | undefined
-  if (cur === null || cur === undefined || typeof cur.task_id !== 'string') return { current: null, candidates, recorded }
+  if (cur === null || cur === undefined || typeof cur.task_id !== 'string') return { current: null, candidates, recorded, topics }
 
   const recent = Array.isArray(cur.recent)
     ? cur.recent.filter(
@@ -295,10 +306,12 @@ export function parseCandidates(stdout: string): Candidates | null {
       title: typeof cur.title === 'string' ? cur.title : cur.task_id,
       goal: text(cur.goal),
       line: text(cur.line),
+      topic: text(cur.topic),
       recent,
     },
     candidates,
     recorded,
+    topics,
   }
 }
 
@@ -370,6 +383,31 @@ export function isCheckCommand(command: string): boolean {
   return CHECKS.some((pattern) => pattern.test(command))
 }
 
+/** The hash `git commit` prints in `[<branch> <hash>]` (`(root-commit)` before it on a first commit), or null. */
+export function commitOf(output: string): string | null {
+  return /^\[[^\]\n]+ ([0-9a-f]{7,40})\]/m.exec(output)?.[1] ?? null
+}
+
+/** The pull request addresses in `gh` output, each once. */
+export function prsOf(output: string): string[] {
+  return [...new Set(output.match(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g) ?? [])]
+}
+
+/** `file` as a path from `root`, or null when it is outside it or climbs out with `..`. */
+export function relativeTo(root: string, file: string): string | null {
+  const base = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  const path = file.replace(/\\/g, '/')
+  if (!path.startsWith(`${base}/`)) return null
+
+  const rest = path.slice(base.length + 1)
+
+  return rest === '' || rest.split('/').includes('..') ? null : rest
+}
+
+// What the mod saw in a segment: the files read or changed (from the project
+// root where they are inside it), the commits made and the pull requests opened.
+export type Facts = { files: string[]; commits: string[]; prs: string[] }
+
 // How much of the agent's last answer, and of an entry already recorded, the
 // capture prompt carries.
 const ANSWER_CHARS = 8_000
@@ -389,12 +427,14 @@ export function capturePrompt(input: {
   lastAnswer: string
   from: string | null
   anchor: string | null
+  facts: Facts
 }): string {
-  const { current, candidates, recorded: own } = input.candidates
+  const { current, candidates, recorded: own, topics } = input.candidates
+  const topicOf = (topic: string | null) => (topic === null ? '' : `, topic ${topic}`)
   const task =
     current === null
       ? '(no task yet)'
-      : `${current.task_id}${current.line === null ? '' : ` (in line ${current.line})`}: ${current.title}${goalOf(current.goal)}`
+      : `${current.task_id}${current.line === null ? '' : ` (in line ${current.line}${topicOf(current.topic)})`}: ${current.title}${goalOf(current.goal)}`
   // The task's latest entries, then what the session wrote anywhere else.
   const entries = [...(current?.recent.map((r) => ({ ...r, task_id: current.task_id })) ?? []), ...own]
   const seen = new Set<string>()
@@ -402,8 +442,10 @@ export function capturePrompt(input: {
     .filter((r) => !seen.has(r.event_id) && seen.add(r.event_id))
     .map((r) => `- ${r.event_id} ${r.task_id} ${r.type}: ${r.text.slice(0, ENTRY_CHARS)}`)
   const others = candidates.map(
-    (c) => `- ${c.task_id} (${c.kind}${c.line === null ? '' : ` in line ${c.line}`}): ${c.title}${goalOf(c.goal)}`,
+    (c) => `- ${c.task_id} (${c.kind}${c.line === null ? '' : ` in line ${c.line}`}${topicOf(c.topic)}): ${c.title}${goalOf(c.goal)}`,
   )
+  const lineTopics = Object.entries(topics).map(([line, list]) => `${line}: ${list.length === 0 ? '(none)' : list.join(', ')}`)
+  const listOf = (items: string[]) => (items.length === 0 ? '(none)' : items.join(', '))
   const answer = input.lastAnswer.trim()
 
   return [
@@ -417,15 +459,17 @@ export function capturePrompt(input: {
     'Keep what someone needs months later to see why the work went this way: decisions, rejected approaches (rejection), findings (facts checked in code or logs), evidence (what a test or run showed), constraints (outside limits). Leave out chatter, routine steps and what is recorded already.',
     '',
     'Answer with one JSON object:',
-    '{"tasks": [{"task": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…", "line": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…"}} | null}},',
+    '{"tasks": [{"task": {"id": "tj-…", "topic": "…"} | {"new": {"title": "…", "goal": "…", "topic": "…", "line": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…"}} | null}},',
     '  "entries": [{"type": "decision|rejection|finding|evidence|constraint", "text": "…", "why": "…", "decided_by": "user|agent|together",',
-    '    "alternatives": [{"option": "…", "chosen": false, "rationale": "…"}], "grew_from": "…", "quote": "…" | null, "files": [], "commits": [], "prs": [], "supersedes": null, "for_line": false}],',
+    '    "alternatives": [{"option": "…", "chosen": false, "rationale": "…"}], "grew_from": "…", "quote": "…" | null, "files": [], "topic": "…" | null, "commits": [], "prs": [], "supersedes": null, "for_line": false}],',
     '  "checkpoint": {"now": "…", "next": "…"} | null, "close": {"outcome": "…"} | null}]}',
     '',
     '- One group per task the work was on, in time order. Work on a task or line listed below goes under its id; other work gets a new task, in a listed line when it belongs to one. New tasks that belong to one new line each name it with the same title: it is opened once.',
     '- A decision or a rejection needs why, decided_by (who decided) and grew_from (the request or problem it came from). alternatives (what else was weighed, and why not) go on a decision only; a rejection gives its reason in why.',
     "- quote: only when decided_by is user — the user's own words that made the call, copied exactly, up to 300 characters. It is the one place for the user's exact words; everything else is written as its meaning.",
-    '- files, commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line.',
+    '- files: what the entry is about — code that changed, a document the work followed — paths from the project root; a folder ends with / when a rule holds for all of it. Take them from the facts below and the conversation; not every file that was read.',
+    '- commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line.',
+    '- topic: one or two lowercase words for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. A decision with for_line true always gets files and a topic.',
     "- When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry's id; the old one then stops counting.",
     "- Write the meaning, not the words: short, in the user's language. Each text reads on its own, without this conversation: full file paths, ids, numbers; never \"this\", \"as above\" or \"that option\".",
     '- checkpoint: on every group with entries, where the work on its task stopped and the next step; null only on a group with none. close: only when the user says in words that the task is finished or dropped. A commit, a push or passing tests finish a step, not the task — write a checkpoint instead.',
@@ -439,6 +483,14 @@ export function capturePrompt(input: {
     '',
     'Other open tasks and lines:',
     ...(others.length === 0 ? ['(none)'] : others),
+    '',
+    'Topics of the lines:',
+    ...(lineTopics.length === 0 ? ['(none)'] : lineTopics),
+    '',
+    'Facts of this segment (files read or changed, commits, pull requests):',
+    `files: ${listOf(input.facts.files)}`,
+    `commits: ${listOf(input.facts.commits)}`,
+    `prs: ${listOf(input.facts.prs)}`,
     '',
     "The agent's last answer, which the conversation above may not show yet:",
     answer === '' ? '(none)' : answer.slice(0, ANSWER_CHARS),

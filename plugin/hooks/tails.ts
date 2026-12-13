@@ -22,6 +22,10 @@ import {
 // The list of tails, under one key of the plugin's store.
 const KEY = 'task-journal.tails'
 
+// A tail is captured from its transcript after its session ended: the files,
+// commits and pull requests the mod saw went with that session.
+const NO_FACTS = { files: [], commits: [], prs: [] }
+
 // How long the model has to read a tail's excerpt and answer.
 const COMPLETE_TIMEOUT_MS = 120_000
 
@@ -133,7 +137,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
     reply = await $.model.complete(
       {
         model: await $.session.model(),
-        prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from, anchor: null })}`,
+        prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from, anchor: null, facts: NO_FACTS })}`,
         maxTokens: 4096,
       },
       { signal: stop.signal },
