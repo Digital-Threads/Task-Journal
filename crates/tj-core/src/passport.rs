@@ -2,7 +2,7 @@
 //! in `meta`, so it can be read later without the conversation it came from.
 //!
 //! The keys are `meta.why`, `meta.decided_by`, `meta.alternatives`,
-//! `meta.grew_from` and `meta.source`. `refs.*` and `supersedes` are ordinary
+//! `meta.grew_from`, `meta.source` and `meta.quote`. `refs.*` and `supersedes` are ordinary
 //! event fields and are not part of this module.
 
 use crate::event::EventType;
@@ -58,7 +58,12 @@ pub struct Passport {
     pub alternatives: Vec<Alternative>,
     pub grew_from: Option<String>,
     pub source: Option<SourcePlace>,
+    /// The user's own words that made the call, on one the user made.
+    pub quote: Option<String>,
 }
+
+/// A quote keeps this many characters; a longer one is cut and ends in `…`.
+pub const QUOTE_CHARS: usize = 300;
 
 /// Parses the `alternatives` argument of the write doors: a JSON array of
 /// `{option, chosen, rationale}` objects.
@@ -87,6 +92,13 @@ pub fn write(meta: &mut serde_json::Value, p: &Passport) {
     if let Some(source) = &p.source {
         fields.insert("source".into(), serde_json::json!(source));
     }
+    if let Some(quote) = &p.quote {
+        let mut kept = quote.chars().take(QUOTE_CHARS).collect::<String>();
+        if quote.chars().count() > QUOTE_CHARS {
+            kept.push('…');
+        }
+        fields.insert("quote".into(), serde_json::json!(kept));
+    }
     if fields.is_empty() {
         return;
     }
@@ -110,6 +122,7 @@ pub fn read(meta: &serde_json::Value) -> Passport {
         alternatives: serde_json::from_value(get("alternatives")).unwrap_or_default(),
         grew_from: serde_json::from_value(get("grew_from")).unwrap_or_default(),
         source: serde_json::from_value(get("source")).unwrap_or_default(),
+        quote: serde_json::from_value(get("quote")).unwrap_or_default(),
     }
 }
 
@@ -120,9 +133,15 @@ fn filled(field: &Option<String>) -> bool {
 /// Checks `p` against the rules for `kind`. A `decision` and a `rejection`
 /// need `why` and `decided_by`; with `strict` (written by capture, which
 /// parses a conversation) they also need `grew_from` and `source`.
-/// `alternatives` belong to a `decision` only, on every kind. Other kinds
-/// pass.
+/// `alternatives` belong to a `decision` only, on every kind, and `quote` to
+/// a decision or rejection the user made. Other kinds pass.
 pub fn check(kind: EventType, p: &Passport, strict: bool) -> Result<(), String> {
+    let is_call = matches!(kind, EventType::Decision | EventType::Rejection);
+    if filled(&p.quote) && !(is_call && p.decided_by == Some(DecidedBy::User)) {
+        return Err(
+            "`quote` is only valid on a decision or rejection with `decided_by` user: it holds the user's own words".into(),
+        );
+    }
     if kind != EventType::Decision && !p.alternatives.is_empty() {
         let hint = if kind == EventType::Rejection {
             "; for a rejection put the reason in `why`"
@@ -134,7 +153,7 @@ pub fn check(kind: EventType, p: &Passport, strict: bool) -> Result<(), String> 
             format!("{kind:?}").to_lowercase()
         ));
     }
-    if !matches!(kind, EventType::Decision | EventType::Rejection) {
+    if !is_call {
         return Ok(());
     }
     let name = if kind == EventType::Decision {
@@ -190,6 +209,7 @@ mod tests {
                 from: "2026-12-12T10:00:00Z".into(),
                 to: "2026-12-12T10:05:00Z".into(),
             }),
+            quote: None,
         }
     }
 
@@ -314,5 +334,61 @@ mod tests {
 
         let missing = serde_json::json!([{"option": "a", "chosen": true}]);
         assert!(parse_alternatives(&missing).is_err());
+    }
+
+    fn by_user_with(quote: &str) -> Passport {
+        Passport {
+            decided_by: Some(DecidedBy::User),
+            quote: Some(quote.into()),
+            ..full()
+        }
+    }
+
+    #[test]
+    fn a_quote_round_trips_through_meta() {
+        let mut meta = serde_json::json!({});
+        write(&mut meta, &by_user_with("make it one release"));
+
+        assert_eq!(meta["quote"], "make it one release");
+        assert_eq!(read(&meta), by_user_with("make it one release"));
+    }
+
+    #[test]
+    fn a_quote_needs_a_call_the_user_made() {
+        assert!(check(EventType::Decision, &by_user_with("yes"), false).is_ok());
+        assert!(check(
+            EventType::Rejection,
+            &Passport {
+                alternatives: vec![],
+                ..by_user_with("no")
+            },
+            false
+        )
+        .is_ok());
+
+        for by in [DecidedBy::Agent, DecidedBy::Together] {
+            let p = Passport {
+                decided_by: Some(by),
+                ..by_user_with("yes")
+            };
+            let err = check(EventType::Decision, &p, false).unwrap_err();
+            assert!(err.contains("quote") && err.contains("user"), "{err}");
+        }
+        let finding = Passport {
+            quote: Some("yes".into()),
+            ..Passport::default()
+        };
+        assert!(check(EventType::Finding, &finding, false).is_err());
+    }
+
+    #[test]
+    fn a_long_quote_is_cut_to_300_chars() {
+        let long = "я".repeat(400);
+        let mut meta = serde_json::json!({});
+        write(&mut meta, &by_user_with(&long));
+
+        let kept = meta["quote"].as_str().unwrap();
+        assert_eq!(kept.chars().count(), QUOTE_CHARS + 1);
+        assert!(kept.ends_with('…'), "{kept}");
     }
 }

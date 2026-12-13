@@ -327,6 +327,9 @@ pub struct EventAddParams {
     pub decided_by: Option<tj_core::passport::DecidedBy>,
     /// The request or problem this grew out of.
     pub grew_from: Option<String>,
+    /// The user's own words that made the call, verbatim; only on a decision
+    /// or rejection with `decided_by` user. Longer than 300 characters is cut.
+    pub quote: Option<String>,
     /// Files the entry is about, with their full paths.
     pub files: Option<Vec<String>>,
     /// Commits the entry is about.
@@ -744,6 +747,7 @@ impl TaskJournalServer {
                     },
                     grew_from: p.grew_from.clone(),
                     source: None,
+                    quote: p.quote.clone().filter(|q| !q.trim().is_empty()),
                 };
                 tj_core::passport::check(event_type, &passport, false)
                     .map_err(|e| anyhow::anyhow!(e))?;
@@ -1476,6 +1480,40 @@ mod tests {
             serde_json::json!(["crates/tj-core/src/storage.rs"])
         );
         assert_eq!(ev["supersedes"], "01OLDDECISION");
+    }
+
+    #[tokio::test]
+    async fn event_add_keeps_the_users_quote_on_a_call_the_user_made() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Quote task").await;
+        let params = |by| EventAddParams {
+            task_id: task.clone(),
+            event_type: "decision".into(),
+            text: "Ship everything as 1.0".into(),
+            why: Some("the core changed".into()),
+            decided_by: Some(by),
+            quote: Some("all in one version".into()),
+            ..Default::default()
+        };
+
+        let res = server
+            .event_add(Parameters(params(tj_core::passport::DecidedBy::User)))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            journal_event(&res.event_id)["meta"]["quote"],
+            "all in one version"
+        );
+
+        let res = server
+            .event_add(Parameters(params(tj_core::passport::DecidedBy::Agent)))
+            .await;
+        let Err(err) = res else {
+            panic!("a quote on the agent's call must be refused")
+        };
+        assert!(format!("{err}").contains("quote"), "{err}");
     }
 
     #[tokio::test]

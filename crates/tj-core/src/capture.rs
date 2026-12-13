@@ -86,6 +86,8 @@ pub struct Entry {
     #[serde(default, deserialize_with = "nullable")]
     pub prs: Vec<String>,
     pub supersedes: Option<String>,
+    /// The user's own words, on a call the user made.
+    pub quote: Option<String>,
     /// The entry is about the whole line: it goes to the task's line.
     #[serde(default, deserialize_with = "nullable")]
     pub for_line: bool,
@@ -550,6 +552,7 @@ impl Planner<'_> {
             decided_by,
             alternatives,
             grew_from: entry.grew_from.clone(),
+            quote: entry.quote.clone().filter(|q| !q.trim().is_empty()),
             ..self.source_only()
         })
     }
@@ -884,6 +887,32 @@ mod tests {
         apply(&conn, &plan.events);
         let state = crate::session_state::session_state(&conn, "p", Some("s1"), None).unwrap();
         assert_eq!(state.active.expect("an active task").task_id, task_id);
+    }
+
+    #[test]
+    fn a_capture_keeps_the_users_quote_and_drops_one_the_user_did_not_say() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-task", json!({"title": "T"}));
+        let mut quoted = decision("One release for everything", false);
+        quoted["quote"] = json!("all in one version");
+        let mut agents = decision("Masks go in the writer", false);
+        agents["decided_by"] = json!("agent");
+        agents["quote"] = json!("put it in the writer");
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"}, "entries": [quoted, agents]}]}),
+        );
+
+        let kept = event(&plan, "One release for everything");
+        assert_eq!(kept.meta["quote"], "all in one version");
+        assert_eq!(plan.dropped.len(), 1, "{:?}", plan.dropped);
+        assert_eq!(plan.dropped[0].text, "Masks go in the writer");
+        assert!(
+            plan.dropped[0].reason.contains("quote"),
+            "{:?}",
+            plan.dropped
+        );
     }
 
     #[test]

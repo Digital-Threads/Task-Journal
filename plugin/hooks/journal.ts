@@ -73,6 +73,7 @@ export type CaptureEntry = {
   text: string
   why?: string | null
   decided_by?: 'user' | 'agent' | 'together' | null
+  quote?: string | null
   // On a decision only.
   alternatives?: { option: string; chosen: boolean; rationale: string }[] | null
   grew_from?: string | null
@@ -401,11 +402,12 @@ export function capturePrompt(input: {
     'Answer with one JSON object:',
     '{"tasks": [{"task": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…", "line": {"id": "tj-…"} | {"new": {"title": "…", "goal": "…"}} | null}},',
     '  "entries": [{"type": "decision|rejection|finding|evidence|constraint", "text": "…", "why": "…", "decided_by": "user|agent|together",',
-    '    "alternatives": [{"option": "…", "chosen": false, "rationale": "…"}], "grew_from": "…", "files": [], "commits": [], "prs": [], "supersedes": null, "for_line": false}],',
+    '    "alternatives": [{"option": "…", "chosen": false, "rationale": "…"}], "grew_from": "…", "quote": "…" | null, "files": [], "commits": [], "prs": [], "supersedes": null, "for_line": false}],',
     '  "checkpoint": {"now": "…", "next": "…"} | null, "close": {"outcome": "…"} | null}]}',
     '',
     '- One group per task the work was on, in time order. Work on a task or line listed below goes under its id; other work gets a new task, in a listed line when it belongs to one. New tasks that belong to one new line each name it with the same title: it is opened once.',
     '- A decision or a rejection needs why, decided_by (who decided) and grew_from (the request or problem it came from). alternatives (what else was weighed, and why not) go on a decision only; a rejection gives its reason in why.',
+    "- quote: only when decided_by is user — the user's own words that made the call, copied exactly, up to 300 characters. It is the one place for the user's exact words; everything else is written as its meaning.",
     '- files, commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line.',
     "- When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry's id; the old one then stops counting.",
     "- Write the meaning, not the words: short, in the user's language. Each text reads on its own, without this conversation: full file paths, ids, numbers; never \"this\", \"as above\" or \"that option\".",

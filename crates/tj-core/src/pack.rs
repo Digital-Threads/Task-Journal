@@ -266,6 +266,9 @@ fn passport_lines(detail: &Detail) -> String {
     if let Some(by) = p.decided_by {
         out.push_str(&format!("Decided by: {}\n", decided_by_name(by)));
     }
+    if let Some(quote) = &p.quote {
+        out.push_str(&format!("Quote: \"{quote}\"\n"));
+    }
     for alt in p.alternatives.iter().filter(|a| !a.chosen) {
         out.push_str(&format!("Rejected: {}{}\n", alt.option, rationale(alt)));
     }
@@ -1003,6 +1006,27 @@ mod tests {
         );
 
         assert!(history.contains(&expected), "{history}");
+    }
+
+    #[test]
+    fn history_shows_the_users_quote_after_who_decided() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let mut dec = ev_at("tj-t", EventType::Decision, "One release", 1);
+        dec.meta = serde_json::json!({
+            "why": "the core changed",
+            "decided_by": "user",
+            "quote": "all in one version"
+        });
+        put(&conn, &dec);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let history = section(&pack.text, "History");
+
+        assert!(
+            history.contains("Decided by: user\nQuote: \"all in one version\"\n"),
+            "{history}"
+        );
     }
 
     #[test]

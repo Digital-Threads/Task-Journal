@@ -48,6 +48,7 @@ Write only when the user asks you to ("note this decision", "log why we dropped 
 - `event_add` with `task_id`, `event_type`, `text`.
 - For a `decision` or a `rejection`, also `why` and `decided_by` (`user`, `agent` or
   `together`). For a `decision`, add `alternatives` when you weighed other options.
+  When the user made the call, add `quote` with their own words.
 - If the user asked for a new task, `task_create` with `title` and `goal`.
 
 ## Without the mod
@@ -98,6 +99,8 @@ pass `supersedes=<event_id>`.
 - `alternatives`: the options weighed, a JSON array of
   `{option, chosen, rationale}`. Only for a `decision`.
 - `grew_from`: the request or problem it grew out of.
+- `quote`: the user's own words that made the call, verbatim, up to 300 characters.
+  Only on a `decision` or `rejection` with `decided_by` `user`.
 - `files`: full paths of the files it is about.
 - `commits`: commits it is about.
 - `prs`: pull requests it is about.

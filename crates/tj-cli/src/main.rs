@@ -706,6 +706,10 @@ enum Commands {
         /// The request or problem this grew out of.
         #[arg(long)]
         grew_from: Option<String>,
+        /// The user's own words that made the call, verbatim; only with
+        /// `--decided-by user`. Longer than 300 characters is cut.
+        #[arg(long)]
+        quote: Option<String>,
         /// The options weighed, as a JSON array of {option, chosen, rationale}
         /// objects; only for a decision.
         #[arg(long)]
@@ -1138,6 +1142,7 @@ fn real_main() -> Result<()> {
             why,
             decided_by,
             grew_from,
+            quote,
             alternatives,
             prs,
             next,
@@ -1170,6 +1175,7 @@ fn real_main() -> Result<()> {
                 },
                 grew_from,
                 source: None,
+                quote: quote.filter(|q| !q.trim().is_empty()),
             };
             tj_core::passport::check(event_type, &passport, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
