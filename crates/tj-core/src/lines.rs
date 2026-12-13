@@ -7,11 +7,20 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::db::{task_kind, TaskKind};
 
 /// Check that `line_id` can take a task: it exists, it is a line, and it is
-/// still open. Called where a task joins a line (`create --line`, `task_create`),
-/// never during a replay.
-pub fn check_line(conn: &Connection, line_id: &str) -> anyhow::Result<()> {
+/// still open. Called where a task joins a line (`create --line`, `move`,
+/// `task_create`), never during a replay. `project` is the folder whose
+/// journal `conn` holds: a line of another project is the usual miss.
+pub fn check_line(
+    conn: &Connection,
+    line_id: &str,
+    project: &std::path::Path,
+) -> anyhow::Result<()> {
     match task_kind(conn, line_id)? {
-        None => anyhow::bail!("line {line_id} does not exist"),
+        None => anyhow::bail!(
+            "line {line_id} is not in the journal of {}: a line belongs to the project \
+             it was opened in, so work from that project's folder",
+            project.display()
+        ),
         Some(TaskKind::Task) => anyhow::bail!("{line_id} is a task, not a line"),
         Some(TaskKind::Line) => {}
     }
@@ -132,16 +141,22 @@ mod tests {
         let close = event("tj-old", EventType::Close, serde_json::json!({}));
         crate::db::upsert_task_from_event(&conn, &close, "p").unwrap();
 
-        check_line(&conn, "tj-line").unwrap();
-        assert!(check_line(&conn, "tj-nope")
+        let project = std::path::Path::new("/work/app");
+        check_line(&conn, "tj-line", project).unwrap();
+        // A line of another project is the usual cause: name the journal searched.
+        let missing = check_line(&conn, "tj-nope", project)
             .unwrap_err()
-            .to_string()
-            .contains("does not exist"));
-        assert!(check_line(&conn, "tj-task")
+            .to_string();
+        assert!(
+            missing.contains("line tj-nope is not in the journal of /work/app")
+                && missing.contains("that project's folder"),
+            "{missing}"
+        );
+        assert!(check_line(&conn, "tj-task", project)
             .unwrap_err()
             .to_string()
             .contains("not a line"));
-        assert!(check_line(&conn, "tj-old")
+        assert!(check_line(&conn, "tj-old", project)
             .unwrap_err()
             .to_string()
             .contains("closed"));

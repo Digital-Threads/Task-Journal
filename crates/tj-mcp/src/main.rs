@@ -654,7 +654,7 @@ impl TaskJournalServer {
                         .lock()
                         .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                    tj_core::lines::check_line(&conn, line_id)?;
+                    tj_core::lines::check_line(&conn, line_id, &project_dir()?)?;
                 }
 
                 let mut event = tj_core::event::Event::new(

@@ -951,7 +951,7 @@ fn real_main() -> Result<()> {
                     tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
                 let conn = tj_core::db::open(&state_path)?;
                 tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                tj_core::lines::check_line(&conn, line_id)?;
+                tj_core::lines::check_line(&conn, line_id, &cwd)?;
             }
 
             let mut event = tj_core::event::Event::new(
@@ -1007,7 +1007,7 @@ fn real_main() -> Result<()> {
                 Some(tj_core::db::TaskKind::Task) => {}
             }
             if let Some(ref line_id) = line {
-                tj_core::lines::check_line(&conn, line_id)?;
+                tj_core::lines::check_line(&conn, line_id, &cwd)?;
             }
 
             // `parent_id` is the line id, or an explicit null for --no-line.
