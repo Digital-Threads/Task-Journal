@@ -346,7 +346,7 @@ impl Planner<'_> {
     /// is the outer `Err`: it fails the plan rather than dropping the group.
     fn target(&mut self, task: &TaskRef) -> anyhow::Result<Result<Target, Dropped>> {
         let dropped = |text: &str, reason: String| Dropped {
-            text: text.to_string(),
+            text: crate::redact::text(text).into_owned(),
             reason: format!("{reason}; the group is dropped"),
         };
 
@@ -499,8 +499,11 @@ impl Planner<'_> {
             .and_then(crate::scope::topic)
             .is_some();
         if on_line && is_call && entry.files.is_empty() && !has_topic {
-            let head = entry.text.chars().take(UNMARKED_CHARS).collect();
-            self.plan.unmarked.push(head);
+            // Masked before the cut: a secret cut in two no longer matches.
+            let masked = crate::redact::text(&entry.text);
+            self.plan
+                .unmarked
+                .push(masked.chars().take(UNMARKED_CHARS).collect());
         }
 
         Ok(Ok(event))
@@ -668,9 +671,11 @@ impl Planner<'_> {
         Ok(!seen.insert(normalize(text)))
     }
 
+    /// Notes a dropped entry; its text goes to the captures log and out of
+    /// the CLI, so it is masked as the journal's are.
     fn discard(&mut self, text: &str, reason: String) {
         self.plan.dropped.push(Dropped {
-            text: text.to_string(),
+            text: crate::redact::text(text).into_owned(),
             reason,
         });
     }
@@ -939,6 +944,34 @@ mod tests {
         assert_eq!(plan.unmarked.len(), 1, "{:?}", plan.unmarked);
         assert_eq!(plan.unmarked[0].chars().count(), 120);
         assert!(long.starts_with(&plan.unmarked[0]));
+    }
+
+    #[test]
+    fn a_dropped_or_unmarked_text_is_masked_before_it_is_cut() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-l", json!({"title": "World", "kind": "line"}));
+        open(
+            &conn,
+            "tj-t",
+            json!({"title": "Fonts", "parent_id": "tj-l"}),
+        );
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        // The secret straddles the 120th character.
+        let rule = format!("{} {secret} stays out", "x".repeat(100));
+        let bogus = json!({"type": "guess", "text": format!("token {secret}")});
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t"}, "entries": [decision(&rule, true), bogus]}]}),
+        );
+
+        assert!(!plan.unmarked[0].contains("ghp_"), "{:?}", plan.unmarked);
+        assert!(
+            !plan.unmarked[0].contains("a1B2a1B2"),
+            "{:?}",
+            plan.unmarked
+        );
+        assert!(!plan.dropped[0].text.contains("ghp_"), "{:?}", plan.dropped);
     }
 
     #[test]
