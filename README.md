@@ -32,6 +32,7 @@ The border renders; the name block overflows on narrow cards.
 Next: Wrap the name block and re-run the preview tests.
 
 ## Line decisions
+First sentence of each; the full text: task_pack("tj-j3kmsmzm0q")
 - 01M9NNF840NVB2VW07023KC057 Every template lives in factory/blocks/<slug>/ and is built from the same block list. (together)
 
 ## History

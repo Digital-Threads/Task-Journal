@@ -49,8 +49,9 @@ pub const BRIEF_CHECKPOINT_CAP: usize = 1_000;
 pub const BRIEF_NEXT_CAP: usize = 500;
 /// The text of one full History entry.
 pub const BRIEF_ENTRY_CAP: usize = 2_000;
-/// The whole `## Line decisions` section body.
-pub const BRIEF_LINE_DECISIONS_CAP: usize = 3_000;
+/// The whole `## Line decisions` section body: about 35 rules at one line
+/// each, as a long-lived line gathers.
+pub const BRIEF_LINE_DECISIONS_CAP: usize = 4_000;
 /// The whole `## Tasks in this line` section body.
 pub const BRIEF_LINE_TASKS_CAP: usize = 3_000;
 
@@ -154,6 +155,24 @@ fn clip_inline(text: &str, cap: usize, clipped: &mut bool) -> String {
 
     *clipped = true;
     format!("{}…", prefix(text, cap.saturating_sub(1)).trim_end())
+}
+
+/// The first sentence of `text`, on one line and cut to `ONE_LINE_CHARS`
+/// with `…`. A sentence ends at `.`, `!`, `?` or `…` followed by a space.
+fn headline(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let end = flat
+        .char_indices()
+        .find(|&(i, c)| {
+            matches!(c, '.' | '!' | '?' | '…') && flat[i + c.len_utf8()..].starts_with(' ')
+        })
+        .map_or(flat.len(), |(i, c)| i + c.len_utf8());
+    let sentence = &flat[..end];
+    if sentence.chars().count() <= ONE_LINE_CHARS {
+        return sentence.to_string();
+    }
+
+    format!("{}…", prefix(sentence, ONE_LINE_CHARS - 1).trim_end())
 }
 
 /// The leading `items` that fit `cap` together, then the line `rest(n)` for
@@ -433,6 +452,12 @@ fn render_line_decisions(
                 .decided_by
                 .map(|by| format!(" ({})", decided_by_name(by)))
                 .unwrap_or_default();
+            // A brief names every rule of the line by its first sentence, so
+            // a long line still shows them all; the full text is in the pack.
+            let text = match mode {
+                PackMode::Brief => headline(&text),
+                PackMode::Full => text,
+            };
             format!("- {id} {text}{by}\n")
         })
         .collect::<Vec<_>>();
@@ -447,8 +472,14 @@ fn render_line_decisions(
         |n| format!("- … {n} older line decisions: task_pack(\"{line_id}\")\n"),
         clipped,
     );
+    let note = match mode {
+        PackMode::Brief => {
+            format!("First sentence of each; the full text: task_pack(\"{line_id}\")\n")
+        }
+        PackMode::Full => String::new(),
+    };
 
-    Ok(format!("\n## Line decisions\n{list}"))
+    Ok(format!("\n## Line decisions\n{note}{list}"))
 }
 
 /// Section 5: the tasks of a line, open first.
@@ -1094,6 +1125,48 @@ mod tests {
         assert!(pack.text.contains("\n## More\n"));
         assert!(pack.text.chars().count() <= BRIEF_BUDGET);
         assert!(pack.metadata.truncated);
+    }
+
+    #[test]
+    fn a_brief_shows_every_line_decision_by_its_first_sentence() {
+        let (_d, conn) = db();
+        open_line(&conn, "tj-line", "Auth");
+        open_in_line(&conn, "tj-t", "Refresh", "tj-line");
+        for i in 0..27 {
+            let text = format!(
+                "Rule {i:02} holds for every task. {}",
+                "Its long reasoning goes on. ".repeat(12)
+            );
+            put(&conn, &ev("tj-line", EventType::Decision, &text));
+        }
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        for i in 0..27 {
+            assert!(
+                decisions.contains(&format!("Rule {i:02} holds for every task.\n")),
+                "rule {i} missing:\n{decisions}"
+            );
+        }
+        assert!(!decisions.contains("long reasoning"), "{decisions}");
+        assert!(decisions.contains("task_pack(\"tj-line\")"), "{decisions}");
+
+        let full = assemble(&conn, "tj-t", PackMode::Full).unwrap();
+        assert!(section(&full.text, "Line decisions").contains("Its long reasoning goes on."));
+    }
+
+    #[test]
+    fn a_headline_is_the_first_sentence_on_one_line() {
+        assert_eq!(headline("Fix it. Then ship."), "Fix it.");
+        assert_eq!(
+            headline("Edit main.rs\nand  lib.rs! Then more."),
+            "Edit main.rs and lib.rs!"
+        );
+        assert_eq!(headline("No end mark"), "No end mark");
+
+        let long = headline(&"word ".repeat(60));
+        assert_eq!(long.chars().count(), ONE_LINE_CHARS);
+        assert!(long.ends_with('…'), "{long}");
     }
 
     #[test]
