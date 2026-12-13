@@ -155,7 +155,12 @@ fn tilde(s: &str, home: &str) -> String {
         let before = rest[..at].chars().last().or_else(|| out.chars().last());
         let after = &rest[at + home.len()..];
         let starts = before.is_none_or(|c| !(name(c) || c == '/' || c == '\\'));
-        let ends = !after.chars().next().is_some_and(name);
+        // A dot ends the path when no name goes on after it (a sentence's end).
+        let mut next = after.chars();
+        let ends = match next.next() {
+            Some('.') => !next.next().is_some_and(name),
+            c => !c.is_some_and(name),
+        };
 
         out.push_str(&rest[..at]);
         out.push_str(if starts && ends { "~" } else { home });
@@ -352,9 +357,9 @@ mod tests {
 
     #[test]
     fn a_home_dir_is_replaced_only_as_a_whole_path_segment() {
-        let mut e = sample("/home/username/x and /home/user");
+        let mut e = sample("/home/username/x and /home/user, /home/user.bak or /home/user.");
         for_export(&mut e, Some("/home/user"));
 
-        assert_eq!(e.text, "/home/username/x and ~");
+        assert_eq!(e.text, "/home/username/x and ~, /home/user.bak or ~.");
     }
 }
