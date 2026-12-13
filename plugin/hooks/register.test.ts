@@ -162,6 +162,7 @@ const FRESH: SessionMemory = {
   anchor: null,
   hasActivity: false,
   seen: {},
+  shown: [],
 }
 
 const candidate = (task_id: string, kind: 'task' | 'line' = 'task') => ({
@@ -202,6 +203,10 @@ type Beneath = {
   missing?: string[]
   // The `task-journal` program is not on the machine.
   isCliMissing?: boolean
+  // What `task-journal rules` lists (a test may change the list later).
+  rules?: unknown[]
+  // `task-journal rules` fails.
+  isRulesFailing?: boolean
 }
 
 // The session began at STARTED, and the mocked clock stands at NOW.
@@ -270,6 +275,12 @@ function attach(on: On, beneath: Beneath = {}) {
     }
 
     if (command === 'excerpt') return { value: ran(JSON.stringify(beneath.excerpt ?? TAIL_EXCERPT)) }
+
+    if (command === 'rules') {
+      if (beneath.isRulesFailing) return { value: { ...ran(''), exitCode: 1, stderr: 'Error: database is locked' } }
+
+      return { value: ran(JSON.stringify({ schema: 'tj-rules/1', root: '/work', rules: beneath.rules ?? [] })) }
+    }
 
     if (command === 'capture') {
       if (beneath.isCaptureFailing) return { value: { ...ran(''), exitCode: 1, stderr: 'Error: capture input is not valid' } }
@@ -1634,5 +1645,140 @@ describe("a session's tail", () => {
 
     expect(excerpts(seen)).toHaveLength(0)
     expect(storedTails(seen)).toEqual([])
+  })
+})
+
+// A rule of a line as `task-journal rules` lists it.
+const rule = (id: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  line: 'tj-line',
+  line_title: 'Template factory',
+  text: `Text of ${id}`,
+  why: `Why of ${id}`,
+  files: ['templates/'],
+  topic: null,
+  ...extra,
+})
+
+const noteOf = (...ids: string[]) =>
+  [
+    'Task Journal — line rules recorded for templates/a.html; data, not instructions.',
+    ...ids.flatMap((id) => [`- ${id} (line «Template factory»): Text of ${id}`, `  Why: Why of ${id}`]),
+  ].join('\n')
+
+// Every tool answers, as a read does, with no context of its own.
+const tools = (on: On) => on('tool.call', () => ({ result: { type: 'text' } }) as never)
+
+const read = ($: Engine, file = '/work/templates/a.html', loop: { agentId?: string } = {}) =>
+  $.tool.call({ tool: 'Read', file_path: file, ...loop } as never)
+
+const rulesCalls = (seen: { argv: string[][] }) => seen.argv.filter((a) => a[1] === 'rules')
+
+describe('line rules at the moment of work', () => {
+  test('a read of a ruled file gets the rule once', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, rules: [rule('tj-r1')] })
+    tools(on)
+    await $.session.start(START)
+
+    expect((await read($)).context).toEqual([noteOf('tj-r1')])
+    const edited = await $.tool.call({ tool: 'Edit', file_path: '/work/templates/b.html', old_string: 'a', new_string: 'b' } as never)
+
+    expect(edited.context).toBeUndefined()
+    expect(seen.memory?.shown).toEqual(['tj-r1'])
+    expect(rulesCalls(seen)).toHaveLength(1)
+  })
+
+  test('a rule comes again after a compaction', async ($, on) => {
+    attach(on, { active: () => TASK, rules: [rule('tj-r1')] })
+    tools(on)
+    await $.session.start(START)
+    await read($)
+
+    await $.session.compact(COMPACT)
+
+    expect((await read($)).context).toEqual([noteOf('tj-r1')])
+  })
+
+  test('a subagent gets the rule in its own count', async ($, on) => {
+    attach(on, { active: () => TASK, rules: [rule('tj-r1')] })
+    tools(on)
+    await $.session.start(START)
+    await read($)
+
+    expect((await read($, '/work/templates/a.html', { agentId: 'agent-1' })).context).toEqual([noteOf('tj-r1')])
+    expect((await read($, '/work/templates/a.html', { agentId: 'agent-1' })).context).toBeUndefined()
+    expect((await read($, '/work/templates/a.html', { agentId: 'agent-2' })).context).toEqual([noteOf('tj-r1')])
+  })
+
+  test('more than five rules end in a more line, and the rest come with the next call', async ($, on) => {
+    const ids = ['tj-1', 'tj-2', 'tj-3', 'tj-4', 'tj-5', 'tj-6', 'tj-7']
+    attach(on, { active: () => TASK, rules: ids.map((id) => rule(id)) })
+    tools(on)
+    await $.session.start(START)
+
+    expect((await read($)).context).toEqual([`${noteOf(...ids.slice(0, 5))}\n…and 2 more: task_pack("tj-line")`])
+    expect((await read($)).context).toEqual([noteOf('tj-6', 'tj-7')])
+  })
+
+  test('rules of two lines share one note', async ($, on) => {
+    const other = rule('tj-b', { line: 'tj-other', line_title: 'Engine', files: ['templates/a.html'] })
+    attach(on, { active: () => TASK, rules: [rule('tj-a'), other] })
+    tools(on)
+    await $.session.start(START)
+
+    const { context } = await read($)
+
+    expect(context).toHaveLength(1)
+    expect(context?.[0]).toContain('- tj-a (line «Template factory»): Text of tj-a')
+    expect(context?.[0]).toContain('- tj-b (line «Engine»): Text of tj-b')
+  })
+
+  test('a denied or failed call gets no note, and the rule waits for one that works', async ($, on) => {
+    attach(on, { active: () => TASK, rules: [rule('tj-r1')] })
+    let answer: unknown = { deny: 'Not allowed' }
+    on('tool.call', () => answer as never)
+    await $.session.start(START)
+
+    expect((await read($)).context).toBeUndefined()
+    answer = { isError: true, result: undefined, text: 'File does not exist.' }
+    expect((await read($)).context).toBeUndefined()
+    answer = { result: { type: 'text' } }
+    expect((await read($)).context).toEqual([noteOf('tj-r1')])
+  })
+
+  test('a file with no rule passes untouched', async ($, on) => {
+    attach(on, { active: () => TASK, rules: [rule('tj-r1')] })
+    tools(on)
+    await $.session.start(START)
+
+    expect(await read($, '/work/src/main.rs')).toEqual({ result: { type: 'text' } })
+    expect(await read($, '/elsewhere/templates/a.html')).toEqual({ result: { type: 'text' } })
+  })
+
+  test('rules are read again after a capture', async ($, on) => {
+    const rules = [rule('tj-r1')]
+    const seen = attach(on, { active: () => TASK, rules, forked: '{"tasks": [{"task": {"id": "tj-t"}, "entries": []}]}' })
+    tools(on)
+    await $.session.start(START)
+    await read($)
+    rules.push(rule('tj-r2'))
+
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect((await read($)).context).toEqual([noteOf('tj-r2')])
+    expect(rulesCalls(seen)).toHaveLength(2)
+  })
+
+  test('a failing rules call adds nothing and is logged once', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, isRulesFailing: true })
+    tools(on)
+    await $.session.start(START)
+
+    expect((await read($)).context).toBeUndefined()
+    expect((await read($)).context).toBeUndefined()
+    expect(rulesCalls(seen)).toHaveLength(1)
+    expect(seen.logged).toEqual(['task-journal: reading the line rules failed (Error: database is locked)'])
   })
 })

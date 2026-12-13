@@ -33,6 +33,7 @@ import {
   capturePrompt,
   commitOf,
   compactInstruction,
+  covers,
   isCheckCommand,
   isOwnPrompt,
   isWorkDone,
@@ -44,10 +45,12 @@ import {
   droppedLines,
   noCapture,
   parsePick,
+  parseRules,
   parseState,
   pickPrompt,
   prsOf,
   relativeTo,
+  rulesNote,
   sectionText,
   statusText,
   tailOf,
@@ -55,6 +58,7 @@ import {
   type Candidate,
   type CliResult,
   type JournalState,
+  type Rule,
 } from './journal'
 import { keep, startTails, type Cli } from './tails'
 
@@ -85,6 +89,9 @@ const FAILING_KEPT = 20
 // What a compaction keeps of its hook's budget for the compaction itself,
 // when it waits for a capture another hook started.
 const BUDGET_SPARE_MS = 1_000
+
+// How many line rules one note carries; the rest come with the next call.
+const NOTE_RULES = 5
 
 // A capture under way, and how to abort its fork.
 type Capture = { done: Promise<void>; stop: AbortController }
@@ -140,6 +147,11 @@ const mod = {
   // After a failed capture, turn ends wait until `prompts` reaches this, so
   // a failure that lasts costs a fork every few prompts, not every turn.
   pausedUntil: 0,
+  // The rules of the project's open lines and the root their paths start
+  // from, read once from the CLI and again after the journal is written.
+  rules: null as Promise<{ root: string; rules: Rule[] }> | null,
+  // The rule ids each subagent got (the main thread's are in SessionMemory).
+  shownByAgent: new Map<string, Set<string>>(),
 }
 
 // The session's memory in `$.state`, kept with the conversation. A session
@@ -157,6 +169,7 @@ const FRESH: SessionMemory = {
   anchor: null,
   hasActivity: false,
   seen: {},
+  shown: [],
 }
 
 async function recall($: EngineInterface): Promise<SessionMemory> {
@@ -254,8 +267,8 @@ async function refresh($: EngineInterface): Promise<void> {
   // was resumed: other sessions may have moved its task on meanwhile, so the
   // agent gets a fresh brief with the next prompt.
   const isResumed = mod.session !== session && (memory.pinned !== null || memory.capturedTo !== null)
-  const isSeenEmpty = Object.keys(memory.seen).length === 0
-  if (isResumed && (!memory.briefDue || !isSeenEmpty)) await remember($, () => ({ briefDue: true, seen: {} }))
+  const isSeenEmpty = Object.keys(memory.seen).length === 0 && memory.shown.length === 0
+  if (isResumed && (!memory.briefDue || !isSeenEmpty)) await remember($, () => ({ briefDue: true, seen: {}, shown: [] }))
 
   mod.session = session
   mod.state = state
@@ -546,6 +559,8 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
     return 'failed'
   }
+  // What it wrote may be a line's rule, or replace one.
+  if (report.written > 0) mod.rules = null
   for (const line of droppedLines('the capture', report.dropped)) $.ui.log(line)
 
   // A /clear while the capture ran started another session, whose memory this is not.
@@ -573,6 +588,58 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   if (report.written > 0) await refresh($)
 
   return 'written'
+}
+
+// The rules of the project's open lines, read from the CLI once and again only
+// after the journal is written, so a file read does not wait on the CLI each
+// time. A failed read is logged and counts as no rules until then.
+function rulesOf($: EngineInterface): Promise<{ root: string; rules: Rule[] }> {
+  mod.rules ??= (async () => {
+    const result = await cli($, ['rules'])
+    const read = result.kind === 'ok' ? parseRules(result.stdout) : null
+    if (read !== null) return read
+
+    if (result.kind === 'ok') $.ui.log('task-journal: reading the line rules failed (they came in another schema)')
+    else logFailure($, 'reading the line rules', result)
+
+    return { root: '', rules: [] }
+  })()
+
+  return mod.rules
+}
+
+// The note of the line rules that govern `file` and that this thread has not
+// got yet: the main thread counts them in its memory, each subagent here. At
+// most NOTE_RULES go in a note; the rest are named and come with the next
+// call. Null when there is nothing new.
+async function rulesFor($: EngineInterface, file: string, agentId: string | undefined): Promise<string | null> {
+  const { root, rules } = await rulesOf($)
+  const rel = rules.length === 0 ? null : relativeTo(root, file)
+  if (rel === null) return null
+
+  const governing = rules.filter((r) => r.files.some((f) => covers(f, rel)))
+  if (governing.length === 0) return null
+
+  let fresh: Rule[] = []
+  if (agentId === undefined) {
+    const memory = await recall($)
+    if (governing.every((r) => memory.shown.includes(r.id))) return null
+
+    // Picked inside the write: two calls at once never get the same rule.
+    await remember($, (m) => {
+      fresh = governing.filter((r) => !m.shown.includes(r.id))
+
+      return { shown: [...m.shown, ...fresh.slice(0, NOTE_RULES).map((r) => r.id)] }
+    })
+  } else {
+    const shown = mod.shownByAgent.get(agentId) ?? new Set<string>()
+    fresh = governing.filter((r) => !shown.has(r.id))
+    for (const r of fresh.slice(0, NOTE_RULES)) shown.add(r.id)
+    mod.shownByAgent.set(agentId, shown)
+  }
+  if (fresh.length === 0) return null
+
+  return rulesNote(rel, fresh.slice(0, NOTE_RULES), fresh.slice(NOTE_RULES))
 }
 
 // Before a compaction replaces the conversation with its summary, a capture
@@ -603,6 +670,7 @@ export const register: Register = (on, options) => {
 
   on('session.start', async ($, e, next) => {
     mod.cwd = e.cwd
+    mod.rules = null
     await refresh($)
 
     // Tails the sessions before this one left in the project.
@@ -633,6 +701,8 @@ export const register: Register = (on, options) => {
     mod.session = ''
     mod.retryAt = 0
     mod.files.clear()
+    mod.rules = null
+    mod.shownByAgent.clear()
     mod.commits.clear()
     mod.prs.clear()
     mod.lastAnswer = ''
@@ -741,23 +811,37 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const name = journalTool(String(e.tool))
     if (name === undefined) {
-      // The call and its result pass as they are: the mod only reads them.
+      // The call and its result pass as they are: the mod only reads them,
+      // and adds the line rules of a file read or changed as a note after it.
       const ran = await next(e)
+      if (ran.deny !== undefined) return ran
+
+      const file =
+        e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write' ? e.file_path : e.tool === 'NotebookEdit' ? e.notebook_path : undefined
 
       // The capture's moments come from the main thread's own calls.
-      if (!isCaptureOn || e.agentId !== undefined || ran.deny !== undefined) return ran
+      if (isCaptureOn && e.agentId === undefined) {
+        // A command in the background answers before it ends, so it has no
+        // outcome yet: one sent there, and one moved there while it ran (by the
+        // user, its timeout or a queued message), whose result names the task.
+        if (e.tool === 'Bash') {
+          const result = ran.result as { stdout?: string; stderr?: string; backgroundTaskId?: string } | undefined
+          const output = result === undefined ? (ran.text ?? '') : `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+          if (e.run_in_background !== true && result?.backgroundTaskId === undefined) await noteCommand($, e.command, ran.isError === true, output)
+        } else if (file !== undefined) mod.files.add(file)
+      }
 
-      // A command in the background answers before it ends, so it has no
-      // outcome yet: one sent there, and one moved there while it ran (by the
-      // user, its timeout or a queued message), whose result names the task.
-      if (e.tool === 'Bash') {
-        const result = ran.result as { stdout?: string; stderr?: string; backgroundTaskId?: string } | undefined
-        const output = result === undefined ? (ran.text ?? '') : `${result.stdout ?? ''}\n${result.stderr ?? ''}`
-        if (e.run_in_background !== true && result?.backgroundTaskId === undefined) await noteCommand($, e.command, ran.isError === true, output)
-      } else if (e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write') mod.files.add(e.file_path)
-      else if (e.tool === 'NotebookEdit') mod.files.add(e.notebook_path)
+      if (file === undefined || ran.isError === true) return ran
 
-      return ran
+      // A rule only advises: a note that fails leaves the call as it ran.
+      let note: string | null = null
+      try {
+        note = await rulesFor($, file, e.agentId)
+      } catch (err) {
+        $.ui.log(`task-journal: the line rules note failed (${String(err)})`)
+      }
+
+      return note === null ? ran : { ...ran, context: [...(ran.context ?? []), note] }
     }
 
     // An MCP tool's arguments ride on `e` itself, untyped. The call goes on
@@ -772,6 +856,8 @@ export const register: Register = (on, options) => {
       await remember($, () => ({ pinned: null }))
     }
 
+    // An entry written to a line may be a rule, or replace one.
+    mod.rules = null
     await refresh($)
 
     return ran
@@ -814,7 +900,14 @@ export const register: Register = (on, options) => {
   })
 
   on('session.compact', async ($, e, next) => {
-    if (e.agentId !== undefined) return next(e)
+    if (e.agentId !== undefined) {
+      const compacted = await next(e)
+
+      // A subagent's summary replaces what it read too: its rules come again.
+      if (e.trigger !== 'precompute' && compacted.skip === undefined) mod.shownByAgent.delete(e.agentId)
+
+      return compacted
+    }
 
     // The capture reads the conversation before the summary replaces it.
     if (isCaptureOn && e.trigger !== 'precompute') await captureFirst($, next.budget.remainingMs)
@@ -824,7 +917,7 @@ export const register: Register = (on, options) => {
     const compacted = await next(keep === null ? e : { ...e, instructions: e.instructions ? `${e.instructions}\n\n${keep}` : keep })
 
     // The summary replaces what the model read, the brief with it: it is due again.
-    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, () => ({ briefDue: true, seen: {} }))
+    if (e.trigger !== 'precompute' && compacted.skip === undefined) await remember($, () => ({ briefDue: true, seen: {}, shown: [] }))
 
     return compacted
   })

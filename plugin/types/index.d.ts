@@ -32,6 +32,9 @@ export type SessionMemory = {
   // id: coming back to a task brings only what is new since. Emptied when
   // the model may have lost what it read (a compaction, a resume).
   seen: Record<string, string>
+  // The ids of the line rules the main thread got with a file it read or
+  // changed: each comes once. Emptied with `seen`.
+  shown: string[]
 }
 
 // What a session left uncaptured, kept in `$.store` (key `task-journal.tails`,
