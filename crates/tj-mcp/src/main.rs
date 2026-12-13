@@ -1903,7 +1903,8 @@ mod tests {
             assert!(ok, "git {args:?}");
         }
         // Before 0.33 a worktree had a journal of its own, named by its own path.
-        let wt_hash = tj_core::project_hash::hash_of(&std::fs::canonicalize(&wt).unwrap());
+        // Hashed as 0.32 did: `dunce` drops the `\\?\` prefix on Windows.
+        let wt_hash = tj_core::project_hash::hash_of(&dunce::canonicalize(&wt).unwrap());
         let events = tj_core::paths::legacy_dir().unwrap().join("events");
         std::fs::create_dir_all(&events).unwrap();
         let line = old_line("tj-oldlace", "2026-01-01T10:00:00Z", "open", "Shoe lace");
