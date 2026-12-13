@@ -184,7 +184,7 @@ pub struct CapturePlan {
     pub current_task: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dropped {
     pub text: String,
     pub reason: String,

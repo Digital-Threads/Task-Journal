@@ -189,6 +189,8 @@ type Beneath = {
   forked?: string | ((next: { signal: AbortSignal }) => Promise<unknown>)
   // `task-journal capture` fails as a CLI that refuses the input does.
   isCaptureFailing?: boolean
+  // The entries `task-journal capture` reports it dropped.
+  dropped?: { text: string; reason: string }[]
   // What `$.store` holds under the tails' key when the session starts.
   tails?: Tail[]
   // What `task-journal excerpt` prints; `TAIL_EXCERPT` when not given.
@@ -266,7 +268,7 @@ function attach(on: On, beneath: Beneath = {}) {
       const groups = (JSON.parse(e.init?.stdin ?? '{}') as { tasks: { task: { id?: string } }[] }).tasks
       const last = groups.at(-1)
       const active = last === undefined ? (beneath.active?.() ?? null) : { ...TASK, task_id: last.task.id ?? 'tj-new', line: null }
-      const report = { schema: 'tj-capture/1', written: groups.length, dropped: [], state: JSON.parse(state(active)) }
+      const report = { schema: 'tj-capture/1', written: groups.length, dropped: beneath.dropped ?? [], state: JSON.parse(state(active)) }
 
       return { value: ran(JSON.stringify(report)) }
     }
@@ -591,7 +593,9 @@ async function prompts($: Engine, count = 3) {
   for (let i = 1; i <= count; i++) await submit($, `Request ${i}`)
 }
 
-const captures = (seen: { argv: string[][] }) => seen.argv.filter((a) => a[1] === 'capture')
+const captures = (seen: { argv: string[][] }) => seen.argv.filter((a) => a[1] === 'capture' && !a.includes('--failed'))
+// The captures the mod noted as failed through `task-journal capture --failed`.
+const failures = (seen: { argv: string[][] }) => seen.argv.filter((a) => a[1] === 'capture' && a.includes('--failed'))
 
 describe('capturing the conversation', () => {
   test('three prompts then a turn end run one capture', async ($, on) => {
@@ -608,6 +612,33 @@ describe('capturing the conversation', () => {
     ])
     expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0, workDone: false })
     expect(seen.logged).toEqual([])
+  })
+
+  test('the entries a capture dropped are logged with their reason', async ($, on) => {
+    const dropped = [{ text: 'Refresh one minute early', reason: 'a decision needs `alternatives`' }]
+    const seen = attach(on, { active: () => TASK, dropped })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.logged).toEqual(['task-journal: the capture dropped "Refresh one minute early" (a decision needs `alternatives`)'])
+  })
+
+  test('a reply with no capture in it is noted as a failed capture', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, forked: 'I cannot say.' })
+    await $.session.start(START)
+    await prompts($)
+
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(0)
+    expect(failures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-1', '--from', STARTED, '--to', NOW, '--failed', 'the capture failed (the reply held no capture JSON)'],
+    ])
+    expect(seen.logged).toEqual(['task-journal: the capture failed (the reply held no capture JSON)'])
   })
 
   test('two prompts do not', async ($, on) => {
@@ -1086,6 +1117,7 @@ describe('capturing the conversation', () => {
     await seen.clock.advance(1)
     await seen.clock.settle()
     expect(seen.logged).toEqual(['task-journal: the capture got no reply (aborted)'])
+    expect(failures(seen).map((a) => a.at(-1))).toEqual(['the capture got no reply (aborted)'])
 
     // No capture is under way any more: a compaction starts its own.
     const compacting = $.session.compact(COMPACT)
@@ -1368,6 +1400,10 @@ describe("a session's tail", () => {
     expect(captures(seen)).toHaveLength(0)
     expect(storedTails(seen)).toEqual([TAIL])
     expect(seen.logged).toEqual(['task-journal: the tail capture failed (the reply held no capture JSON)'])
+    expect(failures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-0', '--from', TAIL.from, '--to', TAIL_EXCERPT.to, '--failed', 'the tail capture failed (the reply held no capture JSON)'],
+    ])
+    expect(seen.cwds[seen.argv.findIndex((a) => a.includes('--failed'))]).toBe(TAIL.cwd)
   })
 
   test('the model has two minutes for a tail', async ($, on) => {

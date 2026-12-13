@@ -121,6 +121,12 @@ a session when the next one starts in the same project. A tail older than 7 days
 dropped. The switch is `userConfig.capture` (on by default); there are no other
 settings.
 
+Every capture is noted, the ones that failed too. `task-journal captures` lists the
+latest of the project: when, which session, how many entries went to which tasks,
+each dropped entry with its reason, and why a capture failed (`--all-projects` for
+every project, `--json` for a script). The mod also logs each dropped entry; a
+transcript shows that line only for a mod loaded from a folder.
+
 **Brief.** On a new session's first prompt, the mod attaches the session to its task.
 `task-journal candidates` lists up to 8 open tasks and lines by branch name, words in
 your prompt, and recency. A small model (`haiku`, 3 seconds at most) picks the one this
@@ -218,6 +224,7 @@ Run `task-journal --help`, or `task-journal <command> --help`.
 | `events list` | Show the latest events |
 | `export` | Export tasks as Markdown or JSON |
 | `rebuild-state` | Rebuild the SQLite state from the log |
+| `captures` | The latest captures: when, what they wrote, what they dropped and why, and the failed ones (`--all-projects`, `--json`) |
 | `doctor` | Check the install (`--fix` removes hooks that versions before 1.0 left behind) |
 | `archive` | Pack the journal from before 1.0 (`--delete` removes the old files) |
 | `migrate-project` | Move a project's data when the project moved on disk |

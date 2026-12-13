@@ -46,6 +46,11 @@ pub fn state_dir() -> anyhow::Result<PathBuf> {
     Ok(store_dir()?.join("state"))
 }
 
+/// The record of capture runs, one log per project: see `capture_log`.
+pub fn captures_dir() -> anyhow::Result<PathBuf> {
+    Ok(store_dir()?.join("captures"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

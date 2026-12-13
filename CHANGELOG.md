@@ -36,16 +36,24 @@ classifier and everything that only served them are gone.
 - **Lines.** A line groups the tasks of one ongoing piece of work, such as a template
   factory with one task per template. A line is a task opened with `kind: "line"`
   (`create --kind line`). A task joins one with `line=<id>` (`create --line`) or
-  later with `task-journal move --line` (`--no-line` takes it out). A decision on a
-  line shows in the brief of every task in it. A session works in a task, never in
-  the line itself.
+  later with `task_move` or `task-journal move --line` (`--no-line` takes it out).
+  A decision on a line shows in the brief of every task in it. A session works in
+  a task, never in the line itself. A line belongs to the project it was opened
+  in: naming it from another folder fails with the journal that was searched.
 - **Capture at key moments.** The mod asks the session's own model to read the
   conversation after a successful `git commit`, `gh pr create` or `gh pr merge`, a
   check that failed and later passed, every third prompt of yours, and a
   compaction. The answer goes through the new `task-journal capture`, which drops
   entries without a passport and ones already recorded. A session can move between
-  tasks, and each entry goes to its own task. The mod shows no message about a
-  write. The switch is `userConfig.capture`, on by default.
+  tasks, and each entry goes to its own task; new tasks of one capture that name
+  the same new line share it. The mod shows no message about a write. The switch
+  is `userConfig.capture`, on by default.
+- **`task-journal captures`** lists the latest captures of the project: when, which
+  session, how many entries went to which tasks, each dropped entry with its
+  reason, and the captures that failed and why (`--all-projects`, `--json`). Every
+  run of `capture` is noted in `v2/captures/<hash>.jsonl`; the mod notes a capture
+  that failed before the write with `capture --failed`, and logs each dropped
+  entry.
 - **The tail of a session.** When a session ends or `/clear` runs before the last
   capture, the mod keeps the tail and captures it later: at once after `/clear`, at
   the next start in the same project after a session end. A tail older than 7
@@ -55,12 +63,14 @@ classifier and everything that only served them are gone.
   words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
   picks one or none. With none, the first capture opens a task.
 - **The brief.** `task-journal brief` (`pack` stays as an alias) and `task_pack`
-  print where the work stopped and what is next, the decisions of the line, and
-  the task's history with the latest 15 entries in full. The brief is at most
+  print where the work stopped and what is next, the decisions of the line, each
+  by its first sentence (`task_pack` on the line gives them in full), and the
+  task's history with the latest 15 entries in full. The brief is at most
   12,000 characters; `full` is at most 32 KiB. The mod puts it in the prompt's
   context on the first prompt, after a capture moves the session to another task,
   and after a compaction. It stays out of the system prompt, so the prompt cache is
-  not broken.
+  not broken. A brief cached by another version of the program is rendered
+  again.
 - **A passport on decisions.** A `decision` or a `rejection` carries what was
   decided, why (`why`), who decided (`decided_by`: `user`, `agent` or `together`),
   and when. It can carry the options weighed (`alternatives`), what it grew out of
@@ -91,8 +101,9 @@ classifier and everything that only served them are gone.
   tells the agent the journal keeps itself: read it when you ask why, write only on
   request. A server added by hand, and every other client, gets the manual flow:
   open a task, record as you go, close with an outcome.
-- **Five MCP tools are left:** `task_search`, `task_pack`, `task_create`,
-  `event_add` and `task_close`. `task_search` gets `archive` and loses `module`;
+- **Six MCP tools:** `task_search`, `task_pack`, `task_create`, `event_add`,
+  `task_close`, and the new `task_move`, which puts a task in a line or takes it
+  out. `task_search` gets `archive` and loses `module`;
   `task_create` gets `kind`, loses `modules`, and `parent` is now `line`; `event_add` gets the
   passport fields, `files` and `commits`; `task_close` loses `module_notes`.
 - **A parent can only be a line,** and a line has no parent.

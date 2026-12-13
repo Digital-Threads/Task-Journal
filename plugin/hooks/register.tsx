@@ -40,6 +40,7 @@ import {
   parseCandidates,
   parseCapture,
   parseCaptured,
+  droppedLines,
   parsePick,
   parseState,
   pickPrompt,
@@ -262,6 +263,7 @@ function sweepTails($: EngineInterface, project: string): void {
   const tailsCli: Cli = {
     run: (argv, stdin, cwd) => cli($, argv, stdin, cwd),
     logFailure: (what, result) => logFailure($, what, result),
+    noteFailed: (segment, why, cwd) => noteFailed($, segment, why, cwd),
   }
 
   startTails($, tailsCli, project)
@@ -311,6 +313,19 @@ function logFailure($: EngineInterface, what: string, result: CliResult): void {
 
   if (result.kind === 'failed') $.ui.log(`task-journal: ${what} failed (${result.detail})`)
   else warnOnce($, result)
+}
+
+// A capture that failed before `task-journal capture` could write it: one log
+// line, and a note in the record `task-journal captures` lists, with no
+// stdin. An older CLI that knows no `--failed` keeps only the log line.
+async function noteFailed(
+  $: EngineInterface,
+  segment: { session: string; from: string; to: string },
+  why: string,
+  cwd?: string,
+): Promise<void> {
+  $.ui.log(`task-journal: ${why}`)
+  await cli($, ['capture', '--session', segment.session, '--from', segment.from, '--to', segment.to, '--failed', why], undefined, cwd)
 }
 
 // Asks the small model for a reply, and gives up after PICK_TIMEOUT_MS: the
@@ -444,12 +459,18 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   // the brief name it.
   const prefer = memory.pinned === null ? [] : ['--prefer', memory.pinned]
   const listed = await cli($, ['candidates', '--session', session, ...prefer], JSON.stringify(signs))
+  const segment = { session, from, to }
+  if (listed.kind === 'failed') {
+    await noteFailed($, segment, `listing the candidate tasks failed (${listed.detail})`)
+
+    return 'failed'
+  }
   logFailure($, 'listing the candidate tasks', listed)
   if (listed.kind !== 'ok') return 'failed'
 
   const candidates = parseCandidates(listed.stdout)
   if (candidates === null) {
-    $.ui.log('task-journal: the capture failed (the candidate tasks came in another schema)')
+    await noteFailed($, segment, 'the capture failed (the candidate tasks came in another schema)')
 
     return 'failed'
   }
@@ -462,14 +483,14 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
     // is no conversation to read, which is no failure.
     if (reply.reason === 'nothing-to-fork') return 'none'
 
-    $.ui.log(`task-journal: the capture got no reply (${reply.reason})`)
+    await noteFailed($, segment, `the capture got no reply (${reply.reason})`)
 
     return 'failed'
   }
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    $.ui.log('task-journal: the capture failed (the reply held no capture JSON)')
+    await noteFailed($, segment, 'the capture failed (the reply held no capture JSON)')
 
     return 'failed'
   }
@@ -487,6 +508,7 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
     return 'failed'
   }
+  for (const line of droppedLines('the capture', report.dropped)) $.ui.log(line)
 
   // A /clear while the capture ran started another session, whose memory this is not.
   if ((await $.session.id()) !== session) return 'none'

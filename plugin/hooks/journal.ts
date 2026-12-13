@@ -85,9 +85,25 @@ export type CaptureEntry = {
   for_line?: boolean | null
 }
 
-// What `task-journal capture` prints: how many events it wrote, and the
-// session's state after them.
-export type Captured = { written: number; state: JournalState }
+// An entry `task-journal capture` did not write, and why.
+export type Dropped = { text: string; reason: string }
+
+// What `task-journal capture` prints: how many events it wrote, the entries it
+// dropped, and the session's state after them.
+export type Captured = { written: number; dropped: Dropped[]; state: JournalState }
+
+// How much of a dropped entry's text its log line shows.
+const DROPPED_CHARS = 100
+
+/** One log line per entry a capture dropped; `what` names the capture. */
+export function droppedLines(what: string, dropped: Dropped[]): string[] {
+  return dropped.map(d => {
+    const text = d.text.replace(/\s+/g, ' ').trim()
+    const shown = text.length > DROPPED_CHARS ? `${text.slice(0, DROPPED_CHARS - 1)}…` : text
+
+    return `task-journal: ${what} dropped "${shown}" (${d.reason})`
+  })
+}
 
 // `mcp__plugin_task-journal_task-journal__event_add` when the server comes
 // with the plugin, `mcp__task-journal__event_add` when it was wired by hand.
@@ -472,7 +488,12 @@ export function parseCaptured(stdout: string): Captured | null {
 
   const state = stateOf(v.state)
 
-  return state === null ? null : { written: typeof v.written === 'number' ? v.written : 0, state }
+  if (state === null) return null
+  const dropped = Array.isArray(v.dropped)
+    ? v.dropped.filter((d): d is Dropped => typeof d?.text === 'string' && typeof d?.reason === 'string')
+    : []
+
+  return { written: typeof v.written === 'number' ? v.written : 0, dropped, state }
 }
 
 /** How a `task-journal` call ended; `failed` carries the first line of what it printed. */

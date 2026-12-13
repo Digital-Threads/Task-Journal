@@ -29,10 +29,10 @@ struct DoctorReport {
 
 /// What `task-journal capture` prints: schema `tj-capture/1`.
 #[derive(Serialize)]
-struct CaptureReport<'a> {
+struct CaptureReport {
     schema: &'static str,
     written: usize,
-    dropped: &'a [tj_core::capture::Dropped],
+    dropped: Vec<tj_core::capture::Dropped>,
     state: tj_core::session_state::SessionState,
 }
 
@@ -757,14 +757,33 @@ enum Commands {
         #[arg(long)]
         session: String,
         /// Path of the session's transcript file.
-        #[arg(long)]
-        transcript: String,
+        #[arg(long, required_unless_present = "failed")]
+        transcript: Option<String>,
         /// Start of the analysed segment.
         #[arg(long)]
         from: String,
         /// End of the analysed segment.
         #[arg(long)]
         to: String,
+        /// Note a capture that failed before it reached the CLI (the mod got
+        /// no reply, or no capture in it), and why. Reads no stdin and
+        /// writes nothing to the journal.
+        #[arg(long)]
+        failed: Option<String>,
+    },
+    /// The latest capture runs of this project, newest first: when, which
+    /// session, how many entries went to which tasks, what was dropped and
+    /// why, and the runs that failed. Every run of `capture` is noted.
+    Captures {
+        /// The runs of every project, each with its folder.
+        #[arg(long)]
+        all_projects: bool,
+        /// How many runs to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// One JSON object per run, one per line.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the conversation's words from a transcript after a time, as one
     /// line of JSON `{"text","to"}`: `user: …` / `assistant: …` replies, the
@@ -1257,58 +1276,74 @@ fn real_main() -> Result<()> {
             transcript,
             from,
             to,
+            failed,
         } => {
-            // Parsed before the journal is touched: a bad answer writes nothing.
-            let mut input = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
-            let input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
-                .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
-
             let cwd = std::env::current_dir()?;
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
-            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
-            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
-            let conn = tj_core::db::open(&state_path)?;
-            tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-
-            let ctx = tj_core::capture::CaptureContext {
-                project_hash: project_hash.clone(),
-                session_id: session.clone(),
-                transcript,
-                from,
-                to,
+            let mut run = tj_core::capture_log::CaptureRun {
+                at: String::new(),
+                project: cwd.display().to_string(),
+                session: session.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                written: 0,
+                tasks: Vec::new(),
+                dropped: Vec::new(),
+                failed,
             };
-            let mut plan = tj_core::capture::plan(&conn, &ctx, &input)?;
 
-            // The same close harvest as `close`: the commit, branch and PR of
-            // this checkout, so the closed brief shows what shipped.
-            let close = tj_core::event::EventType::Close;
-            if plan.events.iter().any(|e| e.event_type == close) {
-                let artifacts = tj_core::harvest::harvest(&cwd);
-                for event in plan.events.iter_mut().filter(|e| e.event_type == close) {
-                    tj_core::harvest::stamp(event, &artifacts);
+            // A failure the mod reports: noted, and nothing else happens.
+            let result = match (&run.failed, transcript) {
+                (Some(_), _) => Ok(None),
+                (None, Some(transcript)) => {
+                    capture(&cwd, &project_hash, session, transcript, from, to).map(Some)
+                }
+                (None, None) => Err(anyhow::anyhow!("--transcript is required")),
+            };
+            match &result {
+                Ok(Some((report, tasks))) => {
+                    run.written = report.written;
+                    run.tasks = tasks.clone();
+                    run.dropped = report.dropped.clone();
+                }
+                Ok(None) => {}
+                Err(e) => run.failed = Some(format!("{e:#}")),
+            }
+
+            // The note is a record for a person to read: a run whose note
+            // cannot be written still counts.
+            run.at = tj_core::capture_log::now();
+            let log = tj_core::paths::captures_dir()?.join(format!("{project_hash}.jsonl"));
+            if let Err(e) = tj_core::capture_log::append(&log, &run) {
+                eprintln!("task-journal: could not note the capture run: {e:#}");
+            }
+
+            if let Some((report, _)) = result? {
+                println!("{}", serde_json::to_string(&report)?);
+            }
+        }
+        Commands::Captures {
+            all_projects,
+            limit,
+            json,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let project_hash = tj_core::project_hash::from_path(&cwd)?;
+            let only = (!all_projects).then_some(project_hash.as_str());
+            let runs = tj_core::capture_log::recent(&tj_core::paths::captures_dir()?, only, limit)?;
+
+            if json {
+                for run in &runs {
+                    println!("{}", serde_json::to_string(run)?);
+                }
+            } else if runs.is_empty() {
+                let place = if all_projects { "" } else { " here" };
+                println!("No capture has run{place} yet.");
+            } else {
+                for run in &runs {
+                    print_capture_run(run, all_projects);
                 }
             }
-
-            // One block under one lock: a concurrent capture can't interleave.
-            if !plan.events.is_empty() {
-                tj_core::storage::JsonlWriter::open(&events_path)?.append_all(&plan.events)?;
-                tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            }
-
-            let state = tj_core::session_state::session_state(
-                &conn,
-                &project_hash,
-                Some(&session),
-                plan.current_task.as_deref(),
-            )?;
-            let report = CaptureReport {
-                schema: tj_core::capture::SCHEMA,
-                written: plan.events.len(),
-                dropped: &plan.dropped,
-                state,
-            };
-            println!("{}", serde_json::to_string(&report)?);
         }
         Commands::Excerpt {
             transcript,
@@ -1843,6 +1878,115 @@ fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
         "redirect" => Redirect,
         other => anyhow::bail!("unknown event type: {other}"),
     })
+}
+
+/// Writes one capture read from stdin to the journal of `cwd`, and answers
+/// the report and the tasks written to, in the order first written.
+fn capture(
+    cwd: &std::path::Path,
+    project_hash: &str,
+    session: String,
+    transcript: String,
+    from: String,
+    to: String,
+) -> anyhow::Result<(CaptureReport, Vec<String>)> {
+    // Parsed before the journal is touched: a bad answer writes nothing.
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+    let input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
+        .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
+
+    let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
+    let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
+    let conn = tj_core::db::open(&state_path)?;
+    tj_core::db::ingest_new_events(&conn, &events_path, project_hash)?;
+
+    let ctx = tj_core::capture::CaptureContext {
+        project_hash: project_hash.to_string(),
+        session_id: session.clone(),
+        transcript,
+        from,
+        to,
+    };
+    let mut plan = tj_core::capture::plan(&conn, &ctx, &input)?;
+
+    // The same close harvest as `close`: the commit, branch and PR of
+    // this checkout, so the closed brief shows what shipped.
+    let close = tj_core::event::EventType::Close;
+    if plan.events.iter().any(|e| e.event_type == close) {
+        let artifacts = tj_core::harvest::harvest(cwd);
+        for event in plan.events.iter_mut().filter(|e| e.event_type == close) {
+            tj_core::harvest::stamp(event, &artifacts);
+        }
+    }
+
+    // One block under one lock: a concurrent capture can't interleave.
+    if !plan.events.is_empty() {
+        tj_core::storage::JsonlWriter::open(&events_path)?.append_all(&plan.events)?;
+        tj_core::db::ingest_new_events(&conn, &events_path, project_hash)?;
+    }
+
+    let state = tj_core::session_state::session_state(
+        &conn,
+        project_hash,
+        Some(&session),
+        plan.current_task.as_deref(),
+    )?;
+    let mut tasks: Vec<String> = Vec::new();
+    for event in &plan.events {
+        if !tasks.contains(&event.task_id) {
+            tasks.push(event.task_id.clone());
+        }
+    }
+    let report = CaptureReport {
+        schema: tj_core::capture::SCHEMA,
+        written: plan.events.len(),
+        dropped: plan.dropped,
+        state,
+    };
+
+    Ok((report, tasks))
+}
+
+/// One capture run for `task-journal captures`: the time, the session and
+/// what was written, then a line for each dropped entry.
+fn print_capture_run(run: &tj_core::capture_log::CaptureRun, with_project: bool) {
+    let at = chrono::DateTime::parse_from_rfc3339(&run.at)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| run.at.clone());
+    let session: String = run.session.chars().take(8).collect();
+    let what = match &run.failed {
+        Some(reason) => format!("failed: {reason}"),
+        None if run.tasks.is_empty() => format!("written {}", run.written),
+        None => format!("written {} → {}", run.written, run.tasks.join(", ")),
+    };
+
+    if with_project {
+        println!("{at}  {}  session {session}  {what}", run.project);
+    } else {
+        println!("{at}  session {session}  {what}");
+    }
+    for dropped in &run.dropped {
+        println!(
+            "  dropped: {} — {}",
+            one_line(&dropped.text, 100),
+            dropped.reason
+        );
+    }
+}
+
+/// `text` on one line, cut to `max` characters with `…`.
+fn one_line(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        return flat;
+    }
+
+    flat.chars().take(max - 1).collect::<String>() + "…"
 }
 
 #[cfg(test)]

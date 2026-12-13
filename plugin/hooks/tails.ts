@@ -14,6 +14,7 @@ import {
   parseCapture,
   parseCaptured,
   parseExcerpt,
+  droppedLines,
   type CliResult,
 } from './journal'
 
@@ -32,6 +33,8 @@ const CHANGE_TRIES = 5
 export type Cli = {
   run: (argv: string[], stdin: string | undefined, cwd: string | undefined) => Promise<CliResult>
   logFailure: (what: string, result: CliResult) => void
+  // A capture that failed before the CLI wrote it: a log line and a note.
+  noteFailed: (segment: { session: string; from: string; to: string }, why: string, cwd: string | undefined) => Promise<void>
 }
 
 // How a tail ended: written or forgotten (it leaves the list), or failed (it
@@ -106,12 +109,18 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
   const signs = { prompt: null, cwd: tail.cwd, branch: null, files: [] }
   const prefer = typeof tail.pinned === 'string' ? ['--prefer', tail.pinned] : []
   const listed = await cli.run(['candidates', '--session', tail.session, ...prefer], JSON.stringify(signs), cwd)
+  const segment = { session: tail.session, from, to: excerpt.to }
+  if (listed.kind === 'failed') {
+    await cli.noteFailed(segment, `listing the candidate tasks failed (${listed.detail})`, cwd)
+
+    return 'failed'
+  }
   cli.logFailure('listing the candidate tasks', listed)
   if (listed.kind !== 'ok') return 'failed'
 
   const candidates = parseCandidates(listed.stdout)
   if (candidates === null) {
-    $.ui.log('task-journal: the tail capture failed (the candidate tasks came in another schema)')
+    await cli.noteFailed(segment, 'the tail capture failed (the candidate tasks came in another schema)', cwd)
 
     return 'failed'
   }
@@ -133,14 +142,14 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
   }
 
   if (!reply.isAnswered) {
-    $.ui.log(`task-journal: the tail capture got no reply (${reply.reason})`)
+    await cli.noteFailed(segment, `the tail capture got no reply (${reply.reason})`, cwd)
 
     return 'failed'
   }
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    $.ui.log('task-journal: the tail capture failed (the reply held no capture JSON)')
+    await cli.noteFailed(segment, 'the tail capture failed (the reply held no capture JSON)', cwd)
 
     return 'failed'
   }
@@ -150,11 +159,13 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
   cli.logFailure('writing the tail capture', written)
   if (written.kind !== 'ok') return 'failed'
 
-  if (parseCaptured(written.stdout) === null) {
+  const report = parseCaptured(written.stdout)
+  if (report === null) {
     $.ui.log('task-journal: the tail capture failed (its report came in another schema)')
 
     return 'failed'
   }
+  for (const line of droppedLines('the tail capture', report.dropped)) $.ui.log(line)
 
   return 'done'
 }

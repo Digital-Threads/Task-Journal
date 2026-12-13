@@ -59,7 +59,8 @@ The mod runs inside Claude Code and needs no setup. It:
 - tells the agent, in the system prompt, to read the journal when you ask and not to
   write while it works.
 
-It never shows a message about a write. If a capture fails, the reason goes to
+It never shows a message about a write. Every capture is noted, the failed ones
+with the reason: `task-journal captures` lists the latest. The reason also goes to
 the mod's debug log.
 
 The one setting is `userConfig.capture` (on by default). Turn it off in `/config`
@@ -186,7 +187,8 @@ version and about an old journal that can be packed.
 task-journal/
 ├── v2/
 │   ├── events/<project_hash>.jsonl      # append-only event log (source of truth)
-│   └── state/<project_hash>.sqlite      # derived state (rebuildable from the log)
+│   ├── state/<project_hash>.sqlite      # derived state (rebuildable from the log)
+│   └── captures/<project_hash>.jsonl    # one line per capture run, read by `captures`
 ├── events/, state/, ...                 # the journal from before 1.0 (read-only archive)
 └── archive-<date>.tar.gz                # made by `task-journal archive`
 ```
@@ -205,6 +207,7 @@ log on the next read. To wipe the whole journal, delete the data directory.
 | The plugin is listed but the tools are missing | Restart Claude Code completely. |
 | The plugin does not install or is off | Check `claude --version`: the 1.0 plugin needs 2.1.346 or newer. Update Claude Code, or use `claude mcp add task-journal -- task-journal-mcp`. |
 | The journal does not fill by itself | The mod needs Claude Code 2.1.346+ (`claude --version`), the plugin, `userConfig.capture` on, and `task-journal` 1.0+ on PATH. |
+| A decision you expected is missing | `task-journal captures` shows each capture: what it wrote, each dropped entry with its reason, and the ones that failed. |
 | "the installed `task-journal` CLI is older than this plugin" | `cargo install task-journal-cli task-journal-mcp --force`. |
 | Codex says an MCP call "requires approval" | Add `default_tools_approval_mode = "approve"` to the server's block in `~/.codex/config.toml`. |
 | A pack says "task not found" | The id is wrong or from another project; `task-journal search ""` lists this project's tasks. |

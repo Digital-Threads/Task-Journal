@@ -3260,6 +3260,137 @@ fn capture_out(
     serde_json::from_str(&out).unwrap()
 }
 
+/// `task-journal captures --json` for `proj`: one run per line.
+fn captures_json(
+    xdg: &std::path::Path,
+    proj: &std::path::Path,
+    args: &[&str],
+) -> Vec<serde_json::Value> {
+    let mut all = vec!["captures", "--json"];
+    all.extend_from_slice(args);
+    tj_out(xdg, proj, &all)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn every_capture_run_is_noted_with_what_it_wrote_and_dropped() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    let input = serde_json::json!({"tasks": [{
+        "task": {"new": {"title": "Refresh", "goal": null, "line": null}},
+        "entries": [
+            {"type": "finding", "text": "Tokens expire after 5 minutes"},
+            {"type": "decision", "text": "Refresh one minute early"}
+        ],
+        "checkpoint": null, "close": null
+    }]});
+    let out = capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+    let task = out["state"]["active"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let runs = captures_json(xdg.path(), proj.path(), &[]);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0];
+    assert_eq!(run["session"], "s1");
+    assert_eq!(run["from"], "2026-12-12T10:00:00Z");
+    assert_eq!(run["to"], "2026-12-12T10:05:00Z");
+    assert_eq!(run["written"], out["written"]);
+    assert_eq!(run["tasks"], serde_json::json!([task]));
+    assert_eq!(run["dropped"][0]["text"], "Refresh one minute early");
+    assert!(run.get("failed").is_none(), "{run}");
+
+    let text = tj_out(xdg.path(), proj.path(), &["captures"]);
+    assert!(
+        text.contains(&format!("written {}", out["written"])),
+        "{text}"
+    );
+    assert!(text.contains(&task), "{text}");
+    assert!(text.contains("dropped:"), "{text}");
+}
+
+#[test]
+fn a_failed_capture_is_noted_and_writes_nothing_to_the_journal() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+
+    // What the mod reports when the model gave no capture.
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "capture",
+            "--session",
+            "s1",
+            "--from",
+            "2026-12-12T10:00:00Z",
+            "--to",
+            "2026-12-12T10:05:00Z",
+            "--failed",
+            "the capture got no reply (aborted)",
+        ],
+    );
+    // A capture the CLI itself cannot read.
+    capture_cmd(xdg.path(), proj.path(), "s1", "not json").failure();
+
+    let events = xdg.path().join("task-journal").join("v2").join("events");
+    assert!(!events.exists(), "nothing is written to the journal");
+    let runs = captures_json(xdg.path(), proj.path(), &[]);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert!(
+        runs[0]["failed"]
+            .as_str()
+            .unwrap()
+            .contains("capture input is not valid"),
+        "{runs:?}"
+    );
+    assert_eq!(runs[1]["failed"], "the capture got no reply (aborted)");
+    assert_eq!(runs[1]["written"], 0);
+
+    let text = tj_out(xdg.path(), proj.path(), &["captures"]);
+    assert!(
+        text.contains("failed: the capture got no reply (aborted)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn captures_of_every_project_name_their_folder() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let (a, b) = (
+        assert_fs::TempDir::new().unwrap(),
+        assert_fs::TempDir::new().unwrap(),
+    );
+    for proj in [&a, &b] {
+        tj_out(
+            xdg.path(),
+            proj.path(),
+            &[
+                "capture",
+                "--session",
+                "s1",
+                "--from",
+                "f",
+                "--to",
+                "t",
+                "--failed",
+                "x",
+            ],
+        );
+    }
+
+    assert_eq!(captures_json(xdg.path(), a.path(), &[]).len(), 1);
+    let all = tj_out(xdg.path(), a.path(), &["captures", "--all-projects"]);
+    for proj in [&a, &b] {
+        let folder = dunce::canonicalize(proj.path()).unwrap();
+        assert!(all.contains(&folder.display().to_string()), "{all}");
+    }
+}
+
 #[test]
 fn capture_prints_state_v2() {
     let xdg = assert_fs::TempDir::new().unwrap();

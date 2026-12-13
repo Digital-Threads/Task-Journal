@@ -60,6 +60,7 @@ mod task_id_tests {
 pub mod artifacts;
 pub mod candidates;
 pub mod capture;
+pub mod capture_log;
 pub mod db;
 pub mod event;
 pub mod fts;
