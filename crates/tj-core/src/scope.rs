@@ -199,6 +199,87 @@ pub fn line_topics(conn: &Connection, line_id: &str) -> anyhow::Result<Vec<Strin
     Ok(topics.into_iter().collect())
 }
 
+/// `file` from `root` when it is a full path inside it; as given otherwise.
+pub fn from_root(root: &str, file: &str) -> String {
+    let (root, file) = (path(root), path(file));
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return file;
+    }
+
+    match file
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => rest.to_string(),
+        None => file,
+    }
+}
+
+/// A rule of a line as the mod reads it (`task-journal rules`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Rule {
+    pub id: String,
+    pub line: String,
+    pub line_title: String,
+    pub text: String,
+    pub why: Option<String>,
+    pub files: Vec<String>,
+    pub topic: Option<String>,
+}
+
+/// The decisions and rejections of open lines that still stand (none
+/// corrected or replaced them) and whose mark has files, newest first.
+pub fn rules(conn: &Connection) -> anyhow::Result<Vec<Rule>> {
+    let rows: Vec<(String, String, String, Option<String>)> = conn
+        .prepare(
+            "SELECT e.event_id, e.task_id, t.title, e.detail FROM events_index e
+             JOIN tasks t ON t.task_id = e.task_id
+             LEFT JOIN decisions d ON d.decision_id = e.event_id
+             WHERE t.kind = 'line' AND t.status = 'open'
+               AND e.type IN ('decision', 'rejection') AND e.corrected_by IS NULL
+               AND (d.status IS NULL OR d.status = 'active')
+               AND NOT EXISTS (
+                 SELECT 1 FROM events_index s
+                 WHERE s.corrected_by IS NULL
+                   AND json_extract(s.detail, '$.supersedes') = e.event_id)
+             ORDER BY e.timestamp DESC, e.event_id DESC",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+
+    let mut rules = Vec::new();
+    for (id, line, line_title, detail) in rows {
+        let mark = mark_of(conn, &id)?;
+        if mark.files.is_empty() {
+            continue;
+        }
+        let detail: serde_json::Value = detail
+            .and_then(|d| serde_json::from_str(&d).ok())
+            .unwrap_or_default();
+        let text: String = conn
+            .query_row(
+                "SELECT text FROM search_fts WHERE rowid = ?1",
+                [crate::db::fts_rowid(&id)],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default();
+
+        rules.push(Rule {
+            id,
+            line,
+            line_title,
+            text,
+            why: detail["meta"]["why"].as_str().map(str::to_string),
+            files: mark.files,
+            topic: mark.topic,
+        });
+    }
+
+    Ok(rules)
+}
+
 /// The `amend` entry that marks `id`, once the mark is checked: a decision
 /// or rejection gets `files` and `topic` (a part not given stays as it is), a
 /// task in a line gets its topic. Nothing is written here.
@@ -507,6 +588,101 @@ mod tests {
             task_files(&conn, "t").unwrap(),
             ["src/a.rs", "src/b.rs", "templates/"]
         );
+    }
+
+    #[test]
+    fn a_path_under_the_root_is_given_from_the_root() {
+        assert_eq!(from_root("/r/app", "/r/app/src/a.rs"), "src/a.rs");
+        assert_eq!(from_root("/r/app/", "/r/app/templates/"), "templates/");
+        assert_eq!(from_root("/r/app", "src/a.rs"), "src/a.rs");
+        assert_eq!(from_root("/r/app", "/r/app-old/x.rs"), "/r/app-old/x.rs");
+        assert_eq!(from_root("/r/app", "/etc/hosts"), "/etc/hosts");
+    }
+
+    #[test]
+    fn rules_lists_the_marked_rules_of_open_lines() {
+        let (_d, conn) = db();
+        put(
+            &conn,
+            &opened(
+                "line",
+                serde_json::json!({ "title": "World", "kind": "line" }),
+            ),
+        );
+        put(
+            &conn,
+            &opened(
+                "done",
+                serde_json::json!({ "title": "Old", "kind": "line" }),
+            ),
+        );
+        put(&conn, &at("done", EventType::Close, "closed", 1));
+        put(
+            &conn,
+            &opened(
+                "t",
+                serde_json::json!({ "title": "T", "parent_id": "line" }),
+            ),
+        );
+
+        let mut kept = decided(
+            "line",
+            "Templates are en, ru, hy",
+            &["templates/"],
+            Some("Templates"),
+            2,
+        );
+        kept.meta["why"] = serde_json::json!("the owner said so");
+        put(&conn, &kept);
+        put(&conn, &decided("line", "No mark", &[], None, 3));
+        put(
+            &conn,
+            &decided("line", "Topic only", &[], Some("engine"), 4),
+        );
+        let old = decided("line", "Old fonts rule", &["fonts/"], None, 5);
+        put(&conn, &old);
+        let mut new = decided("line", "New fonts rule", &["fonts/"], None, 6);
+        new.supersedes = Some(old.event_id.clone());
+        put(&conn, &new);
+        let mut refusal = at("line", EventType::Rejection, "No CJK fonts", 7);
+        refusal.refs.files = vec!["packages/fonts/".into()];
+        put(&conn, &refusal);
+        let wrong = decided("line", "Wrong rule", &["x/"], None, 8);
+        put(&conn, &wrong);
+        let mut fix = at("line", EventType::Correction, "wrong", 9);
+        fix.corrects = Some(wrong.event_id.clone());
+        put(&conn, &fix);
+        put(&conn, &decided("t", "A task call", &["src/a.rs"], None, 10));
+        put(
+            &conn,
+            &decided("done", "Closed line rule", &["old/"], None, 11),
+        );
+        let later = decided("line", "Marked later", &[], None, 12);
+        put(&conn, &later);
+        put(
+            &conn,
+            &marked("line", &later.event_id, &["engine/"], None, 13),
+        );
+
+        let found = rules(&conn).unwrap();
+        let texts = found.iter().map(|r| r.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(
+            texts,
+            [
+                "Marked later",
+                "No CJK fonts",
+                "New fonts rule",
+                "Templates are en, ru, hy"
+            ]
+        );
+        let kept = found.last().unwrap();
+        assert_eq!(kept.id, kept.id.trim());
+        assert_eq!(kept.line, "line");
+        assert_eq!(kept.line_title, "World");
+        assert_eq!(kept.why.as_deref(), Some("the owner said so"));
+        assert_eq!(kept.files, ["templates/"]);
+        assert_eq!(kept.topic.as_deref(), Some("templates"));
+        assert_eq!(found[0].files, ["engine/"]);
     }
 
     #[test]

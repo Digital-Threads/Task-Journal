@@ -4570,3 +4570,71 @@ fn decisions_lists_the_unmarked_rules() {
     );
     assert!(!rules.contains("A task call"), "{rules}");
 }
+
+#[test]
+fn rules_prints_the_root_and_the_rules() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    std::fs::create_dir_all(proj.path().join(".git")).unwrap();
+    std::fs::write(
+        proj.path().join(".git").join("HEAD"),
+        "ref: refs/heads/main\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(proj.path().join("src")).unwrap();
+    let root = dunce::canonicalize(proj.path()).unwrap();
+
+    // No journal yet: no rules, and the root all the same.
+    let empty: serde_json::Value =
+        serde_json::from_str(&tj_out(xdg.path(), &proj.path().join("src"), &["rules"])).unwrap();
+    assert_eq!(empty["schema"], "tj-rules/1");
+    assert_eq!(empty["root"], root.display().to_string());
+    assert_eq!(empty["rules"], serde_json::json!([]));
+
+    let (line, _task) = line_and_task(xdg.path(), proj.path());
+    let rule = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &line,
+            "--type",
+            "decision",
+            "--text",
+            "Templates are en, ru, hy only",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+            "--topic",
+            "templates",
+        ],
+    );
+    let full = root.join("templates").join("");
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "mark",
+            &rule,
+            "--files",
+            &format!("{},packages/fonts/", full.display()),
+        ],
+    );
+
+    let out = tj_out(xdg.path(), &proj.path().join("src"), &["rules"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["root"], root.display().to_string());
+    let r = &v["rules"][0];
+    assert_eq!(r["id"], rule.as_str());
+    assert_eq!(r["line"], line.as_str());
+    assert_eq!(r["line_title"], "World");
+    assert_eq!(r["text"], "Templates are en, ru, hy only");
+    assert_eq!(r["why"], "the owner said so");
+    assert_eq!(
+        r["files"],
+        serde_json::json!(["templates/", "packages/fonts/"])
+    );
+    assert_eq!(r["topic"], "templates");
+}

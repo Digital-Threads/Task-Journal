@@ -27,6 +27,15 @@ struct DoctorReport {
     notes: Vec<String>,
 }
 
+/// What `task-journal rules` prints: schema `tj-rules/1`.
+#[derive(Serialize)]
+struct RulesReport {
+    schema: &'static str,
+    /// The working copy the rules' paths start from.
+    root: String,
+    rules: Vec<tj_core::scope::Rule>,
+}
+
 /// What `task-journal capture` prints: schema `tj-capture/1`.
 #[derive(Serialize)]
 struct CaptureReport {
@@ -673,6 +682,10 @@ enum Commands {
         #[arg(long)]
         topic: Option<String>,
     },
+    /// The marked rules of the project's open lines, for the Claude Code
+    /// mod: one line of JSON, schema `tj-rules/1`, with the root of the
+    /// working copy their paths start from.
+    Rules,
     /// List tasks for the current project.
     List {
         /// Render lines with their tasks indented under them, then the tasks
@@ -1117,6 +1130,30 @@ fn real_main() -> Result<()> {
             writer.append(&event)?;
             writer.flush_durable()?;
             println!("{}", event.event_id);
+        }
+        Commands::Rules => {
+            let cwd = std::env::current_dir()?;
+            let root = tj_core::project_hash::working_copy(&cwd)
+                .display()
+                .to_string();
+            let mut rules = match project_journal()? {
+                Some(conn) => tj_core::scope::rules(&conn)?,
+                None => Vec::new(),
+            };
+            // A rule marked with a full path inside this copy compares like
+            // one marked from its root.
+            for rule in &mut rules {
+                for file in &mut rule.files {
+                    *file = tj_core::scope::from_root(&root, file);
+                }
+            }
+
+            let report = RulesReport {
+                schema: "tj-rules/1",
+                root,
+                rules,
+            };
+            println!("{}", serde_json::to_string(&report)?);
         }
         Commands::List { tree } => {
             let cwd = std::env::current_dir()?;

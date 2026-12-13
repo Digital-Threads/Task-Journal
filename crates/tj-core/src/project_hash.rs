@@ -28,6 +28,14 @@ pub fn project_root(start: &Path) -> PathBuf {
     main_checkout(start).unwrap_or_else(|| nearest_root(start))
 }
 
+/// The root of the working copy `start` is in: its git worktree's own root
+/// (not the main checkout), or the `.task-journal` folder of a sub-project;
+/// `start` itself outside both. Paths in marks start from it.
+pub fn working_copy(start: &Path) -> PathBuf {
+    let dir = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    nearest_root(&dir)
+}
+
 /// The plain upward walk behind `project_root`, with no worktree mapping.
 fn nearest_root(start: &Path) -> PathBuf {
     let mut cur = start;
