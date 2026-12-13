@@ -10,7 +10,7 @@ use crate::event::Refs;
 use crate::passport::{self, DecidedBy};
 use crate::scope;
 use anyhow::Context;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -494,21 +494,39 @@ fn render_line_decisions(
         return Ok(String::new());
     };
 
+    // The line's rules: its decisions and rejections in force, the same ones
+    // `scope::rules` lists for the mod.
     let mut stmt = conn.prepare(
-        "SELECT d.decision_id, d.text, ei.detail FROM decisions d
-         JOIN events_index ei ON ei.event_id = d.decision_id
-         WHERE d.task_id=?1 AND d.status='active' AND ei.corrected_by IS NULL
-         ORDER BY d.decision_id DESC",
+        "SELECT e.event_id, e.detail FROM events_index e
+         LEFT JOIN decisions d ON d.decision_id = e.event_id
+         WHERE e.task_id = ?1 AND e.type IN ('decision', 'rejection') AND e.corrected_by IS NULL
+           AND (d.status IS NULL OR d.status = 'active')
+           AND NOT EXISTS (
+             SELECT 1 FROM events_index s
+             WHERE s.corrected_by IS NULL
+               AND json_extract(s.detail, '$.supersedes') = e.event_id)
+         ORDER BY e.event_id DESC",
     )?;
     let rows = stmt
         .query_map(rusqlite::params![line_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    let rows = rows
+        .into_iter()
+        .map(|(id, detail)| -> anyhow::Result<_> {
+            let text: String = conn
+                .query_row(
+                    "SELECT text FROM search_fts WHERE rowid = ?1",
+                    [crate::db::fts_rowid(&id)],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+
+            Ok((id, text, detail))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
     if rows.is_empty() {
         return Ok(String::new());
     }
@@ -1571,6 +1589,53 @@ mod tests {
         let mut e = ev_at(task, EventType::Finding, &format!("read {file}"), minute);
         e.refs.files = vec![file.into()];
         put(conn, &e);
+    }
+
+    fn rejection(conn: &Connection, text: &str, topic: Option<&str>, minute: usize) -> String {
+        let mut e = ev_at("tj-line", EventType::Rejection, text, minute);
+        e.meta = serde_json::json!({ "why": "the owner said so", "decided_by": "user" });
+        if let Some(topic) = topic {
+            e.meta["topic"] = serde_json::json!(topic);
+        }
+        put(conn, &e);
+        e.event_id
+    }
+
+    #[test]
+    fn a_rejection_of_the_line_is_a_rule_too() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("templates"));
+        let about = rejection(
+            &conn,
+            "No web fonts at render time. The renderer runs offline.",
+            Some("templates"),
+            1,
+        );
+        rejection(&conn, "No inline styles. Ever.", None, 2);
+        rejection(&conn, "No CJK fonts. Too large.", Some("fonts"), 3);
+        let old = rejection(&conn, "No SVG borders. They blur.", Some("templates"), 4);
+        let mut newer = ev_at("tj-line", EventType::Decision, "SVG borders are fine.", 5);
+        newer.meta = serde_json::json!({ "why": "w", "decided_by": "user", "topic": "borders" });
+        newer.supersedes = Some(old);
+        put(&conn, &newer);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        assert!(
+            decisions.contains(&format!(
+                "- {about} No web fonts at render time. The renderer runs offline. [templates] (user)\n  Why: the owner said so\n"
+            )),
+            "{decisions}"
+        );
+        assert!(
+            decisions.contains("No inline styles. (user)\n"),
+            "{decisions}"
+        );
+        assert!(
+            decisions.contains("Other topics: borders (1), fonts (1);"),
+            "{decisions}"
+        );
+        assert!(!decisions.contains("No SVG borders"), "{decisions}");
     }
 
     #[test]
