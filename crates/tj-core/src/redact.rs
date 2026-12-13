@@ -59,14 +59,27 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
 const KEYWORDS: &str = "undefined null nil none true false yes no on off required optional option \
     string str number int integer bool boolean unknown any";
 
-/// Where a secret is kept rather than the secret: a dotted name
-/// (`process.env.SESSION_SECRET`) or a name with a secret's word in it
-/// (`SESSION_SECRET`, `accessToken`), with no digits.
-static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+/// A variable that holds a secret rather than the secret: `$GITHUB_TOKEN`,
+/// `${db_password}` (one case only, so `$ecretP4ss` is no variable) or a
+/// dotted name that starts in lowercase (`process.env.SESSION_SECRET`).
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)^(?:[a-z_]+(?:\.[a-z_]+)+|[a-z_]*(?:password|passwd|passphrase|secret|token|api_?key|private_?key|access_?key)[a-z_]*)$",
+        r"^(?:\$(?:\{?[A-Z_][A-Z0-9_]*\}?|\{?[a-z_][a-z0-9_]*\}?)?|[a-z_][A-Za-z_]*(?:\.[A-Za-z_]+)+)$",
     )
-    .expect("reference pattern")
+    .expect("variable pattern")
+});
+
+/// A name in code's own shapes: `SESSION_SECRET`, `secret_key`,
+/// `accessToken`. `MyPassword` is none of them.
+static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[a-z]+(?:_[a-z]+)+|[a-z]+(?:[A-Z][a-z]+)+)$")
+        .expect("identifier pattern")
+});
+
+/// A secret's word inside a name.
+static SECRET_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)password|passwd|passphrase|secret|token|api_?key|private_?key|access_?key")
+        .expect("secret word pattern")
 });
 
 /// Whether a value after a secret's name is plain, and stays. A secret written
@@ -74,8 +87,8 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
 /// clearly none: a keyword or a lowercase word of up to 16 letters (an enum
 /// value, prose), a reference, a number of up to 4 digits (a flag, a limit)
 /// or a longer one after a name that counts, or a path or URL after a name
-/// that holds one.
-fn is_plain(name: &str, value: &str) -> bool {
+/// that holds one. Inside such a URL (`inner`) a path or URL is masked.
+fn is_plain(name: &str, value: &str, inner: bool) -> bool {
     let name = name.to_lowercase();
     let says = |words: &[&str]| words.iter().any(|w| name.contains(w));
 
@@ -85,7 +98,8 @@ fn is_plain(name: &str, value: &str) -> bool {
             && value
                 .chars()
                 .all(|c| c.is_alphabetic() && !c.is_uppercase()));
-    let reference = value.starts_with('$') || REFERENCE.is_match(value);
+    let reference =
+        VARIABLE.is_match(value) || (IDENTIFIER.is_match(value) && SECRET_WORD.is_match(value));
     let number = value.chars().all(|c| c.is_ascii_digit())
         && (value.len() <= 4
             || says(&[
@@ -97,11 +111,18 @@ fn is_plain(name: &str, value: &str) -> bool {
             .any(|p| value.starts_with(p))
             || value.contains("://"));
 
-    word || reference || number || place
+    word || reference || number || (place && !inner)
 }
 
 /// `s` with every secret it holds replaced by [`MASK`].
 pub fn text(s: &str) -> Cow<'_, str> {
+    mask(s, false)
+}
+
+/// `s` masked. A value kept for its name is masked once more, as `inner`,
+/// for the secrets in it (a URL's `?token=`); a value inside that is kept
+/// as it is, so no text can lead the masking any deeper.
+fn mask(s: &str, inner: bool) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(s);
     for rule in RULES.iter() {
         let masked = match rule {
@@ -114,11 +135,13 @@ pub fn text(s: &str) -> Cow<'_, str> {
                     (_, _, Some(v)) => ("", v.as_str()),
                     _ => return caps[0].to_string(),
                 };
-                if is_plain(&caps[1], value) {
-                    // A URL kept for its name may still hold a secret.
-                    format!("{}{quote}{}{quote}", &caps[1], text(value))
-                } else {
+                if !is_plain(&caps[1], value, inner) {
                     format!("{}{quote}{MASK}{quote}", &caps[1])
+                } else if inner {
+                    caps[0].to_string()
+                } else {
+                    // A URL kept for its name may still hold a secret.
+                    format!("{}{quote}{}{quote}", &caps[1], mask(value, true))
                 }
             }),
         };
@@ -307,10 +330,18 @@ mod tests {
             ),
             ("secret: /9j/4AAQSkZJRgABAQ", format!("secret: {MASK}")),
             ("token: MySecret2024", format!("token: {MASK}")),
+            // A `$` or a secret's word does not make a reference of a secret.
+            ("password=$ecretP4ss", format!("password={MASK}")),
+            ("password: MyPassword", format!("password: {MASK}")),
+            ("secret=Hello.World", format!("secret={MASK}")),
             // A URL kept for its name still loses the secret in it.
             (
                 "token_url=https://auth.example.com/cb?token=abc123def456",
                 format!("token_url=https://auth.example.com/cb?token={MASK}"),
+            ),
+            (
+                "token_url=https://a.example/?token_url=https://b.example/?token=abc123",
+                format!("token_url=https://a.example/?token_url={MASK}"),
             ),
         ];
         for (input, masked) in cases {
@@ -337,11 +368,20 @@ mod tests {
             "TOKEN_PER_IP_PER_HOUR=1000 and TOKEN_PILOT_BYPASS=1",
             "hasToken: True",
             "token: $GITHUB_TOKEN",
+            r#"password: "${DB_PASSWORD}""#,
+            "token: accessToken",
+            "secret: SESSION_SECRET",
             "Basic understanding of the flow",
         ];
         for s in code {
             assert_eq!(text(s), s);
         }
+    }
+
+    #[test]
+    fn a_value_nested_in_itself_is_masked_without_a_deep_descent() {
+        let nested = format!("{}x", "token_url=https://".repeat(50_000));
+        assert!(text(&nested).starts_with("token_url=https://token_url="));
     }
 
     #[test]
