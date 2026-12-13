@@ -411,7 +411,7 @@ export function capturePrompt(input: {
     '- files, commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line.',
     "- When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry's id; the old one then stops counting.",
     "- Write the meaning, not the words: short, in the user's language. Each text reads on its own, without this conversation: full file paths, ids, numbers; never \"this\", \"as above\" or \"that option\".",
-    '- checkpoint: where the work stopped and the next step. close: only when the user says in words that the task is finished or dropped. A commit, a push or passing tests finish a step, not the task — write a checkpoint instead.',
+    '- checkpoint: on every group with entries, where the work on its task stopped and the next step; null only on a group with none. close: only when the user says in words that the task is finished or dropped. A commit, a push or passing tests finish a step, not the task — write a checkpoint instead.',
     '- Nothing worth keeping: {"tasks": []}.',
     '',
     "The session's task:",

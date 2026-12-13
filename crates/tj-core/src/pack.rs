@@ -396,16 +396,16 @@ fn render_where_we_are(
     mode: PackMode,
     clipped: &mut bool,
 ) -> anyhow::Result<String> {
-    let latest: Option<(String, Option<String>)> = conn
+    let latest: Option<(String, String, Option<String>)> = conn
         .query_row(
-            "SELECT event_id, detail FROM events_index
+            "SELECT event_id, timestamp, detail FROM events_index
              WHERE task_id=?1 AND type='checkpoint' AND corrected_by IS NULL
              ORDER BY timestamp DESC, event_id DESC LIMIT 1",
             rusqlite::params![task_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
-    let Some((id, detail)) = latest else {
+    let Some((id, at, detail)) = latest else {
         return Ok(String::new());
     };
 
@@ -414,7 +414,12 @@ fn render_where_we_are(
         mode.cap(BRIEF_CHECKPOINT_CAP),
         clipped,
     );
-    let mut out = format!("\n## Where we are\n{text}\n");
+    let mut out = String::from("\n## Where we are\n");
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(&at) {
+        let day = at.with_timezone(&chrono::Local).date_naive();
+        out.push_str(&format!("{}\n", recorded(day, today())));
+    }
+    out.push_str(&format!("{text}\n"));
     let next = parse_detail(detail)
         .meta
         .get("next")
@@ -425,6 +430,29 @@ fn render_where_we_are(
     }
 
     Ok(out)
+}
+
+/// The local date now. A brief says how old its checkpoint is, so the cache
+/// keeps a brief for the day it was rendered on.
+fn today() -> chrono::NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+/// When a checkpoint was written, and how long ago: `Recorded 2026-12-13,
+/// 3 days ago.` A day after `today` (a clock set back) reads as today.
+fn recorded(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+    let age = match (today - day).num_days() {
+        ..=0 => "today".to_string(),
+        1 => "yesterday".to_string(),
+        n => format!("{n} days ago"),
+    };
+
+    format!("Recorded {day}, {age}.")
+}
+
+/// The cache's `format`: the program's version and the day of rendering.
+fn cache_format() -> String {
+    format!("{PACK_FORMAT}+{}", today())
 }
 
 /// Section 3: the decisions of the task's line that still stand, newest first.
@@ -687,7 +715,7 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
         .query_row(
             "SELECT text, source_event_count, truncated FROM task_pack_cache
              WHERE task_id=?1 AND mode=?2 AND format=?3",
-            rusqlite::params![task_id, mode.name(), PACK_FORMAT],
+            rusqlite::params![task_id, mode.name(), cache_format()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
@@ -719,7 +747,7 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
                     generated_at,
                     event_count as i64,
                     truncated,
-                    PACK_FORMAT
+                    cache_format()
                 ],
             )?;
             (text, event_count, truncated)
@@ -1173,6 +1201,59 @@ mod tests {
             assemble(&conn, "tj-t", PackMode::Brief).unwrap().text,
             first.text
         );
+    }
+
+    #[test]
+    fn a_brief_cached_on_another_day_is_rendered_again() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let first = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        // The same version cached it yesterday: its ages are a day old.
+        conn.execute(
+            "UPDATE task_pack_cache SET text = 'stale', format = ?1 WHERE task_id = 'tj-t'",
+            [format!("{PACK_FORMAT}+2000-01-01")],
+        )
+        .unwrap();
+
+        assert_eq!(
+            assemble(&conn, "tj-t", PackMode::Brief).unwrap().text,
+            first.text
+        );
+    }
+
+    #[test]
+    fn recorded_reads_today_yesterday_and_days_ago() {
+        let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+
+        assert_eq!(recorded(day(13), day(13)), "Recorded 2026-12-13, today.");
+        assert_eq!(
+            recorded(day(12), day(13)),
+            "Recorded 2026-12-12, yesterday."
+        );
+        assert_eq!(
+            recorded(day(10), day(13)),
+            "Recorded 2026-12-10, 3 days ago."
+        );
+        assert_eq!(recorded(day(14), day(13)), "Recorded 2026-12-14, today.");
+    }
+
+    #[test]
+    fn where_we_are_says_when_it_was_recorded() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let mut cp = ev("tj-t", EventType::Checkpoint, "Stopped at step two");
+        cp.timestamp = "2026-01-01T12:00:00.000Z".into();
+        put(&conn, &cp);
+
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let here = section(&pack.text, "Where we are");
+
+        assert!(
+            here.starts_with("## Where we are\nRecorded 2026-01-01, "),
+            "{here}"
+        );
+        assert!(here.contains(" days ago.\nStopped at step two"), "{here}");
     }
 
     #[test]
