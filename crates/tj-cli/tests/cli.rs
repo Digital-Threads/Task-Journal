@@ -2899,6 +2899,65 @@ fn state_v2_names_the_line() {
     assert_eq!(state["active"]["line"]["title"], "Auth");
 }
 
+/// Run by hand at a terminal, `candidates` answers at once with no signs
+/// instead of waiting for input that never ends. `script` gives it the
+/// terminal; script's own stdin stays open, so nothing ends the terminal's
+/// input. `script -c` is util-linux's, hence Linux only.
+#[cfg(target_os = "linux")]
+#[test]
+fn candidates_at_a_terminal_does_not_wait_for_stdin() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let candidates = format!("'{}' candidates", env!("CARGO_BIN_EXE_task-journal"));
+    let mut cmd = std::process::Command::new("script");
+    cmd.args(["-qec", &candidates, "/dev/null"])
+        .env("PATH", path_without_claude())
+        .env("HOME", empty_home())
+        .env("XDG_DATA_HOME", xdg.path())
+        .current_dir(proj.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for var in [
+        "TASK_JOURNAL_DATA_DIR",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ] {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd.spawn().expect("run script");
+
+    let started = Instant::now();
+    let mut status = None;
+    while started.elapsed() < Duration::from_secs(10) {
+        if let Some(done) = child.try_wait().expect("poll script") {
+            status = Some(done);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        status.is_some_and(|s| s.success()),
+        "candidates at a terminal was still waiting 10 s later, or failed: {status:?}"
+    );
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .expect("script stdout")
+        .read_to_string(&mut out)
+        .expect("read script output");
+    assert!(out.contains("\"schema\":\"tj-candidates/1\""), "{out}");
+}
+
 /// `task-journal candidates` with `stdin` as input; returns the output
 /// when it succeeds.
 fn candidates_out(

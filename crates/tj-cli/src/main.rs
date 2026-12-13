@@ -738,8 +738,8 @@ enum Commands {
     /// Print the open tasks and lines a session could attach to, as one line
     /// of JSON: the session's current task with its recent entries, then up to
     /// 8 candidates, best match first. Reads the signs (`prompt`, `cwd`,
-    /// `branch`, `files`) as JSON on stdin; empty stdin means no signs. Read
-    /// by the Claude Code mod; schema `tj-candidates/1`.
+    /// `branch`, `files`) as JSON on stdin; empty stdin, or a terminal, means
+    /// no signs. Read by the Claude Code mod; schema `tj-candidates/1`.
     Candidates {
         /// Session id; defaults to the live session id.
         #[arg(long)]
@@ -1234,8 +1234,12 @@ fn real_main() -> Result<()> {
             println!("{}", serde_json::to_string(&state)?);
         }
         Commands::Candidates { session, prefer } => {
+            // A terminal is not read: run by hand, nobody is piping signs,
+            // and reading it would wait until the person types Ctrl-D.
             let mut input = String::new();
-            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            }
             let signs: tj_core::candidates::Signs = if input.trim().is_empty() {
                 tj_core::candidates::Signs::default()
             } else {
