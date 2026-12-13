@@ -373,9 +373,17 @@ async function pickTask($: EngineInterface, prompt: string, session: string): Pr
   return found.candidates.find(c => c.task_id === id) ?? null
 }
 
-// The task's brief, or with `since` only what is new in it since then.
+// The task's brief, or with `since` only what is new in it since then. A CLI
+// that cannot give what is new (one older than `--since`) gives the whole
+// brief instead: the model gets more than it needs, never nothing.
 async function briefOf($: EngineInterface, taskId: string, since?: string): Promise<string | null> {
-  const result = await cli($, ['brief', taskId, ...(since === undefined ? [] : ['--since', since])])
+  if (since !== undefined) {
+    const delta = await cli($, ['brief', taskId, '--since', since])
+    const text = delta.kind === 'ok' ? delta.stdout.trim() : ''
+    if (text !== '') return text
+  }
+
+  const result = await cli($, ['brief', taskId])
   logFailure($, 'reading the brief', result)
 
   const text = result.kind === 'ok' ? result.stdout.trim() : ''

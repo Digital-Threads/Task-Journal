@@ -190,6 +190,8 @@ type Beneath = {
   forked?: string | ((next: { signal: AbortSignal }) => Promise<unknown>)
   // `task-journal capture` fails as a CLI that refuses the input does.
   isCaptureFailing?: boolean
+  // `task-journal brief --since` fails as a CLI older than the flag does.
+  isSinceUnknown?: boolean
   // The entries `task-journal capture` reports it dropped.
   dropped?: { text: string; reason: string }[]
   // What `$.store` holds under the tails' key when the session starts.
@@ -259,7 +261,13 @@ function attach(on: On, beneath: Beneath = {}) {
       return { value: ran(JSON.stringify({ schema: 'tj-candidates/1', current: null, candidates: beneath.candidates ?? [] })) }
     }
 
-    if (command === 'brief') return { value: ran(`# brief of ${arg}`) }
+    if (command === 'brief') {
+      if (beneath.isSinceUnknown && e.argv.includes('--since')) {
+        return { value: { ...ran(''), exitCode: 2, stderr: "error: unexpected argument '--since' found" } }
+      }
+
+      return { value: ran(`# brief of ${arg}`) }
+    }
 
     if (command === 'excerpt') return { value: ran(JSON.stringify(beneath.excerpt ?? TAIL_EXCERPT)) }
 
@@ -853,6 +861,34 @@ describe('capturing the conversation', () => {
       ['task-journal', 'brief', 'tj-new'],
       ['task-journal', 'brief', 'tj-abc', '--since', firstAt as string],
     ])
+  })
+
+  test('a CLI that knows no --since gives the whole brief, and nothing is logged', async ($, on) => {
+    const replies = [
+      { tasks: [{ task: { new: { title: 'Token cache', goal: 'Cache refresh tokens', line: null } }, entries: [] }] },
+      { tasks: [{ task: { id: 'tj-abc' }, entries: [] }] },
+    ]
+    const seen = attach(on, {
+      active: () => TASK,
+      isSinceUnknown: true,
+      forked: async () => ({ isAnswered: true, text: JSON.stringify(replies.shift()), usage: {} }),
+    })
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+    await submit($, 'Go on')
+    await prompts($, 2)
+    await endTurn($)
+    await seen.clock.settle()
+    await submit($, 'Back to the refresh')
+
+    expect(seen.argv.filter((a) => a[1] === 'brief').slice(-2)).toEqual([
+      ['task-journal', 'brief', 'tj-abc', '--since', seen.memory?.seen['tj-abc'] as string],
+      ['task-journal', 'brief', 'tj-abc'],
+    ])
+    expect(contextOf(seen, seen.sent.length - 1)).toEqual(briefFor('tj-abc'))
+    expect(seen.logged.filter((l) => /brief|too old|--since/i.test(l))).toEqual([])
   })
 
   test('after a compaction or on resume the brief is whole again', async ($, on) => {

@@ -1571,20 +1571,19 @@ fn real_main() -> Result<()> {
                 anyhow::bail!("no events file at {events_path:?}");
             }
 
+            // Filter to specific task if requested.
+            let mut all_events = read_events_lenient(&events_path, "export")?;
+            if let Some(ref tid) = task {
+                all_events.retain(|e| e.task_id == *tid);
+            }
+
             // An export leaves the machine: secrets that older versions
             // let into the journal are masked, and the home dir reads `~`.
-            let mut all_events = read_events_lenient(&events_path, "export")?;
             let home = std::env::home_dir().map(|h| h.display().to_string());
             for event in &mut all_events {
                 tj_core::redact::for_export(event, home.as_deref());
             }
-
-            // Filter to specific task if requested.
-            let events: Vec<&tj_core::event::Event> = if let Some(ref tid) = task {
-                all_events.iter().filter(|e| e.task_id == *tid).collect()
-            } else {
-                all_events.iter().collect()
-            };
+            let events: Vec<&tj_core::event::Event> = all_events.iter().collect();
 
             if events.is_empty() {
                 if let Some(tid) = task {
@@ -2068,6 +2067,7 @@ fn capture(
 
     // One block under one lock: a concurrent capture can't interleave.
     if !plan.events.is_empty() {
+        tj_core::capture::stamp_now(&mut plan.events);
         tj_core::storage::JsonlWriter::open(&events_path)?.append_all(&plan.events)?;
         tj_core::db::ingest_new_events(&conn, &events_path, project_hash)?;
     }

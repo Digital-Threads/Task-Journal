@@ -552,7 +552,12 @@ impl Planner<'_> {
             decided_by,
             alternatives,
             grew_from: entry.grew_from.clone(),
-            quote: entry.quote.clone().filter(|q| !q.trim().is_empty()),
+            // The model can quote on a call the user did not make: the quote
+            // goes, the call stays (an explicit `event_add` is refused instead).
+            quote: entry
+                .quote
+                .clone()
+                .filter(|q| !q.trim().is_empty() && decided_by == Some(DecidedBy::User)),
             ..self.source_only()
         })
     }
@@ -632,6 +637,30 @@ fn normalize(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Moves the times of a plan's events to now, keeping the gaps between
+/// them, right before the plan is written. A plan is stamped when it is
+/// made, and a close's harvest (git, gh) can take seconds before the write;
+/// a brief read in between would take an entry stamped before it for one it
+/// had seen. Stamped at the write, an entry is in the log by its time.
+pub fn stamp_now(events: &mut [Event]) {
+    let parse = |e: &Event| chrono::DateTime::parse_from_rfc3339(&e.timestamp).ok();
+    let Some(earliest) = events.iter().filter_map(parse).min() else {
+        return;
+    };
+    let shift = chrono::Utc::now().signed_duration_since(earliest);
+    if shift <= chrono::Duration::zero() {
+        return;
+    }
+
+    for event in events.iter_mut() {
+        if let Some(at) = parse(event) {
+            event.timestamp = (at + shift)
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -890,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_keeps_the_users_quote_and_drops_one_the_user_did_not_say() {
+    fn a_capture_keeps_the_users_quote_and_drops_only_a_quote_on_another_call() {
         let (_dir, conn) = conn();
         open(&conn, "tj-task", json!({"title": "T"}));
         let mut quoted = decision("One release for everything", false);
@@ -906,12 +935,46 @@ mod tests {
 
         let kept = event(&plan, "One release for everything");
         assert_eq!(kept.meta["quote"], "all in one version");
-        assert_eq!(plan.dropped.len(), 1, "{:?}", plan.dropped);
-        assert_eq!(plan.dropped[0].text, "Masks go in the writer");
+        // A quote on the agent's call is no reason to lose the call.
+        assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
+        let agents = event(&plan, "Masks go in the writer");
+        assert!(agents.meta.get("quote").is_none(), "{}", agents.meta);
+    }
+
+    #[test]
+    fn stamping_a_plan_now_moves_it_to_the_write_and_keeps_its_order() {
+        let at = |ts: &str| {
+            let mut e = Event::new(
+                "tj-t",
+                EventType::Finding,
+                Author::Agent,
+                Source::Capture,
+                "x".into(),
+            );
+            e.timestamp = ts.into();
+            e
+        };
+        let mut events = [
+            at("2026-01-01T00:00:00.000Z"),
+            at("2026-01-01T00:00:00.005Z"),
+        ];
+        let before = chrono::Utc::now();
+
+        stamp_now(&mut events);
+
+        let parsed = events
+            .iter()
+            .map(|e| chrono::DateTime::parse_from_rfc3339(&e.timestamp).unwrap())
+            .collect::<Vec<_>>();
         assert!(
-            plan.dropped[0].reason.contains("quote"),
-            "{:?}",
-            plan.dropped
+            parsed[0] >= before - chrono::Duration::milliseconds(1),
+            "{parsed:?}"
+        );
+        assert_eq!((parsed[1] - parsed[0]).num_milliseconds(), 5);
+        assert!(
+            events[1].timestamp.ends_with('Z'),
+            "{}",
+            events[1].timestamp
         );
     }
 
