@@ -1030,8 +1030,25 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long a shutdown waits for work still running, such as a journal
+/// write, before the process exits without it. Claude Code kills the server
+/// soon after it signals it, so this stays well under that.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+// The runtime is built here and not by `#[tokio::main]` so that a shutdown
+// can stop waiting: the stdin reader blocks in a read nothing can cancel, and
+// dropping the runtime would wait for it until the client closes stdin.
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+
+    result
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
