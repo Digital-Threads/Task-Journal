@@ -47,7 +47,10 @@ classifier and everything that only served them are gone.
   entries without a passport and ones already recorded. A session can move between
   tasks, and each entry goes to its own task; new tasks of one capture that name
   the same new line share it. Every task the capture writes entries to gets a
-  checkpoint too. The mod shows no message about a write. The switch is
+  checkpoint too. The model also gets the facts of the segment: the files read or
+  changed, the commits made (from `git commit` output) and the pull requests opened
+  (from `gh` output); it links each entry to the ones it is about, and gives each
+  decision and rejection, and each new task in a line, a topic. The mod shows no message about a write. The switch is
   `userConfig.capture`, on by default.
 - **`task-journal captures`** lists the latest captures of the project: when, which
   session, how many entries went to which tasks, each dropped entry with its
@@ -55,7 +58,8 @@ classifier and everything that only served them are gone.
   run of `capture` is noted in `v2/captures/<hash>.jsonl`; the mod notes a capture
   that failed before the write with `capture --failed`, and logs each dropped
   entry. A reply with no capture JSON is noted with its start: up to 200
-  characters, cut at a space.
+  characters, cut at a space. A rule of a line that came without a mark is
+  listed as a `rule without a mark`.
 - **The tail of a session.** When a session ends or `/clear` runs before the last
   capture, the mod keeps the tail and captures it later: at once after `/clear`, at
   the next start in the same project after a session end. A tail older than 7
@@ -65,14 +69,20 @@ classifier and everything that only served them are gone.
   words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
   picks one or none. With none, the first capture opens a task.
 - **The brief.** `task-journal brief` (`pack` stays as an alias) and `task_pack`
-  print where the work stopped and what is next, the decisions of the line, each
-  by its first sentence (`task_pack` on the line gives them in full), and the
-  task's history with the latest 15 entries in full. The brief is at most
+  print where the work stopped and what is next, the rules of the line, the
+  decisions and rejections of the line's other tasks, and the task's history with
+  the latest 15 entries in full. The line's rules about the task's topic or files
+  come in full with their why and their mark, the rules with no mark by their first
+  sentence, and the rest are counted by topic on one line (`task_pack` on the line
+  gives them all). "From other tasks" lists the decisions and rejections of the
+  line's other tasks, open or closed, of the same topic or about the same files,
+  newest first. The brief of a line groups its tasks by topic. The brief is at most
   12,000 characters; `full` is at most 32 KiB. The mod puts it in the prompt's
   context on the first prompt, after a capture moves the session to another task,
   and after a compaction. It stays out of the system prompt, so the prompt cache is
   not broken. A session that comes back to a task whose brief it read gets only
-  the entries written since (`brief --since`), or one line when there are none;
+  the entries written since (`brief --since`), the other tasks' new decisions
+  among them, or one line when there are none;
   after a compaction or on resume it gets the whole brief again, and so it does
   from a program too old for `--since`. A brief cached by
   another version of the program, or on another day, is rendered again.
@@ -85,17 +95,33 @@ classifier and everything that only served them are gone.
   capture also stores the place in the conversation. `event_add` takes all of
   these fields; `task-journal event` takes the same ones except `files` and
   `commits`.
+- **Marks and topics.** A decision or a rejection carries a mark: the files and
+  folders it governs (from the project root; a folder ends with `/`) and a topic of
+  one or two lowercase words. A task in a line has a topic too. The capture sets
+  them; `event_add` takes `topic`, `task-journal event` takes `--topic`, and
+  `task-journal mark <id> --files a,b/ --topic t` marks an entry already written
+  (an `amend` entry; the newest mark wins) or gives a task its topic.
+- **A line's rule at the moment of work.** A decision or a rejection of a line is a
+  rule for its tasks. When the agent reads or changes a file a marked rule governs
+  (Read, Edit, Write or NotebookEdit), the mod adds the rule after the tool's
+  result: its line, the whole text, the why and the id, at most 5 rules and 4,000
+  characters per call. Each rule comes once per conversation and again after a
+  compaction; a subagent has its own count. The user does not see the note, and a
+  rule never blocks a call. The mod reads the rules from the new `task-journal
+  rules` once, and again after the journal is written.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
   The brief says on which day the latest one was recorded, how many days ago, and
   how many entries the task got after it.
-- **`task-journal why <file, commit or PR>`** lists the decisions and rejections
-  about it, newest first, each with its why: the ones that have it in their refs
-  (a path given relative or in full, a commit by 7 digits or more, a PR by number
-  or URL) or name it in their text (a PR as `#71` or `PR 71`, a commit by its
-  hash, a file by its name or path as a whole word). The agent gets the same from
-  `task_search` with `about`.
+- **`task-journal why <file, commit, PR or tracker id>`** lists the tasks about it,
+  each with its goal and line, then the decisions and rejections about it, newest
+  first, each with its why: the ones that have it in their refs or their mark (a
+  path given relative or in full, a file inside a folder they name, a commit by 7
+  digits or more, a PR by number or URL) or name it in their text (a PR as `#71` or
+  `PR 71`, a commit by its hash, a file by its name or path as a whole word). The
+  agent gets the same from `task_search` with `about`.
 - **`task-journal decisions`** lists decisions and rejections, newest first;
-  `--by agent` shows the calls the agent made without the user, to review them.
+  `--by agent` shows the calls the agent made without the user, to review them;
+  `--rules` lists only the lines' own, and `--unmarked` only the ones with no mark.
   `--since` takes a day or a time, `--all-projects` reads every project.
 - **Secrets stay out of the journal.** Before an entry is written, keys and
   tokens of known formats (AWS, GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe,
@@ -117,8 +143,8 @@ classifier and everything that only served them are gone.
   left in `~/.claude/settings.json` and `~/.codex/hooks.json`. `doctor` also says
   whether an old journal folder exists.
 - **`list --tree`** shows lines with their tasks.
-- **For the mod:** `task-journal state`, `candidates`, `capture` and `excerpt`,
-  with one-line JSON output.
+- **For the mod:** `task-journal state`, `candidates`, `capture`, `excerpt` and
+  `rules`, with one-line JSON output.
 
 ### Changed
 - **A new store, `<data dir>/v2/`.** New entries go to `v2/events/<hash>.jsonl`, with

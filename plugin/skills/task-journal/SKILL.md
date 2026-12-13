@@ -34,12 +34,20 @@ matter. A note from you would only repeat it.
 When a session starts, the mod attaches it to its task and puts the task's brief in
 your prompt. You do not need to read it again.
 
+When you read or change a file that a rule of a line governs, the mod adds the rule
+after the tool's result, once per conversation. A rule is a decision or rejection
+recorded for the whole line. Weigh it as an earlier call on this work: follow it, or
+tell the user where the work goes against it and why.
+
 Read when the user asks:
 
 - "Why is it like this?", "where did this decision come from?", "what did we try
   before?": `task_pack(task_id)` for the task, or `task_search(query)` to find it.
-- "Why is this file (commit, PR) like this?": `task_search(about="<path, commit or PR>")`
-  lists the decisions and rejections about it, newest first, each with its why.
+- "Why is this file (commit, PR, tracker ticket) like this?":
+  `task_search(about="<path, commit, PR or tracker id>")` lists the tasks about it,
+  which show what question was being solved, and the decisions and rejections about
+  it, newest first, each with its why. From a task, `task_pack` leads to its line and
+  the line's rules.
 - Work from before 1.0 is in the old journal: `task_search(query, archive=true)`.
   `task_pack` also reads an old task id.
 - Work that belongs to a line: the brief of the task shows the line's decisions;
@@ -52,6 +60,22 @@ Write only when the user asks you to ("note this decision", "log why we dropped 
   `together`). For a `decision`, add `alternatives` when you weighed other options.
   When the user made the call, add `quote` with their own words.
 - If the user asked for a new task, `task_create` with `title` and `goal`.
+
+## Marking the rules of a line
+
+A rule of a line reaches the files it governs only through its mark: `files` (what
+it governs, from the project root; a folder ends with `/`) and `topic` (one or two
+lowercase words). New rules get their mark from the capture. Rules recorded before
+marks existed have none. When the user asks to mark them:
+
+1. Run `task-journal decisions --rules --unmarked` for the rules with no mark, and
+   `task-journal list --tree` for the lines and their tasks.
+2. Propose, as one table: for each rule, the files or folders it governs and a
+   topic; for each task in a line, a topic. Reuse a topic rather than make a near
+   copy of it.
+3. Wait for the user's yes. Change what they change. Without a yes, write nothing.
+4. Then mark each: `task-journal mark <rule id> --files <a,b/> --topic <topic>`, and
+   `task-journal mark <task id> --topic <topic>` for a task.
 
 ## Without the mod
 
@@ -78,7 +102,8 @@ with `line=<id>`; `task_move` with `task_id` and `line=<id>` puts an existing ta
 line, and with `no_line: true` takes it out. A line and its tasks are in one project's
 journal. A decision on a line applies to all its tasks, and a task's brief
 shows it. A session always works in a task, never in the line itself. Work on the line
-itself is its own task inside that line.
+itself is its own task inside that line. A task in a line has a topic, and a task's
+brief shows in full the line's rules about its topic or files.
 
 ## Writing an entry
 

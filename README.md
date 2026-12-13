@@ -25,19 +25,26 @@ found the task and put its brief in the agent's context:
 # Lace template  [status: open]
 
 **Goal**: Ship the Lace invitation template
-**Line**: tj-j3kmsmzm0q — Invitation templates
+**Line**: tj-qpdkkzkq6a — Invitation templates
 
 ## Where we are
+Recorded 2026-12-13, today.
 The border renders; the name block overflows on narrow cards.
 Next: Wrap the name block and re-run the preview tests.
 
 ## Line decisions
-First sentence of each; the full text: task_pack("tj-j3kmsmzm0q")
-- 01M9NNF840NVB2VW07023KC057 Every template lives in factory/blocks/<slug>/ and is built from the same block list. (together)
+In full: the rules about this task's topic or files; first sentence: the rules with no mark. All in full: task_pack("tj-qpdkkzkq6a")
+- 01M9RFN3DH0EHKC6NN6YQSNPBH Every template lives in factory/blocks/<slug>/ and is built from the same block list. [templates · factory/blocks/] (together)
+  Why: One block list keeps every template in step when a block changes.
+- 01M9RFN9AGJ9YD3F1XD6975X2W Names are set in each template's own font. (user)
+Other topics: fonts (1), preview (1); task_pack("tj-qpdkkzkq6a") gives them all.
+
+## From other tasks
+- 01M9RFN9BFA0YB1MJ0YQCCPVT0 Garden keeps its leaf border as its own block, factory/blocks/garden/border. — task tj-h5jjzk8f67: Garden template
 
 ## History
 
-### 2026-12-12T17:40:34.606Z decision 01M9NNF85E0JBAG8H9BF1PEHFN
+### 2026-12-13T19:56:52.138Z decision 01M9RFNH1AAFRJPNQJT4WT5Y7B
 Lace draws its border as an SVG path, not a background image.
 Why: A path scales to every card size without blurring.
 Decided by: agent
@@ -46,23 +53,24 @@ Chose: SVG path — Scales without blurring
 Grew from: The border looked soft in the 2x preview.
 Refs: 412
 
-### 2026-12-12T17:40:34.623Z rejection 01M9NNF85ZW3H0RHTXM1NR2XQ7
+### 2026-12-13T19:56:52.149Z rejection 01M9RFNH1NEPNJA8VZX1ZRSTQK
 Do not reuse the Garden template's font stack for Lace.
 Why: Its serif has no italic cut, and Lace needs one for names.
 Decided by: user
 
-### 2026-12-12T17:40:34.638Z finding 01M9NNF86EZ8Z62M6F1S1BXQ4P
+### 2026-12-13T19:56:52.160Z finding 01M9RFNH200BH5BK0C1XN3QKA1
 The preview renderer drops SVG masks wider than 4096 px.
 
-### 2026-12-12T17:40:34.654Z checkpoint 01M9NNF86YZF8FD32QNF98NAE5
+### 2026-12-13T19:56:52.173Z checkpoint 01M9RFNH2DQ11H0KYGAWRXZ1ZF
 The border renders; the name block overflows on narrow cards.
 
 ## More
 task_pack(task_id, mode="full") for everything; task_search(query) to find other tasks.
 ```
 
-The agent knows where the work stopped, what the whole line decided, and why the
-border is an SVG path. Nobody had to write any of it by hand.
+The agent knows where the work stopped, the line's rules about templates in full,
+what the finished Garden task decided about the same blocks, and why the border is
+an SVG path. Nobody had to write any of it by hand.
 
 ## Install
 
@@ -113,8 +121,12 @@ runs at a time, and work by subagents does not count as a moment.
 
 **Capture.** The model answers with the entries worth keeping: decisions, rejections,
 findings, evidence, constraints, where the work stopped, and which task they belong
-to. `task-journal capture` checks the answer, drops entries that lack the passport
-and entries already recorded, and writes the rest. A session can move between tasks;
+to. The mod gives the model the facts of the segment too: the files read or changed,
+the commits made and the pull requests opened. The model links each entry to the
+files, commits and pull requests it is about, and gives each decision and rejection a
+topic of one or two words, reusing the line's topics. `task-journal capture` checks
+the answer, drops entries that lack the passport and entries already recorded, and
+writes the rest. A session can move between tasks;
 each entry goes to the task it is about. If a session ends before its last capture,
 the mod keeps the tail and captures it later: after `/clear` at once, after the end of
 a session when the next one starts in the same project. A tail older than 7 days is
@@ -135,7 +147,11 @@ the task's brief in the prompt's context. It does the same after the capture mov
 the session to another task, and after a compaction. A session that comes back to a
 task whose brief it read gets only the entries written since; after a compaction or
 on resume it gets the whole brief again. The brief says on which day the latest
-checkpoint was recorded and how many entries came after it. It is not in the system
+checkpoint was recorded and how many entries came after it. The line's rules about
+the task's topic or files come in full with their why, the rules with no mark by
+their first sentence, and the rest are counted by topic on one line. "From other
+tasks" lists the decisions and rejections of the line's other tasks, open or
+closed, of the same topic or about the same files. It is not in the system
 prompt, so the prompt cache stays intact.
 
 **Band.** The band above the prompt shows the session's task and its line.
@@ -145,7 +161,24 @@ factory with one task per template. A line is a task opened with `kind: "line"`.
 task joins a line when it is created with `line=<id>` (CLI: `create --line`, or
 `move --line` later). A decision recorded on a line applies to all its tasks, and
 the brief of each task shows it. A session always works in a task, never in the line
-itself.
+itself. A task in a line has a topic, one or two lowercase words; the brief of a line
+groups its tasks by topic.
+
+**A line's rule at the moment of work.** A decision or a rejection of a line is a rule
+for its tasks. Its mark says what it governs: files and folders from the project root
+(a folder ends with `/`) and a topic. When the agent reads or changes a file a rule
+governs (Read, Edit, Write, NotebookEdit), the mod adds the rule after the tool's
+result: the line, the whole text, the why and the id, at most 5 rules and 4,000
+characters per call; the rest come with the next call on such a file. Each rule
+comes once per conversation, and again after a compaction; a subagent has its own
+count. You do not see the note. The mod reads the rules from `task-journal rules`
+once, and again after the journal is written. A rule advises; it never blocks a call.
+
+**Marking older rules.** A rule recorded before marks existed has none: the brief
+shows it by its first sentence, and it reaches no file. Ask the agent to mark a
+line's rules. It lists them with `task-journal decisions --rules --unmarked`,
+proposes files and a topic for each, and a topic for each task, as one table, and
+writes them with `task-journal mark` only after your yes.
 
 **Passport.** A decision or a rejection carries its passport: what was decided
 (`text`), why (`why`), who decided (`decided_by`: `user`, `agent` or `together`).
@@ -166,8 +199,8 @@ a path after a name like `SECRET_FILE`. The journal is append-only, so this happ
 
 **The agent reads, and writes on request.** The agent is told not to write while it
 works. When you ask why something is the way it is, it reads the journal
-(`task_pack`, `task_search`; `task_search` with `about` lists the decisions about a
-file, commit or PR). It writes only if you ask it to.
+(`task_pack`, `task_search`; `task_search` with `about` lists the tasks and the
+decisions about a file, commit, PR or tracker id). It writes only if you ask it to.
 
 **Worktrees.** A linked git worktree uses the journal of its main checkout, so one
 task is not split in two.
@@ -186,10 +219,10 @@ The server `task-journal-mcp` has six tools.
 
 | Tool | What it does | Parameters |
 |------|--------------|------------|
-| `task_search` | Find tasks. An empty query lists the project's tasks, newest first. With `about`, the decisions and rejections about a file, commit or PR instead. | `query`, `status` (`open`, `closed`, `any`), `project`, `event_type`, `archive`, `about` |
+| `task_search` | Find tasks. An empty query lists the project's tasks, newest first. With `about`, the tasks and the decisions and rejections about a file, commit, PR or tracker id instead. | `query`, `status` (`open`, `closed`, `any`), `project`, `event_type`, `archive`, `about` |
 | `task_pack` | The brief of a task or a line. Also reads a task id from before 1.0. | `task_id`, `mode` (`brief` or `full`) |
 | `task_create` | Open a task, or a line with `kind: "line"`. | `title`, `goal`, `initial_context`, `line`, `kind`, `session_id` |
-| `event_add` | Add an entry to a task or a line. | `task_id`, `event_type`, `text`, `why`, `decided_by`, `alternatives`, `grew_from`, `quote`, `files`, `commits`, `prs`, `supersedes`, `corrects`, `next`, `session_id` |
+| `event_add` | Add an entry to a task or a line. | `task_id`, `event_type`, `text`, `why`, `decided_by`, `alternatives`, `grew_from`, `quote`, `files`, `topic`, `commits`, `prs`, `supersedes`, `corrects`, `next`, `session_id` |
 | `task_close` | Close a task. | `task_id`, `reason`, `outcome`, `outcome_tag` (`done`, `abandoned`, `superseded`), `session_id` |
 | `task_move` | Move a task into an open line, or out of its line. | `task_id`, and `line` or `no_line` |
 
@@ -219,7 +252,7 @@ passport, close with an outcome.
 | `close` | The task is done, with an outcome and an outcome tag |
 | `redirect` | The task moved to another task |
 | `rename` | The title changed |
-| `amend` | The task's line changed |
+| `amend` | The task's line or topic changed, or a decision's mark (`task-journal mark`) |
 
 ## CLI
 
@@ -231,12 +264,13 @@ Run `task-journal --help`, or `task-journal <command> --help`.
 | `move` | Move a task into a line, or out of it (`--line`, `--no-line`) |
 | `list` | List the project's tasks (`--tree` shows lines with their tasks) |
 | `brief` | Print the brief of a task (`--mode brief\|full`, or `--since <time>` for only what is new); `pack` is the old name |
-| `event` | Add an entry (`--type`, `--text`, `--why`, `--decided-by`, `--quote`, `--alternatives`, ...) |
+| `event` | Add an entry (`--type`, `--text`, `--why`, `--decided-by`, `--quote`, `--alternatives`, `--topic`, ...) |
+| `mark` | Mark what a decision or rejection governs (`--files`, `--topic`), or give a task in a line its topic (`--topic`) |
 | `event-correct` | Add a correction to an earlier entry |
 | `close`, `reopen` | Close a task with an outcome, or reopen it |
 | `search` | Full-text search (`--type`, `--all-projects`, `--archive`) |
-| `why` | The decisions and rejections about a file, commit or PR, newest first, with their why |
-| `decisions` | Decisions and rejections, newest first (`--by agent\|user\|together`, `--since`, `--all-projects`) |
+| `why` | The tasks about a file, commit, PR or tracker id, then the decisions and rejections about it, newest first, with their why |
+| `decisions` | Decisions and rejections, newest first (`--by agent\|user\|together`, `--since`, `--all-projects`; `--rules` for the lines' own, `--unmarked` for the ones with no mark) |
 | `events list` | Show the latest events |
 | `export` | Export tasks as Markdown, JSON or HTML, secrets masked and the home folder as `~` (`--format sqlite` is a full copy) |
 | `rebuild-state` | Rebuild the SQLite state from the log |
@@ -245,8 +279,8 @@ Run `task-journal --help`, or `task-journal <command> --help`.
 | `archive` | Pack the journal from before 1.0 (`--delete` removes the old files) |
 | `migrate-project` | Move a project's data when the project moved on disk |
 
-Four more are for the mod, and need no manual use: `state`, `candidates`, `capture`,
-`excerpt`.
+Five more are for the mod, and need no manual use: `state`, `candidates`, `capture`,
+`excerpt`, `rules`.
 
 A short session by hand:
 
