@@ -877,6 +877,19 @@ describe('capturing the conversation', () => {
     expect(seen.logged).toEqual([])
   })
 
+  test("the person's /compact captures as the threshold's does; one computed ahead of time does not", async ($, on) => {
+    const compaction = (trigger: string) => ({ trigger, messages: [{ role: 'user', text: 'hi', toolUses: [] }] }) as never
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+    await submit($)
+
+    await $.session.compact(compaction('precompute'))
+    await $.session.compact(compaction('manual'))
+
+    expect(seen.compacted.map((c) => c.forks)).toEqual([0, 1])
+    expect(captures(seen)).toHaveLength(1)
+  })
+
   test('a compaction with nothing new does not capture', async ($, on) => {
     const seen = attach(on, { active: () => TASK })
     await $.session.start(START)
