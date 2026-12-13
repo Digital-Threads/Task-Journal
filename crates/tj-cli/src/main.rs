@@ -849,6 +849,31 @@ enum Commands {
         #[arg(long, conflicts_with = "event_type")]
         archive: bool,
     },
+    /// The decisions and rejections about a file, a commit or a PR, newest
+    /// first: the ones that have it in their refs or name it in their text.
+    Why {
+        /// A file path (relative or full), a commit hash (7 digits or more)
+        /// or a PR (its number, `#number` or URL).
+        what: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Decisions and rejections, newest first. `--by agent` lists the calls
+    /// the agent made without the user, to review them.
+    Decisions {
+        /// Only the calls this party made: user, agent or together.
+        #[arg(long)]
+        by: Option<tj_core::passport::DecidedBy>,
+        /// Only the calls from this day (YYYY-MM-DD, local time) or this time
+        /// (RFC 3339) on.
+        #[arg(long)]
+        since: Option<String>,
+        /// The calls of every project on this machine, not just this one.
+        #[arg(long)]
+        all_projects: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Pack the journal kept by versions before 1.0 into
     /// `<data_dir>/archive-<date>.tar.gz` and verify it. The old files are
     /// removed only with `--delete`, and only after the check passed.
@@ -1649,6 +1674,48 @@ fn real_main() -> Result<()> {
                 }
             }
         }
+        Commands::Why { what, limit } => {
+            let found = match project_journal()? {
+                Some(conn) => tj_core::decisions::about(&conn, &what, limit)?,
+                None => Vec::new(),
+            };
+            if found.is_empty() {
+                println!("No decision or rejection here is about {what}.");
+            }
+            print_decisions(&found);
+        }
+        Commands::Decisions {
+            by,
+            since,
+            all_projects,
+            limit,
+        } => {
+            let since = since.as_deref().map(since_time).transpose()?;
+            let mut found = Vec::new();
+            if all_projects {
+                let state_dir = tj_core::paths::state_dir()?;
+                for hash in tj_core::db::list_all_projects(&state_dir)? {
+                    let made = journal_of(&hash).and_then(|conn| match conn {
+                        Some(conn) => tj_core::decisions::made(&conn, by, since.as_deref(), limit),
+                        None => Ok(Vec::new()),
+                    });
+                    match made {
+                        Ok(made) => found.extend(made),
+                        Err(e) => warn_skipped_project(&hash, e),
+                    }
+                }
+                found.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+                found.truncate(limit);
+            } else if let Some(conn) = project_journal()? {
+                found = tj_core::decisions::made(&conn, by, since.as_deref(), limit)?;
+            }
+
+            if found.is_empty() {
+                let place = if all_projects { "" } else { " here" };
+                println!("No decisions{place}.");
+            }
+            print_decisions(&found);
+        }
         Commands::Search {
             query,
             limit,
@@ -1818,6 +1885,56 @@ fn run_search(
 
 /// Cross-project reads keep going past a project they cannot read, but say
 /// so on stderr instead of dropping it silently.
+/// The journal of the project in the current dir, brought up to date; none
+/// when the project has no journal.
+fn project_journal() -> Result<Option<rusqlite::Connection>> {
+    let cwd = std::env::current_dir()?;
+    journal_of(&tj_core::project_hash::from_path(&cwd)?)
+}
+
+/// The journal of the project `hash`, brought up to date. A project with no
+/// log has none, and no empty state DB is left behind for it.
+fn journal_of(hash: &str) -> Result<Option<rusqlite::Connection>> {
+    let events_path = tj_core::paths::events_dir()?.join(format!("{hash}.jsonl"));
+    let state_path = tj_core::paths::state_dir()?.join(format!("{hash}.sqlite"));
+    if !events_path.exists() {
+        return Ok(None);
+    }
+
+    let conn = tj_core::db::open(&state_path)?;
+    tj_core::db::ingest_new_events(&conn, &events_path, hash)?;
+
+    Ok(Some(conn))
+}
+
+/// `--since` as the journal writes times: a day starts at local midnight.
+fn since_time(raw: &str) -> Result<String> {
+    use chrono::TimeZone;
+
+    let utc = if let Ok(day) = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        let midnight = day.and_hms_opt(0, 0, 0).expect("midnight exists");
+        match chrono::Local.from_local_datetime(&midnight).earliest() {
+            Some(local) => local.with_timezone(&chrono::Utc),
+            None => chrono::Utc.from_utc_datetime(&midnight),
+        }
+    } else if let Ok(time) = chrono::DateTime::parse_from_rfc3339(raw) {
+        time.with_timezone(&chrono::Utc)
+    } else {
+        anyhow::bail!("`--since` takes a day (YYYY-MM-DD) or a time (RFC 3339), got `{raw}`");
+    };
+
+    Ok(utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn print_decisions(found: &[tj_core::decisions::Found]) {
+    for (i, f) in found.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        print!("{}", tj_core::decisions::render(f));
+    }
+}
+
 fn warn_skipped_project(hash: &str, err: impl std::fmt::Display) {
     eprintln!("warning: skipping project {hash}: {err}");
 }

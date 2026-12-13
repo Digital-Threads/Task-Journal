@@ -38,6 +38,8 @@ Read when the user asks:
 
 - "Why is it like this?", "where did this decision come from?", "what did we try
   before?": `task_pack(task_id)` for the task, or `task_search(query)` to find it.
+- "Why is this file (commit, PR) like this?": `task_search(about="<path, commit or PR>")`
+  lists the decisions and rejections about it, newest first, each with its why.
 - Work from before 1.0 is in the old journal: `task_search(query, archive=true)`.
   `task_pack` also reads an old task id.
 - Work that belongs to a line: the brief of the task shows the line's decisions;

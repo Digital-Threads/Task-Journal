@@ -211,7 +211,7 @@ pub struct TaskPackMetadata {
     pub truncated: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct TaskSearchParams {
     /// Full-text query. Empty or absent lists the project's tasks instead.
     #[serde(default)]
@@ -227,6 +227,10 @@ pub struct TaskSearchParams {
     /// Search the journal kept by versions before 1.0 (read-only): the old
     /// logs of the project and of its git worktrees.
     pub archive: Option<bool>,
+    /// A file path, a commit or a PR: lists the decisions and rejections
+    /// about it instead of tasks, newest first; each hit's `kind` is the
+    /// entry's type and `text` the entry with its why. `query` is ignored.
+    pub about: Option<String>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct TaskSearchResult {
@@ -277,6 +281,21 @@ fn archive_search_hit(hit: tj_core::legacy::LegacyHit) -> TaskSearchHit {
         goal: None,
         kind: Some(hit.kind),
         text: Some(hit.text),
+    }
+}
+
+/// A decision found by `about`, in the shape of a search hit: its task,
+/// its time as `last_event_at`, its type as `kind`, and as `text` the entry
+/// with its passport, as `task-journal why` prints it.
+fn about_search_hit(found: &tj_core::decisions::Found) -> TaskSearchHit {
+    TaskSearchHit {
+        task_id: found.task_id.clone(),
+        title: found.task_title.clone(),
+        status: found.task_status.clone(),
+        last_event_at: found.timestamp.clone(),
+        goal: None,
+        kind: Some(found.kind.clone()),
+        text: Some(tj_core::decisions::render(found)),
     }
 }
 
@@ -522,7 +541,7 @@ impl TaskJournalServer {
 
     #[tool(
         name = "task_search",
-        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit."
+        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit. `about`: a file path, commit or PR — lists the decisions and rejections about it instead, each with its why in `text`."
     )]
     async fn task_search(
         &self,
@@ -548,6 +567,24 @@ impl TaskJournalServer {
                     None => project_dir()?,
                 };
                 let (project_hash, events_path, state_path) = resolve_project_paths(&dir)?;
+                if let Some(what) = p.about.as_deref() {
+                    if p.status.is_some() || p.event_type.is_some() || p.archive.is_some() {
+                        anyhow::bail!(
+                            "`status`, `event_type` and `archive` do not apply to `about`"
+                        );
+                    }
+                    if !events_path.exists() {
+                        return Ok(Vec::new());
+                    }
+                    let conn_arc = cached_open(&state_path)?;
+                    let conn = conn_arc
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
+                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+                    let found = tj_core::decisions::about(&conn, what, 50)?;
+
+                    return Ok(found.iter().map(about_search_hit).collect());
+                }
                 if p.archive == Some(true) {
                     if p.status.is_some() || p.event_type.is_some() {
                         anyhow::bail!("`status` and `event_type` do not apply to `archive`");
@@ -2069,6 +2106,7 @@ mod tests {
                 project: None,
                 event_type: None,
                 archive,
+                about: None,
             }))
         };
 
@@ -2126,6 +2164,7 @@ mod tests {
                 project: Some(main.to_string_lossy().into_owned()),
                 event_type: None,
                 archive: Some(true),
+                about: None,
             }))
             .await
             .unwrap()
@@ -2254,9 +2293,62 @@ mod tests {
                 project: project.map(Into::into),
                 event_type: event_type.map(Into::into),
                 archive: None,
+                about: None,
             }))
             .await
             .map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn task_search_about_lists_the_decisions_that_name_it() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "About task").await;
+        let decide = |text: &str, prs: Vec<String>| EventAddParams {
+            task_id: task.clone(),
+            event_type: "decision".into(),
+            text: text.into(),
+            why: Some("it fits".into()),
+            decided_by: Some(tj_core::passport::DecidedBy::Agent),
+            prs: Some(prs),
+            ..Default::default()
+        };
+        for (text, prs) in [
+            ("Send the brief once", vec!["71".into()]),
+            ("Unrelated", vec![]),
+        ] {
+            server
+                .event_add(Parameters(decide(text, prs)))
+                .await
+                .unwrap();
+        }
+
+        let res = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("#71".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(res.results, std::slice::from_ref(&task));
+        let hit = &res.tasks[0];
+        assert_eq!(hit.title, "About task");
+        assert_eq!(hit.kind.as_deref(), Some("decision"));
+        let text = hit.text.as_deref().unwrap();
+        assert!(
+            text.contains("Send the brief once\nWhy: it fits\n"),
+            "{text}"
+        );
+
+        let both = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("#71".into()),
+                archive: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(both.is_err(), "`about` reads the new journal only");
     }
 
     #[test]

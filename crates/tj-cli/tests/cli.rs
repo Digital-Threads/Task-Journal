@@ -4100,3 +4100,116 @@ fn a_failed_capture_keeps_no_secret_in_its_reason() {
     assert!(!failed.contains("ghp_"), "{failed}");
     assert!(failed.contains("GITHUB_TOKEN=[redacted]"), "{failed}");
 }
+
+fn decide(
+    xdg: &std::path::Path,
+    proj: &std::path::Path,
+    task: &str,
+    text: &str,
+    by: &str,
+    prs: &str,
+) {
+    let mut args = vec![
+        "event",
+        task,
+        "--type",
+        "decision",
+        "--text",
+        text,
+        "--why",
+        "it fits",
+        "--decided-by",
+        by,
+    ];
+    if !prs.is_empty() {
+        args.extend(["--prs", prs]);
+    }
+    tj_out(xdg, proj, &args);
+}
+
+#[test]
+fn why_lists_the_decisions_about_a_pr_or_a_file() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Why task"]);
+    decide(
+        xdg.path(),
+        proj.path(),
+        &task,
+        "Send the brief once",
+        "agent",
+        "#71",
+    );
+    decide(
+        xdg.path(),
+        proj.path(),
+        &task,
+        "Keep register.tsx small",
+        "user",
+        "",
+    );
+
+    let by_pr = tj_out(xdg.path(), proj.path(), &["why", "71"]);
+    assert!(by_pr.contains("Send the brief once"), "{by_pr}");
+    assert!(by_pr.contains("Why: it fits"), "{by_pr}");
+    assert!(!by_pr.contains("register.tsx"), "{by_pr}");
+
+    let by_file = tj_out(xdg.path(), proj.path(), &["why", "register.tsx"]);
+    assert!(by_file.contains("Keep register.tsx small"), "{by_file}");
+
+    let none = tj_out(xdg.path(), proj.path(), &["why", "nothing.rs"]);
+    assert_eq!(none, "No decision or rejection here is about nothing.rs.");
+
+    // A folder with no journal gets an answer and no empty state DB.
+    let elsewhere = assert_fs::TempDir::new().unwrap();
+    let state = xdg.path().join("task-journal").join("v2").join("state");
+    let before = std::fs::read_dir(&state).unwrap().count();
+    tj_out(xdg.path(), elsewhere.path(), &["why", "x.rs"]);
+    tj_out(xdg.path(), elsewhere.path(), &["decisions"]);
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), before);
+}
+
+#[test]
+fn decisions_lists_the_agents_calls_since_a_day() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Decisions task"]);
+    decide(xdg.path(), proj.path(), &task, "Agent call", "agent", "");
+    decide(xdg.path(), proj.path(), &task, "User call", "user", "");
+
+    let by_agent = tj_out(xdg.path(), proj.path(), &["decisions", "--by", "agent"]);
+    assert!(by_agent.contains("Agent call"), "{by_agent}");
+    assert!(!by_agent.contains("User call"), "{by_agent}");
+
+    let all = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["decisions", "--since", "2000-01-01"],
+    );
+    assert!(
+        all.contains("Agent call") && all.contains("User call"),
+        "{all}"
+    );
+
+    let later = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["decisions", "--since", "2999-01-01"],
+    );
+    assert_eq!(later, "No decisions here.");
+
+    let everywhere = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["decisions", "--all-projects", "--by", "user"],
+    );
+    assert!(everywhere.contains("User call"), "{everywhere}");
+
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .current_dir(proj.path())
+        .args(["decisions", "--since", "yesterday"])
+        .assert()
+        .failure();
+}

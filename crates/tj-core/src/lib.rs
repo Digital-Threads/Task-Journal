@@ -62,6 +62,7 @@ pub mod candidates;
 pub mod capture;
 pub mod capture_log;
 pub mod db;
+pub mod decisions;
 pub mod event;
 pub mod fts;
 pub mod harvest;
