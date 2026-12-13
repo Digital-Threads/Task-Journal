@@ -13,7 +13,8 @@ description: |
 The journal keeps why the work went the way it did. The code shows what changed; the
 journal shows who decided what, why, and what was ruled out.
 
-Five tools: `task_search`, `task_pack`, `task_create`, `event_add`, `task_close`.
+Six tools: `task_search`, `task_pack`, `task_create`, `event_add`, `task_close`,
+`task_move`.
 
 ## Which mode are you in
 
@@ -70,7 +71,9 @@ Codex and other clients get the tools only. Keep the journal yourself.
 
 A line groups the tasks of one ongoing piece of work (for example, a template
 factory). A line is a task with `kind: "line"`. A task joins a line when it is created
-with `line=<id>`. A decision on a line applies to all its tasks, and a task's brief
+with `line=<id>`; `task_move` with `task_id` and `line=<id>` puts an existing task in a
+line, and with `no_line: true` takes it out. A line and its tasks are in one project's
+journal. A decision on a line applies to all its tasks, and a task's brief
 shows it. A session always works in a task, never in the line itself. Work on the line
 itself is its own task inside that line.
 

@@ -999,26 +999,14 @@ fn real_main() -> Result<()> {
             }
             let conn = tj_core::db::open(&state_path)?;
             tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            match tj_core::db::task_kind(&conn, &task_id)? {
-                None => anyhow::bail!("task not found: {task_id}"),
-                Some(tj_core::db::TaskKind::Line) => {
-                    anyhow::bail!("{task_id} is a line and cannot be moved: a line has no parent")
-                }
-                Some(tj_core::db::TaskKind::Task) => {}
-            }
-            if let Some(ref line_id) = line {
-                tj_core::lines::check_line(&conn, line_id, &cwd)?;
-            }
-
-            // `parent_id` is the line id, or an explicit null for --no-line.
-            let mut event = tj_core::event::Event::new(
+            let event = tj_core::lines::move_event(
+                &conn,
                 &task_id,
-                tj_core::event::EventType::Amend,
+                line.as_deref(),
+                &cwd,
                 tj_core::event::Author::User,
                 tj_core::event::Source::Cli,
-                "move".to_string(),
-            );
-            event.meta = serde_json::json!({ "parent_id": line });
+            )?;
 
             let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
             writer.append(&event)?;

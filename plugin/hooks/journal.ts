@@ -93,7 +93,7 @@ export type Captured = { written: number; state: JournalState }
 // with the plugin, `mcp__task-journal__event_add` when it was wired by hand.
 const JOURNAL_TOOL = /^mcp__(?:plugin_task-journal_)?task-journal__([a-z_]+)$/
 
-export const WRITE_TOOLS = new Set(['task_create', 'event_add', 'task_close'])
+export const WRITE_TOOLS = new Set(['task_create', 'event_add', 'task_close', 'task_move'])
 
 export function journalTool(tool: string): string | undefined {
   return JOURNAL_TOOL.exec(tool)?.[1]

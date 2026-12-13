@@ -1,6 +1,6 @@
 //! Doc-consistency guards for the bundled `task-journal` skill.
 //!
-//! The skill is the agent-facing contract for the five MCP tools. These tests
+//! The skill is the agent-facing contract for the six MCP tools. These tests
 //! keep it honest against what the server really declares, so it can never
 //! again document a parameter that does not exist, or drop one that does, and
 //! never tell an agent in Claude Code to write while it works.
@@ -155,7 +155,7 @@ fn skill_documents_real_event_add_params() {
     let s = skill_md();
     let tools = tools_from_server();
 
-    // The server has exactly the five tools, and the skill names each.
+    // The server has exactly the six tools, and the skill names each.
     let mut names: Vec<&str> = tools.iter().map(|(n, _)| n.as_str()).collect();
     names.sort_unstable();
     assert_eq!(
@@ -164,10 +164,11 @@ fn skill_documents_real_event_add_params() {
             "event_add",
             "task_close",
             "task_create",
+            "task_move",
             "task_pack",
             "task_search"
         ],
-        "the server must declare exactly the five journal tools"
+        "the server must declare exactly the six journal tools"
     );
     for name in &names {
         assert!(s.contains(name), "skill must name the tool `{name}`");

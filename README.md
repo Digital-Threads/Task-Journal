@@ -152,7 +152,7 @@ works. When you ask why something is the way it is, it reads the journal
 **Worktrees.** A linked git worktree uses the journal of its main checkout, so one
 task is not split in two.
 
-**Without the mod.** Codex and other MCP clients get the five tools and no mod. Their
+**Without the mod.** Codex and other MCP clients get the six tools and no mod. Their
 agent keeps the journal by hand: open a task, record as it goes, close it with an
 outcome.
 
@@ -162,7 +162,7 @@ sends to the model you already use in the session.
 
 ## MCP tools
 
-The server `task-journal-mcp` has five tools.
+The server `task-journal-mcp` has six tools.
 
 | Tool | What it does | Parameters |
 |------|--------------|------------|
@@ -171,6 +171,7 @@ The server `task-journal-mcp` has five tools.
 | `task_create` | Open a task, or a line with `kind: "line"`. | `title`, `goal`, `initial_context`, `line`, `kind`, `session_id` |
 | `event_add` | Add an entry to a task or a line. | `task_id`, `event_type`, `text`, `why`, `decided_by`, `alternatives`, `grew_from`, `files`, `commits`, `prs`, `supersedes`, `corrects`, `next`, `session_id` |
 | `task_close` | Close a task. | `task_id`, `reason`, `outcome`, `outcome_tag` (`done`, `abandoned`, `superseded`), `session_id` |
+| `task_move` | Move a task into an open line, or out of its line. | `task_id`, and `line` or `no_line` |
 
 `task_pack` brief mode is at most 12,000 characters; full mode is at most 32 KiB.
 `task_search` with `archive=true` searches the journal from before 0.33; it takes

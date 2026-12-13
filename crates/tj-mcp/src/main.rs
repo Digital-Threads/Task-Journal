@@ -137,7 +137,7 @@ Write only when the user asks you to: event_add, with why and decided_by for a d
 /// Instructions for every other client (Codex and the rest have no mod), where
 /// the agent keeps the journal by hand.
 const INSTRUCTIONS_MANUAL: &str = r#"Task Journal keeps why the work went the way it did; the code only shows what changed.
-When real work starts, resume an open task (task_search status="open", then task_pack) or open one with task_create and a one-sentence goal (line=<id> joins an open line of work).
+When real work starts, resume an open task (task_search status="open", then task_pack) or open one with task_create and a one-sentence goal (line=<id> joins an open line of work; task_move puts an existing task in one).
 Record as it happens with event_add: decision (pass the alternatives you weighed), rejection (an approach ruled out, and why), finding (a fact checked in code or logs), evidence (what a test or run proved), constraint (an outside limit). A decision or rejection also needs why and decided_by (user, agent or together).
 Write in the user's language, short and specific: files, lines, ids, numbers.
 One task per objective. The journal is append-only: fix an entry with a correction event (corrects=<event_id>).
@@ -369,6 +369,23 @@ pub struct TaskCloseResult {
     /// to flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TaskMoveParams {
+    pub task_id: String,
+    /// Id of the open line to move the task into.
+    pub line: Option<String>,
+    /// `true` takes the task out of its line. Pass this or `line`, not both.
+    pub no_line: Option<bool>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct TaskMoveResult {
+    pub task_id: String,
+    /// The task's line now; `None` when it was taken out of its line.
+    pub line: Option<String>,
+    pub event_id: String,
 }
 
 fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
@@ -859,6 +876,63 @@ impl TaskJournalServer {
         })
         .await
     }
+
+    #[tool(
+        name = "task_move",
+        description = "Move a task into an open line (`line`), or out of its line (`no_line: true`); pass exactly one. The task keeps its entries; only its line changes. The task and the line must be in this project's journal."
+    )]
+    async fn task_move(
+        &self,
+        Parameters(p): Parameters<TaskMoveParams>,
+    ) -> Result<Json<TaskMoveResult>, McpError> {
+        traced_tool("task_move", async move {
+            let task_id = p.task_id.clone();
+            let line = p.line.clone();
+            let event_id = run_blocking(move || {
+                if p.line.is_some() == p.no_line.unwrap_or(false) {
+                    anyhow::bail!(
+                        "pass exactly one of `line` (the line to move the task into) and \
+                         `no_line: true` (to take it out of its line)"
+                    );
+                }
+                let (project_hash, events_path, state_path) = project_paths()?;
+                if !events_path.exists() {
+                    anyhow::bail!("task not found: {}", p.task_id);
+                }
+
+                // Checked before writing, so a typo leaves no orphan amend.
+                let event = {
+                    let conn_arc = cached_open(&state_path)?;
+                    let conn = conn_arc
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
+                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+                    tj_core::lines::move_event(
+                        &conn,
+                        &p.task_id,
+                        p.line.as_deref(),
+                        &project_dir()?,
+                        tj_core::event::Author::Agent,
+                        tj_core::event::Source::Chat,
+                    )?
+                };
+
+                let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
+                writer.append(&event)?;
+                writer.flush_durable()?;
+
+                Ok(event.event_id)
+            })
+            .await?;
+
+            Ok(Json(TaskMoveResult {
+                task_id,
+                line,
+                event_id,
+            }))
+        })
+        .await
+    }
 }
 
 // `#[tool_handler]` generates `list_tools` and `get_tool` from the router;
@@ -1066,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_exposes_exactly_the_five_journal_tools() {
+    fn the_server_exposes_exactly_the_six_journal_tools() {
         let mut names: Vec<String> = TaskJournalServer::tool_router()
             .list_all()
             .iter()
@@ -1080,6 +1154,7 @@ mod tests {
                 "event_add",
                 "task_close",
                 "task_create",
+                "task_move",
                 "task_pack",
                 "task_search"
             ]
@@ -1646,6 +1721,84 @@ mod tests {
             .find(|v| v.get("task_id").and_then(|x| x.as_str()) == Some(parent.as_str()))
             .expect("line open event");
         assert_eq!(line_open["meta"]["kind"].as_str(), Some("line"));
+    }
+
+    #[tokio::test]
+    async fn task_move_puts_a_task_into_a_line_and_takes_it_out() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let line = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Auth".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: Some("line".into()),
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let task = create_task(&server, "Refresh").await;
+        let brief = |task: String| async {
+            server
+                .task_pack(Parameters(TaskPackParams {
+                    task_id: task,
+                    mode: None,
+                }))
+                .await
+                .unwrap()
+                .0
+                .text
+        };
+
+        let moved = server
+            .task_move(Parameters(TaskMoveParams {
+                task_id: task.clone(),
+                line: Some(line.clone()),
+                no_line: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(moved.line.as_deref(), Some(line.as_str()));
+        let text = brief(task.clone()).await;
+        assert!(text.contains(&format!("**Line**: {line}")), "{text}");
+
+        server
+            .task_move(Parameters(TaskMoveParams {
+                task_id: task.clone(),
+                line: None,
+                no_line: Some(true),
+            }))
+            .await
+            .unwrap();
+        let text = brief(task.clone()).await;
+        assert!(!text.contains("**Line**"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn task_move_needs_exactly_one_of_line_and_no_line_and_writes_nothing() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Loose").await;
+        let (_, events_path, _) = project_paths().unwrap();
+        let before = std::fs::read_to_string(&events_path).unwrap();
+
+        for (line, no_line) in [(None, None), (Some("tj-x".to_string()), Some(true))] {
+            let err = server
+                .task_move(Parameters(TaskMoveParams {
+                    task_id: task.clone(),
+                    line,
+                    no_line,
+                }))
+                .await
+                .err()
+                .expect("task_move must refuse it");
+            assert!(err.message.contains("exactly one"), "{}", err.message);
+        }
+        assert_eq!(std::fs::read_to_string(&events_path).unwrap(), before);
     }
 
     #[tokio::test]

@@ -116,8 +116,8 @@ describe('texts', () => {
 })
 
 describe('WRITE_TOOLS', () => {
-  test('only the three journal writes count as entries', () => {
-    expect([...WRITE_TOOLS].sort()).toEqual(['event_add', 'task_close', 'task_create'])
+  test('only the four journal writes refresh the band', () => {
+    expect([...WRITE_TOOLS].sort()).toEqual(['event_add', 'task_close', 'task_create', 'task_move'])
   })
 })
 

@@ -31,6 +31,42 @@ pub fn check_line(
     Ok(())
 }
 
+/// The `amend` event that moves `task_id` into `line`, or out of its line
+/// when `line` is `None`, once the move is checked: the task exists and is no
+/// line, and the line can take it (`check_line`). `task-journal move` and the
+/// MCP `task_move` both write it.
+pub fn move_event(
+    conn: &Connection,
+    task_id: &str,
+    line: Option<&str>,
+    project: &std::path::Path,
+    author: crate::event::Author,
+    source: crate::event::Source,
+) -> anyhow::Result<crate::event::Event> {
+    match task_kind(conn, task_id)? {
+        None => anyhow::bail!("task not found: {task_id}"),
+        Some(TaskKind::Line) => {
+            anyhow::bail!("{task_id} is a line and cannot be moved: a line has no parent")
+        }
+        Some(TaskKind::Task) => {}
+    }
+    if let Some(line_id) = line {
+        check_line(conn, line_id, project)?;
+    }
+
+    // `parent_id` is the line id, or an explicit null to leave the line.
+    let mut event = crate::event::Event::new(
+        task_id,
+        crate::event::EventType::Amend,
+        author,
+        source,
+        "move".to_string(),
+    );
+    event.meta = serde_json::json!({ "parent_id": line });
+
+    Ok(event)
+}
+
 /// The line a task belongs to as `(id, title)`; `None` for a task outside any
 /// line, an unknown task, or a line.
 pub fn line_of(conn: &Connection, task_id: &str) -> anyhow::Result<Option<(String, String)>> {
@@ -160,5 +196,32 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("closed"));
+    }
+
+    #[test]
+    fn move_event_checks_the_task_and_the_line_then_builds_the_amend() {
+        let (_dir, conn) = conn();
+        open(
+            &conn,
+            "tj-line",
+            serde_json::json!({"title": "Auth", "kind": "line"}),
+        );
+        open(&conn, "tj-task", serde_json::json!({"title": "Plain"}));
+        let project = std::path::Path::new("/work/app");
+        let moved = |task: &str, line: Option<&str>| {
+            move_event(&conn, task, line, project, Author::Agent, Source::Chat)
+        };
+
+        let into = moved("tj-task", Some("tj-line")).unwrap();
+        assert_eq!(into.task_id, "tj-task");
+        assert_eq!(into.event_type, EventType::Amend);
+        assert_eq!(into.meta, serde_json::json!({"parent_id": "tj-line"}));
+        let out = moved("tj-task", None).unwrap();
+        assert_eq!(out.meta, serde_json::json!({"parent_id": null}));
+
+        let err = |task: &str, line: Option<&str>| moved(task, line).unwrap_err().to_string();
+        assert!(err("tj-nope", None).contains("task not found: tj-nope"));
+        assert!(err("tj-line", None).contains("is a line and cannot be moved"));
+        assert!(err("tj-task", Some("tj-nope")).contains("not in the journal of /work/app"));
     }
 }
