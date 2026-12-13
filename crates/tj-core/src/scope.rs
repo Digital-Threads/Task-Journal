@@ -189,6 +189,76 @@ pub fn line_topics(conn: &Connection, line_id: &str) -> anyhow::Result<Vec<Strin
     Ok(topics.into_iter().collect())
 }
 
+/// The `amend` entry that marks `id`, once the mark is checked: a decision
+/// or rejection gets `files` and `topic` (a part not given stays as it is), a
+/// task in a line gets its topic. Nothing is written here.
+pub fn mark_event(
+    conn: &Connection,
+    id: &str,
+    files: Option<Vec<String>>,
+    topic: Option<&str>,
+    author: crate::event::Author,
+    source: crate::event::Source,
+) -> anyhow::Result<crate::event::Event> {
+    if files.is_none() && topic.is_none() {
+        anyhow::bail!("nothing to mark: give files, a topic or both");
+    }
+
+    let entry: Option<(String, String)> = conn
+        .query_row(
+            "SELECT task_id, type FROM events_index WHERE event_id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (task_id, meta) = match entry {
+        Some((task_id, kind)) if kind == "decision" || kind == "rejection" => {
+            let current = mark_of(conn, id)?;
+            let files = match files {
+                Some(files) => files
+                    .iter()
+                    .map(|f| path(f.trim()))
+                    .filter(|f| !f.is_empty())
+                    .collect(),
+                None => current.files,
+            };
+            let topic = match topic {
+                Some(raw) => self::topic(raw),
+                None => current.topic,
+            };
+            let meta = serde_json::json!({ "decision": id, "files": files, "topic": topic });
+            (task_id, meta)
+        }
+        Some((_, kind)) => {
+            anyhow::bail!("{id} is a {kind}: files and a topic mark a decision or rejection")
+        }
+        None => {
+            if !crate::db::task_exists(conn, id)? {
+                anyhow::bail!("no decision or task {id} here");
+            }
+            if files.is_some() {
+                anyhow::bail!("files mark a decision, not a task");
+            }
+            if crate::lines::line_of(conn, id)?.is_none() {
+                anyhow::bail!("{id} is in no line: a topic groups the tasks of a line");
+            }
+            let meta = serde_json::json!({ "topic": topic.and_then(self::topic) });
+            (id.to_string(), meta)
+        }
+    };
+
+    let mut event = crate::event::Event::new(
+        &task_id,
+        crate::event::EventType::Amend,
+        author,
+        source,
+        "mark".to_string(),
+    );
+    event.meta = meta;
+
+    Ok(event)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

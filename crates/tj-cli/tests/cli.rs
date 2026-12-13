@@ -4244,3 +4244,170 @@ fn brief_since_shows_only_what_is_new() {
     assert!(none.contains("nothing new since"), "{none}");
     assert!(!none.contains("A new fact"), "{none}");
 }
+
+/// The `amend` entries of the journal that mark `id`, oldest first.
+fn marks_of(xdg: &std::path::Path, id: &str) -> Vec<serde_json::Value> {
+    read_events_jsonl(xdg)
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|v| v["type"] == "amend" && v["meta"]["decision"] == id)
+        .collect()
+}
+
+/// A line and a task in it.
+fn line_and_task(xdg: &std::path::Path, proj: &std::path::Path) -> (String, String) {
+    let line = tj_out(xdg, proj, &["create", "World", "--kind", "line"]);
+    let task = tj_out(xdg, proj, &["create", "Fonts", "--line", &line]);
+    (line, task)
+}
+
+#[test]
+fn mark_gives_a_decision_files_and_a_topic() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+    let decision = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Templates are en, ru, hy only",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "mark",
+            &decision,
+            "--files",
+            "templates/,./packages/fonts/",
+            "--topic",
+            " Templates ",
+        ],
+    );
+    let first = marks_of(xdg.path(), &decision);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["task_id"], task.as_str());
+    assert_eq!(
+        first[0]["meta"]["files"],
+        serde_json::json!(["templates/", "packages/fonts/"])
+    );
+    assert_eq!(first[0]["meta"]["topic"], "templates");
+
+    // Only a topic: the files stay.
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["mark", &decision, "--topic", "fonts"],
+    );
+    let second = &marks_of(xdg.path(), &decision)[1];
+    assert_eq!(
+        second["meta"]["files"],
+        serde_json::json!(["templates/", "packages/fonts/"])
+    );
+    assert_eq!(second["meta"]["topic"], "fonts");
+}
+
+#[test]
+fn mark_gives_a_task_its_topic() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["mark", &task, "--topic", "Harry"],
+    );
+
+    let amend = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "amend" && v["task_id"] == task.as_str())
+        .expect("an amend on the task");
+    assert_eq!(amend["meta"]["topic"], "harry");
+    assert!(amend["meta"].get("decision").is_none(), "{amend}");
+}
+
+#[test]
+fn mark_refuses_files_on_a_task() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(xdg.path(), proj.path(), &["mark", &task, "--files", "a.rs"]);
+    assert!(err.contains("files mark a decision, not a task"), "{err}");
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn mark_refuses_a_topic_on_a_task_in_no_line() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Loose"]);
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(xdg.path(), proj.path(), &["mark", &task, "--topic", "x"]);
+    assert!(err.contains("a topic groups the tasks of a line"), "{err}");
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn mark_names_an_unknown_id() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    line_and_task(xdg.path(), proj.path());
+    let before = journal_line_count(xdg.path());
+
+    let err = tj_fail(
+        xdg.path(),
+        proj.path(),
+        &["mark", "tj-nope", "--topic", "x"],
+    );
+    assert!(err.contains("no decision or task tj-nope here"), "{err}");
+    assert_eq!(journal_line_count(xdg.path()), before);
+}
+
+#[test]
+fn event_keeps_a_topic_on_a_decision() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+
+    let id = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "One font",
+            "--why",
+            "size",
+            "--decided-by",
+            "agent",
+            "--topic",
+            " Fonts ",
+        ],
+    );
+
+    let entry = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event_id"] == id.as_str())
+        .unwrap();
+    assert_eq!(entry["meta"]["topic"], "fonts");
+}

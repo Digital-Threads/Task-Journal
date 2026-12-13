@@ -349,8 +349,11 @@ pub struct EventAddParams {
     /// The user's own words that made the call, verbatim; only on a decision
     /// or rejection with `decided_by` user. Longer than 300 characters is cut.
     pub quote: Option<String>,
-    /// Files the entry is about, with their full paths.
+    /// Files and folders the entry is about, from the project root; a folder
+    /// ends with `/`. On a decision or rejection: what it governs.
     pub files: Option<Vec<String>>,
+    /// What a decision or rejection is about, in one or two lowercase words.
+    pub topic: Option<String>,
     /// Commits the entry is about.
     pub commits: Option<Vec<String>>,
     /// Pull requests the entry is about.
@@ -791,7 +794,7 @@ impl TaskJournalServer {
                     grew_from: p.grew_from.clone(),
                     source: None,
                     quote: p.quote.clone().filter(|q| !q.trim().is_empty()),
-                    topic: None,
+                    topic: p.topic.clone(),
                 };
                 tj_core::passport::check(event_type, &passport, false)
                     .map_err(|e| anyhow::anyhow!(e))?;
@@ -1558,6 +1561,34 @@ mod tests {
             panic!("a quote on the agent's call must be refused")
         };
         assert!(format!("{err}").contains("quote"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn event_add_keeps_a_topic_on_a_decision() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Topic task").await;
+        let params = |kind: &str| EventAddParams {
+            task_id: task.clone(),
+            event_type: kind.into(),
+            text: "One font for the templates".into(),
+            why: Some("size".into()),
+            decided_by: Some(tj_core::passport::DecidedBy::Agent),
+            topic: Some(" Templates ".into()),
+            ..Default::default()
+        };
+
+        let res = server
+            .event_add(Parameters(params("decision")))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(journal_event(&res.event_id)["meta"]["topic"], "templates");
+
+        let Err(err) = server.event_add(Parameters(params("finding"))).await else {
+            panic!("a topic on a finding must be refused")
+        };
+        assert!(format!("{err}").contains("topic"), "{err}");
     }
 
     #[tokio::test]

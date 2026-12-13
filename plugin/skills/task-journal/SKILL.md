@@ -103,7 +103,9 @@ pass `supersedes=<event_id>`.
 - `grew_from`: the request or problem it grew out of.
 - `quote`: the user's own words that made the call, verbatim, up to 300 characters.
   Only on a `decision` or `rejection` with `decided_by` `user`.
-- `files`: full paths of the files it is about.
+- `files`: files and folders it is about, from the project root; a folder ends with `/`.
+  On a `decision` or `rejection`: what it governs.
+- `topic`: what a `decision` or `rejection` is about, in one or two lowercase words.
 - `commits`: commits it is about.
 - `prs`: pull requests it is about.
 - `supersedes`: id of the earlier decision this one replaces.

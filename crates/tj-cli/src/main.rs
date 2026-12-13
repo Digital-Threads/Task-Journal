@@ -656,6 +656,20 @@ enum Commands {
         #[arg(long)]
         no_line: bool,
     },
+    /// Mark what a decision or rejection governs (its files and topic), or
+    /// give a task in a line its topic. Writes an `amend` entry; the newest
+    /// mark of a decision wins, and a part not given stays as it is.
+    Mark {
+        /// The event id of a decision or rejection, or a task id.
+        id: String,
+        /// Files and folders the decision governs, comma-separated, from the
+        /// project root; a folder ends with `/`.
+        #[arg(long, value_delimiter = ',')]
+        files: Option<Vec<String>>,
+        /// What it is about, in one or two words.
+        #[arg(long)]
+        topic: Option<String>,
+    },
     /// List tasks for the current project.
     List {
         /// Render lines with their tasks indented under them, then the tasks
@@ -718,6 +732,9 @@ enum Commands {
         /// objects; only for a decision.
         #[arg(long)]
         alternatives: Option<String>,
+        /// What a decision or rejection is about, in one or two words.
+        #[arg(long)]
+        topic: Option<String>,
         /// Pull requests the event is about, comma-separated.
         #[arg(long, value_delimiter = ',')]
         prs: Vec<String>,
@@ -1065,6 +1082,32 @@ fn real_main() -> Result<()> {
             writer.flush_durable()?;
             println!("{}", event.event_id);
         }
+        Commands::Mark { id, files, topic } => {
+            let cwd = std::env::current_dir()?;
+            let project_hash = tj_core::project_hash::from_path(&cwd)?;
+            let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
+            let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));
+
+            // Checked before writing: a replay never validates a mark.
+            if !events_path.exists() {
+                anyhow::bail!("no decision or task {id} here");
+            }
+            let conn = tj_core::db::open(&state_path)?;
+            tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+            let event = tj_core::scope::mark_event(
+                &conn,
+                &id,
+                files,
+                topic.as_deref(),
+                tj_core::event::Author::User,
+                tj_core::event::Source::Cli,
+            )?;
+
+            let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
+            writer.append(&event)?;
+            writer.flush_durable()?;
+            println!("{}", event.event_id);
+        }
         Commands::List { tree } => {
             let cwd = std::env::current_dir()?;
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
@@ -1181,6 +1224,7 @@ fn real_main() -> Result<()> {
             grew_from,
             quote,
             alternatives,
+            topic,
             prs,
             next,
             session,
@@ -1213,7 +1257,7 @@ fn real_main() -> Result<()> {
                 grew_from,
                 source: None,
                 quote: quote.filter(|q| !q.trim().is_empty()),
-                topic: None,
+                topic,
             };
             tj_core::passport::check(event_type, &passport, false)
                 .map_err(|e| anyhow::anyhow!(e))?;
