@@ -96,12 +96,25 @@ CREATE TABLE index_state (
 );
 "#;
 
+/// The version of the program that rendered a cached brief: a brief cached
+/// by another version is rendered again, so an upgrade never serves the old
+/// layout.
+const MIGRATION_002: &str = r#"
+ALTER TABLE task_pack_cache ADD COLUMN format TEXT NOT NULL DEFAULT '';
+"#;
+
 /// All schema migrations in version order. Append new entries here; never
 /// edit a published migration's `sql` — write a new one instead.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: MIGRATION_001,
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: MIGRATION_001,
+    },
+    Migration {
+        version: 2,
+        sql: MIGRATION_002,
+    },
+];
 
 fn apply_migrations(conn: &Connection) -> anyhow::Result<()> {
     conn.execute_batch(
@@ -1529,6 +1542,7 @@ mod tests {
                 "generated_at",
                 "source_event_count",
                 "truncated",
+                "format",
             ]
         );
         assert_eq!(

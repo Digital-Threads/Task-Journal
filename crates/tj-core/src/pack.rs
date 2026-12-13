@@ -35,6 +35,10 @@ pub struct PackMetadata {
     pub truncated: bool,
 }
 
+/// What a cached brief was rendered by: a brief cached by another version of
+/// the program is rendered again.
+const PACK_FORMAT: &str = env!("CARGO_PKG_VERSION");
+
 /// Size limit of a brief, in characters.
 pub const BRIEF_BUDGET: usize = 12_000;
 /// Size limit of a full pack, in bytes.
@@ -679,8 +683,8 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
     let cached: Option<(String, i64, bool)> = conn
         .query_row(
             "SELECT text, source_event_count, truncated FROM task_pack_cache
-             WHERE task_id=?1 AND mode=?2",
-            rusqlite::params![task_id, mode.name()],
+             WHERE task_id=?1 AND mode=?2 AND format=?3",
+            rusqlite::params![task_id, mode.name(), PACK_FORMAT],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .ok();
@@ -703,15 +707,16 @@ pub fn assemble(conn: &Connection, task_id: &str, mode: PackMode) -> anyhow::Res
                 |r| r.get::<_, i64>(0).map(|n| n as usize),
             )?;
             conn.execute(
-                "INSERT OR REPLACE INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count, truncated)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT OR REPLACE INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count, truncated, format)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     task_id,
                     mode.name(),
                     text,
                     generated_at,
                     event_count as i64,
-                    truncated
+                    truncated,
+                    PACK_FORMAT
                 ],
             )?;
             (text, event_count, truncated)
@@ -1125,6 +1130,25 @@ mod tests {
         assert!(pack.text.contains("\n## More\n"));
         assert!(pack.text.chars().count() <= BRIEF_BUDGET);
         assert!(pack.metadata.truncated);
+    }
+
+    #[test]
+    fn a_brief_cached_by_another_version_is_rendered_again() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let first = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+
+        // An older version left its own rendering in the cache.
+        conn.execute(
+            "UPDATE task_pack_cache SET text = 'stale', format = '0.0.1' WHERE task_id = 'tj-t'",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(
+            assemble(&conn, "tj-t", PackMode::Brief).unwrap().text,
+            first.text
+        );
     }
 
     #[test]
