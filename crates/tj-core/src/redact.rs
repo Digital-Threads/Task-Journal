@@ -17,7 +17,7 @@ enum Rule {
     /// Groups 1 and 2 stay around the secret between them.
     Around(Regex),
     /// Group 1 names a secret and is kept; its value (group 2 in double
-    /// quotes, 3 in single quotes, 4 bare) is masked when it looks like one.
+    /// quotes, 3 in single quotes, 4 bare) is masked unless it is plain.
     Named(Regex),
 }
 
@@ -55,19 +55,49 @@ static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
     ]
 });
 
-/// Whether a value after a secret's name is one: at least 8 characters, and
-/// not a plain word, identifier, dotted path, number, URL or file path, which
-/// code names a secret with far more often than it holds one.
-fn looks_secret(value: &str) -> bool {
-    let plain = value
-        .chars()
-        .all(|c| c.is_alphabetic() || matches!(c, '_' | '.' | '-' | '$'))
-        || value.chars().all(|c| c.is_ascii_digit())
-        || ["http://", "https://", "/", "~/", "./"]
-            .iter()
-            .any(|p| value.starts_with(p));
+/// Words code puts after a secret's name in place of a value.
+const KEYWORDS: &str = "undefined null nil none true false yes no on off required optional option \
+    string str number int integer bool boolean unknown any";
 
-    value.chars().count() >= 8 && !plain
+/// Where a secret is kept rather than the secret: a dotted name
+/// (`process.env.SESSION_SECRET`) or a name with a secret's word in it
+/// (`SESSION_SECRET`, `accessToken`), with no digits.
+static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(?:[a-z_]+(?:\.[a-z_]+)+|[a-z_]*(?:password|passwd|passphrase|secret|token|api_?key|private_?key|access_?key)[a-z_]*)$",
+    )
+    .expect("reference pattern")
+});
+
+/// Whether a value after a secret's name is plain, and stays. A secret written
+/// once stays in the append-only journal, so a value is masked unless it is
+/// clearly none: a keyword or a lowercase word of up to 16 letters (an enum
+/// value, prose), a reference, a number of up to 4 digits (a flag, a limit)
+/// or a longer one after a name that counts, or a path or URL after a name
+/// that holds one.
+fn is_plain(name: &str, value: &str) -> bool {
+    let name = name.to_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| name.contains(w));
+
+    let lower = value.to_lowercase();
+    let word = KEYWORDS.split_whitespace().any(|k| k == lower)
+        || (value.chars().count() <= 16
+            && value
+                .chars()
+                .all(|c| c.is_alphabetic() && !c.is_uppercase()));
+    let reference = value.starts_with('$') || REFERENCE.is_match(value);
+    let number = value.chars().all(|c| c.is_ascii_digit())
+        && (value.len() <= 4
+            || says(&[
+                "tokens", "max", "min", "limit", "count", "size", "len", "ttl", "timeout", "expir",
+            ]));
+    let place = says(&["file", "path", "dir", "url", "uri", "endpoint", "host"])
+        && (["/", "~/", "./", "../"]
+            .iter()
+            .any(|p| value.starts_with(p))
+            || value.contains("://"));
+
+    word || reference || number || place
 }
 
 /// `s` with every secret it holds replaced by [`MASK`].
@@ -84,10 +114,11 @@ pub fn text(s: &str) -> Cow<'_, str> {
                     (_, _, Some(v)) => ("", v.as_str()),
                     _ => return caps[0].to_string(),
                 };
-                if looks_secret(value) {
-                    format!("{}{quote}{MASK}{quote}", &caps[1])
+                if is_plain(&caps[1], value) {
+                    // A URL kept for its name may still hold a secret.
+                    format!("{}{quote}{}{quote}", &caps[1], text(value))
                 } else {
-                    caps[0].to_string()
+                    format!("{}{quote}{MASK}{quote}", &caps[1])
                 }
             }),
         };
@@ -152,9 +183,11 @@ fn tilde(s: &str, home: &str) -> String {
     let mut rest = s;
 
     while let Some(at) = rest.find(home) {
-        let before = rest[..at].chars().last().or_else(|| out.chars().last());
+        out.push_str(&rest[..at]);
         let after = &rest[at + home.len()..];
-        let starts = before.is_none_or(|c| !(name(c) || c == '/' || c == '\\'));
+        // Slashes alone before it (`file:///home/me`) are no folder above it.
+        let before = out.trim_end_matches('/').chars().last();
+        let starts = before.is_none_or(|c| !(name(c) || c == '\\'));
         // A dot ends the path when no name goes on after it (a sentence's end).
         let mut next = after.chars();
         let ends = match next.next() {
@@ -162,7 +195,6 @@ fn tilde(s: &str, home: &str) -> String {
             c => !c.is_some_and(name),
         };
 
-        out.push_str(&rest[..at]);
         out.push_str(if starts && ends { "~" } else { home });
         rest = after;
     }
@@ -265,6 +297,21 @@ mod tests {
             ),
             ("DB_PASSWORD=ab:cd3fgh9", format!("DB_PASSWORD={MASK}")),
             ("token: 'p4ss-w0rd-99'", format!("token: '{MASK}'")),
+            // Digits, letters alone or a leading `/` are a secret too.
+            ("password=12345678", format!("password={MASK}")),
+            ("password: hunter2", format!("password: {MASK}")),
+            ("password: CorrectHorse", format!("password: {MASK}")),
+            (
+                "passphrase=correcthorsebatterystaple",
+                format!("passphrase={MASK}"),
+            ),
+            ("secret: /9j/4AAQSkZJRgABAQ", format!("secret: {MASK}")),
+            ("token: MySecret2024", format!("token: {MASK}")),
+            // A URL kept for its name still loses the secret in it.
+            (
+                "token_url=https://auth.example.com/cb?token=abc123def456",
+                format!("token_url=https://auth.example.com/cb?token={MASK}"),
+            ),
         ];
         for (input, masked) in cases {
             assert_eq!(text(input), masked, "{input}");
@@ -285,6 +332,11 @@ mod tests {
             "accessToken: Optional<String>",
             "secret: process.env.SESSION_SECRET",
             "max_tokens: 100000000",
+            "password_min_length: 12",
+            "SECRET_FILE=/run/secrets/db",
+            "TOKEN_PER_IP_PER_HOUR=1000 and TOKEN_PILOT_BYPASS=1",
+            "hasToken: True",
+            "token: $GITHUB_TOKEN",
             "Basic understanding of the flow",
         ];
         for s in code {
@@ -346,9 +398,9 @@ mod tests {
 
     #[test]
     fn a_home_dir_is_replaced_only_where_a_path_starts() {
-        let mut e = sample("/srv/backup/home/user/x and \"/home/user/y\"");
+        let mut e = sample("/srv/backup/home/user/x and \"/home/user/y\" and file:///home/user/z");
         for_export(&mut e, Some("/home/user/"));
-        assert_eq!(e.text, "/srv/backup/home/user/x and \"~/y\"");
+        assert_eq!(e.text, "/srv/backup/home/user/x and \"~/y\" and file://~/z");
 
         let mut root = sample("/etc/hosts and /");
         for_export(&mut root, Some("/"));
