@@ -135,8 +135,8 @@ the task's brief in the prompt's context. It does the same after the capture mov
 the session to another task, and after a compaction. A session that comes back to a
 task whose brief it read gets only the entries written since; after a compaction or
 on resume it gets the whole brief again. The brief says on which day the latest
-checkpoint was recorded. It is not in the system prompt, so the prompt cache stays
-intact.
+checkpoint was recorded and how many entries came after it. It is not in the system
+prompt, so the prompt cache stays intact.
 
 **Band.** The band above the prompt shows the session's task and its line.
 
@@ -156,8 +156,10 @@ place in the conversation it came from. An entry is written to be read without t
 conversation.
 
 **Secrets stay out.** Before an entry is written, keys and tokens of known formats,
-private keys, the password in a URL and the value after names such as `password=`
-become `[redacted]`. The journal is append-only, so this happens before the write.
+private keys, the password in a URL, a Bearer or Basic authorization and the value
+after names such as `password=` or `SECRET_KEY=` become `[redacted]`. A value after a
+name is masked only when it looks like a secret (8 characters or more, not a plain
+word, number or path), so code that names a token stays readable. The journal is append-only, so this happens before the write.
 `export` masks entries written before this rule too, and writes your home folder as
 `~`.
 

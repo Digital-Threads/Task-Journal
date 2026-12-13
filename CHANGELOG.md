@@ -54,7 +54,8 @@ classifier and everything that only served them are gone.
   reason, and the captures that failed and why (`--all-projects`, `--json`). Every
   run of `capture` is noted in `v2/captures/<hash>.jsonl`; the mod notes a capture
   that failed before the write with `capture --failed`, and logs each dropped
-  entry. A reply with no capture JSON is noted with its first 200 characters.
+  entry. A reply with no capture JSON is noted with its start: up to 200
+  characters, cut at a space.
 - **The tail of a session.** When a session ends or `/clear` runs before the last
   capture, the mod keeps the tail and captures it later: at once after `/clear`, at
   the next start in the same project after a session end. A tail older than 7
@@ -72,7 +73,8 @@ classifier and everything that only served them are gone.
   and after a compaction. It stays out of the system prompt, so the prompt cache is
   not broken. A session that comes back to a task whose brief it read gets only
   the entries written since (`brief --since`), or one line when there are none;
-  after a compaction or on resume it gets the whole brief again. A brief cached by
+  after a compaction or on resume it gets the whole brief again, and so it does
+  from a program too old for `--since`. A brief cached by
   another version of the program, or on another day, is rendered again.
 - **A passport on decisions.** A `decision` or a `rejection` carries what was
   decided, why (`why`), who decided (`decided_by`: `user`, `agent` or `together`),
@@ -84,19 +86,24 @@ classifier and everything that only served them are gone.
   these fields; `task-journal event` takes the same ones except `files` and
   `commits`.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
-  The brief says on which day the latest one was recorded and how many days ago.
+  The brief says on which day the latest one was recorded, how many days ago, and
+  how many entries the task got after it.
 - **`task-journal why <file, commit or PR>`** lists the decisions and rejections
   about it, newest first, each with its why: the ones that have it in their refs
   (a path given relative or in full, a commit by 7 digits or more, a PR by number
-  or URL) or name it in their text. The agent gets the same from `task_search`
-  with `about`.
+  or URL) or name it in their text (a PR as `#71` or `PR 71`, a commit by its
+  hash, a file by its name or path as a whole word). The agent gets the same from
+  `task_search` with `about`.
 - **`task-journal decisions`** lists decisions and rejections, newest first;
   `--by agent` shows the calls the agent made without the user, to review them.
   `--since` takes a day or a time, `--all-projects` reads every project.
 - **Secrets stay out of the journal.** Before an entry is written, keys and
   tokens of known formats (AWS, GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe,
-  Google, npm, JWT), private keys, the password in `scheme://user:password@` and
-  the value after names such as `password=` or `api_key:` become `[redacted]`.
+  Google, npm, JWT), private keys, the password in `scheme://user:password@`, a
+  Bearer or Basic authorization, and the value after names such as `password=`,
+  `api_key:`, `SECRET_KEY=` or `--token` become `[redacted]`. A value after a name
+  is masked when it looks like a secret: 8 characters or more, and not a plain
+  word, a number or a path, so code that names a token stays as it is.
   `export` in `md`, `json` and `html` masks entries written before this, and
   writes the home folder as `~`; `export --format sqlite` stays a full copy.
 - **A band above the prompt** shows the session's task and its line.
