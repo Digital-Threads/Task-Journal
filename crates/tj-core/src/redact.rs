@@ -69,18 +69,45 @@ static VARIABLE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("variable pattern")
 });
 
-/// A name in code's own shapes: `SESSION_SECRET`, `secret_key`,
-/// `accessToken`. `MyPassword` is none of them.
+/// A name in code's own shapes, with no digits: `SESSION_SECRET`,
+/// `secret_key`, `accessToken`. `MyPassword` is none of them.
 static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[a-z]+(?:_[a-z]+)+|[a-z]+(?:[A-Z][a-z]+)+)$")
+    Regex::new(r"^(?:[A-Z]+(?:_[A-Z]+)+|[a-z]+(?:_[a-z]+)+|[a-z]+(?:[A-Z][a-z]+)+)$")
         .expect("identifier pattern")
 });
 
-/// A secret's word inside a name.
-static SECRET_WORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)password|passwd|passphrase|secret|token|api_?key|private_?key|access_?key")
-        .expect("secret word pattern")
-});
+/// Whether a part of a name, split at `_` and where a lowercase letter meets
+/// an uppercase one, is a secret's word: `SESSION_SECRET`, `accessToken`,
+/// not `SESSION_TOKENIZER`.
+fn names_a_secret(name: &str) -> bool {
+    const WORDS: [&str; 9] = [
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "secrets",
+        "token",
+        "tokens",
+        "key",
+        "apikey",
+    ];
+    let mut parts = vec![String::new()];
+    let mut prev = '_';
+    for c in name.chars() {
+        if c == '_' || (prev.is_lowercase() && c.is_uppercase()) {
+            parts.push(String::new());
+        }
+        if c != '_' {
+            parts
+                .last_mut()
+                .expect("a part")
+                .push(c.to_ascii_lowercase());
+        }
+        prev = c;
+    }
+
+    parts.iter().any(|p| WORDS.contains(&p.as_str()))
+}
 
 /// Whether a value after a secret's name is plain, and stays. A secret written
 /// once stays in the append-only journal, so a value is masked unless it is
@@ -99,7 +126,7 @@ fn is_plain(name: &str, value: &str, inner: bool) -> bool {
                 .chars()
                 .all(|c| c.is_alphabetic() && !c.is_uppercase()));
     let reference =
-        VARIABLE.is_match(value) || (IDENTIFIER.is_match(value) && SECRET_WORD.is_match(value));
+        VARIABLE.is_match(value) || (IDENTIFIER.is_match(value) && names_a_secret(value));
     let number = value.chars().all(|c| c.is_ascii_digit())
         && (value.len() <= 4
             || says(&[
@@ -334,6 +361,8 @@ mod tests {
             ("password=$ecretP4ss", format!("password={MASK}")),
             ("password: MyPassword", format!("password: {MASK}")),
             ("secret=Hello.World", format!("secret={MASK}")),
+            ("secret: TOKEN_8F3K2_9X7Q", format!("secret: {MASK}")),
+            ("token: SUPER_TOKENIZED_PASS", format!("token: {MASK}")),
             // A URL kept for its name still loses the secret in it.
             (
                 "token_url=https://auth.example.com/cb?token=abc123def456",
