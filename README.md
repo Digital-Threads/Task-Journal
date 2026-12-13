@@ -132,8 +132,11 @@ transcript shows that line only for a mod loaded from a folder.
 your prompt, and recency. A small model (`haiku`, 3 seconds at most) picks the one this
 work is, or none. If there is none, the first capture opens a task. The mod then puts
 the task's brief in the prompt's context. It does the same after the capture moves
-the session to another task, and after a compaction. The brief is not in the system
-prompt, so the prompt cache stays intact.
+the session to another task, and after a compaction. A session that comes back to a
+task whose brief it read gets only the entries written since; after a compaction or
+on resume it gets the whole brief again. The brief says on which day the latest
+checkpoint was recorded. It is not in the system prompt, so the prompt cache stays
+intact.
 
 **Band.** The band above the prompt shows the session's task and its line.
 
@@ -147,13 +150,21 @@ itself.
 **Passport.** A decision or a rejection carries its passport: what was decided
 (`text`), why (`why`), who decided (`decided_by`: `user`, `agent` or `together`).
 It can also carry the options weighed (`alternatives`), what it grew out of
-(`grew_from`), and the files, commits and pull requests it touches. A capture also
-stores the place in the conversation it came from. An entry is written to be read
-without the conversation.
+(`grew_from`), and the files, commits and pull requests it touches. On a call you made
+it can keep your own words (`quote`, up to 300 characters). A capture also stores the
+place in the conversation it came from. An entry is written to be read without the
+conversation.
+
+**Secrets stay out.** Before an entry is written, keys and tokens of known formats,
+private keys, the password in a URL and the value after names such as `password=`
+become `[redacted]`. The journal is append-only, so this happens before the write.
+`export` masks entries written before this rule too, and writes your home folder as
+`~`.
 
 **The agent reads, and writes on request.** The agent is told not to write while it
 works. When you ask why something is the way it is, it reads the journal
-(`task_pack`, `task_search`). It writes only if you ask it to.
+(`task_pack`, `task_search`; `task_search` with `about` lists the decisions about a
+file, commit or PR). It writes only if you ask it to.
 
 **Worktrees.** A linked git worktree uses the journal of its main checkout, so one
 task is not split in two.
@@ -172,16 +183,16 @@ The server `task-journal-mcp` has six tools.
 
 | Tool | What it does | Parameters |
 |------|--------------|------------|
-| `task_search` | Find tasks. An empty query lists the project's tasks, newest first. | `query`, `status` (`open`, `closed`, `any`), `project`, `event_type`, `archive` |
+| `task_search` | Find tasks. An empty query lists the project's tasks, newest first. With `about`, the decisions and rejections about a file, commit or PR instead. | `query`, `status` (`open`, `closed`, `any`), `project`, `event_type`, `archive`, `about` |
 | `task_pack` | The brief of a task or a line. Also reads a task id from before 1.0. | `task_id`, `mode` (`brief` or `full`) |
 | `task_create` | Open a task, or a line with `kind: "line"`. | `title`, `goal`, `initial_context`, `line`, `kind`, `session_id` |
-| `event_add` | Add an entry to a task or a line. | `task_id`, `event_type`, `text`, `why`, `decided_by`, `alternatives`, `grew_from`, `files`, `commits`, `prs`, `supersedes`, `corrects`, `next`, `session_id` |
+| `event_add` | Add an entry to a task or a line. | `task_id`, `event_type`, `text`, `why`, `decided_by`, `alternatives`, `grew_from`, `quote`, `files`, `commits`, `prs`, `supersedes`, `corrects`, `next`, `session_id` |
 | `task_close` | Close a task. | `task_id`, `reason`, `outcome`, `outcome_tag` (`done`, `abandoned`, `superseded`), `session_id` |
 | `task_move` | Move a task into an open line, or out of its line. | `task_id`, and `line` or `no_line` |
 
 `task_pack` brief mode is at most 12,000 characters; full mode is at most 32 KiB.
 `task_search` with `archive=true` searches the journal from before 1.0; it takes
-no `status` or `event_type`.
+no `status` or `event_type`. Neither does `about`, which reads the new journal only.
 
 The server the plugin starts, on Claude Code 2.1.346 and newer, gives read-only
 instructions: read when asked, write only on request. A server added by hand, and
@@ -216,13 +227,15 @@ Run `task-journal --help`, or `task-journal <command> --help`.
 | `create` | Open a task (`--goal`, `--line`, `--kind task\|line`) |
 | `move` | Move a task into a line, or out of it (`--line`, `--no-line`) |
 | `list` | List the project's tasks (`--tree` shows lines with their tasks) |
-| `brief` | Print the brief of a task (`--mode brief\|full`); `pack` is the old name |
-| `event` | Add an entry (`--type`, `--text`, `--why`, `--decided-by`, `--alternatives`, ...) |
+| `brief` | Print the brief of a task (`--mode brief\|full`, or `--since <time>` for only what is new); `pack` is the old name |
+| `event` | Add an entry (`--type`, `--text`, `--why`, `--decided-by`, `--quote`, `--alternatives`, ...) |
 | `event-correct` | Add a correction to an earlier entry |
 | `close`, `reopen` | Close a task with an outcome, or reopen it |
 | `search` | Full-text search (`--type`, `--all-projects`, `--archive`) |
+| `why` | The decisions and rejections about a file, commit or PR, newest first, with their why |
+| `decisions` | Decisions and rejections, newest first (`--by agent\|user\|together`, `--since`, `--all-projects`) |
 | `events list` | Show the latest events |
-| `export` | Export tasks as Markdown or JSON |
+| `export` | Export tasks as Markdown, JSON or HTML, secrets masked and the home folder as `~` (`--format sqlite` is a full copy) |
 | `rebuild-state` | Rebuild the SQLite state from the log |
 | `captures` | The latest captures: when, what they wrote, what they dropped and why, and the failed ones (`--all-projects`, `--json`) |
 | `doctor` | Check the install (`--fix` removes hooks that versions before 1.0 left behind) |

@@ -207,7 +207,7 @@ log on the next read. To wipe the whole journal, delete the data directory.
 | The plugin is listed but the tools are missing | Restart Claude Code completely. |
 | The plugin does not install or is off | Check `claude --version`: the 1.0 plugin needs 2.1.346 or newer. Update Claude Code, or use `claude mcp add task-journal -- task-journal-mcp`. |
 | The journal does not fill by itself | The mod needs Claude Code 2.1.346+ (`claude --version`), the plugin, `userConfig.capture` on, and `task-journal` 1.0+ on PATH. |
-| A decision you expected is missing | `task-journal captures` shows each capture: what it wrote, each dropped entry with its reason, and the ones that failed. |
+| A decision you expected is missing | `task-journal captures` shows each capture: what it wrote, each dropped entry with its reason, and the ones that failed; a reply with no capture JSON is shown by its first 200 characters. `task-journal why <file>` shows what the journal holds about a file. |
 | "the installed `task-journal` CLI is older than this plugin" | `cargo install task-journal-cli task-journal-mcp --force`. |
 | Codex says an MCP call "requires approval" | Add `default_tools_approval_mode = "approve"` to the server's block in `~/.codex/config.toml`. |
 | A pack says "task not found" | The id is wrong or from another project; `task-journal search ""` lists this project's tasks. |

@@ -46,14 +46,15 @@ classifier and everything that only served them are gone.
   compaction. The answer goes through the new `task-journal capture`, which drops
   entries without a passport and ones already recorded. A session can move between
   tasks, and each entry goes to its own task; new tasks of one capture that name
-  the same new line share it. The mod shows no message about a write. The switch
-  is `userConfig.capture`, on by default.
+  the same new line share it. Every task the capture writes entries to gets a
+  checkpoint too. The mod shows no message about a write. The switch is
+  `userConfig.capture`, on by default.
 - **`task-journal captures`** lists the latest captures of the project: when, which
   session, how many entries went to which tasks, each dropped entry with its
   reason, and the captures that failed and why (`--all-projects`, `--json`). Every
   run of `capture` is noted in `v2/captures/<hash>.jsonl`; the mod notes a capture
   that failed before the write with `capture --failed`, and logs each dropped
-  entry.
+  entry. A reply with no capture JSON is noted with its first 200 characters.
 - **The tail of a session.** When a session ends or `/clear` runs before the last
   capture, the mod keeps the tail and captures it later: at once after `/clear`, at
   the next start in the same project after a session end. A tail older than 7
@@ -69,16 +70,35 @@ classifier and everything that only served them are gone.
   12,000 characters; `full` is at most 32 KiB. The mod puts it in the prompt's
   context on the first prompt, after a capture moves the session to another task,
   and after a compaction. It stays out of the system prompt, so the prompt cache is
-  not broken. A brief cached by another version of the program is rendered
-  again.
+  not broken. A session that comes back to a task whose brief it read gets only
+  the entries written since (`brief --since`), or one line when there are none;
+  after a compaction or on resume it gets the whole brief again. A brief cached by
+  another version of the program, or on another day, is rendered again.
 - **A passport on decisions.** A `decision` or a `rejection` carries what was
   decided, why (`why`), who decided (`decided_by`: `user`, `agent` or `together`),
   and when. It can carry the options weighed (`alternatives`), what it grew out of
   (`grew_from`), files, commits, pull requests (`prs`) and the decision it replaces
-  (`supersedes`), which it retires as a `supersede` entry does. A capture also
-  stores the place in the conversation. `event_add` takes all of these fields;
-  `task-journal event` takes the same ones except `files` and `commits`.
+  (`supersedes`), which it retires as a `supersede` entry does. On a call the user
+  made it can keep the user's own words (`quote`, cut at 300 characters). A
+  capture also stores the place in the conversation. `event_add` takes all of
+  these fields; `task-journal event` takes the same ones except `files` and
+  `commits`.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
+  The brief says on which day the latest one was recorded and how many days ago.
+- **`task-journal why <file, commit or PR>`** lists the decisions and rejections
+  about it, newest first, each with its why: the ones that have it in their refs
+  (a path given relative or in full, a commit by 7 digits or more, a PR by number
+  or URL) or name it in their text. The agent gets the same from `task_search`
+  with `about`.
+- **`task-journal decisions`** lists decisions and rejections, newest first;
+  `--by agent` shows the calls the agent made without the user, to review them.
+  `--since` takes a day or a time, `--all-projects` reads every project.
+- **Secrets stay out of the journal.** Before an entry is written, keys and
+  tokens of known formats (AWS, GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe,
+  Google, npm, JWT), private keys, the password in `scheme://user:password@` and
+  the value after names such as `password=` or `api_key:` become `[redacted]`.
+  `export` in `md`, `json` and `html` masks entries written before this, and
+  writes the home folder as `~`; `export --format sqlite` stays a full copy.
 - **A band above the prompt** shows the session's task and its line.
 - **`task-journal archive`** packs the pre-1.0 journal and checks the archive;
   `--delete` removes the old files only after the check passed.
@@ -103,9 +123,10 @@ classifier and everything that only served them are gone.
   open a task, record as you go, close with an outcome.
 - **Six MCP tools:** `task_search`, `task_pack`, `task_create`, `event_add`,
   `task_close`, and the new `task_move`, which puts a task in a line or takes it
-  out. `task_search` gets `archive` and loses `module`;
+  out. `task_search` gets `archive` and `about` and loses `module`;
   `task_create` gets `kind`, loses `modules`, and `parent` is now `line`; `event_add` gets the
-  passport fields, `files` and `commits`; `task_close` loses `module_notes`.
+  passport fields (`quote` among them), `files` and `commits`; `task_close` loses
+  `module_notes`.
 - **A parent can only be a line,** and a line has no parent.
 - **`state` and `event` lose options.** `state` has no `archive` or `modules`;
   `event` has no `--suggested` or `--origin`.
@@ -145,6 +166,10 @@ classifier and everything that only served them are gone.
   `--no-default-features`.
 
 ### Fixed
+- **The MCP server exits when Claude Code stops it,** even while the client keeps
+  its input open; it used to stay behind.
+- **`task-journal candidates` run in a terminal answers at once** instead of
+  waiting for input that never comes.
 - **Auto mode no longer refuses the journal's writes.** The mod used to add
   `session_id` to a journal call after auto mode had checked it, and auto mode
   refuses a call a hook changed. The mod now leaves every call as the agent wrote
