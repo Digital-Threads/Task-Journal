@@ -568,7 +568,7 @@ impl TaskJournalServer {
                 };
                 let (project_hash, events_path, state_path) = resolve_project_paths(&dir)?;
                 if let Some(what) = p.about.as_deref() {
-                    if p.status.is_some() || p.event_type.is_some() || p.archive.is_some() {
+                    if p.status.is_some() || p.event_type.is_some() || p.archive == Some(true) {
                         anyhow::bail!(
                             "`status`, `event_type` and `archive` do not apply to `about`"
                         );
@@ -668,7 +668,13 @@ impl TaskJournalServer {
             })
             .await?;
 
-            let results = tasks.iter().map(|t| t.task_id.clone()).collect();
+            // `about` gives one hit per decision; `results` names each task once.
+            let mut results: Vec<String> = Vec::new();
+            for t in &tasks {
+                if !results.contains(&t.task_id) {
+                    results.push(t.task_id.clone());
+                }
+            }
             Ok(Json(TaskSearchResult {
                 query,
                 results,
@@ -2315,6 +2321,7 @@ mod tests {
         };
         for (text, prs) in [
             ("Send the brief once", vec!["71".into()]),
+            ("Keep the brief short", vec!["#71".into()]),
             ("Unrelated", vec![]),
         ] {
             server
@@ -2326,13 +2333,24 @@ mod tests {
         let res = server
             .task_search(Parameters(TaskSearchParams {
                 about: Some("#71".into()),
+                archive: Some(false),
                 ..Default::default()
             }))
             .await
             .unwrap()
             .0;
-        assert_eq!(res.results, std::slice::from_ref(&task));
-        let hit = &res.tasks[0];
+        assert_eq!(res.tasks.len(), 2, "one hit per decision");
+        assert_eq!(res.results, std::slice::from_ref(&task), "each task once");
+        // Two writes in one millisecond have no set order: find the hit.
+        let hit = res
+            .tasks
+            .iter()
+            .find(|t| {
+                t.text
+                    .as_deref()
+                    .is_some_and(|x| x.contains("Send the brief once"))
+            })
+            .unwrap();
         assert_eq!(hit.title, "About task");
         assert_eq!(hit.kind.as_deref(), Some("decision"));
         let text = hit.text.as_deref().unwrap();

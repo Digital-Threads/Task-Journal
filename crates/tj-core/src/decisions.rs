@@ -6,8 +6,10 @@
 
 use crate::event::Refs;
 use crate::passport::{self, DecidedBy, Passport};
+use regex::Regex;
 use rusqlite::Connection;
 use serde::Deserialize;
+use std::sync::LazyLock;
 
 /// One decision as it is read back.
 #[derive(Debug, Clone)]
@@ -112,25 +114,32 @@ pub fn made(
     Ok(all(conn)?
         .into_iter()
         .filter(|f| by.is_none() || f.passport.decided_by == by)
-        .filter(|f| since.is_none_or(|s| f.timestamp.as_str() >= s))
+        .filter(|f| since.is_none_or(|s| at_or_after(&f.timestamp, s)))
         .take(limit)
         .collect())
 }
 
-/// Whether an entry with `refs` and `text` is about `what`. A ref matches
-/// when the two are equal, when one ends with `/` and the other (a path
-/// given relative or in full; a PR given by number or by its URL), or when
-/// both are hex hashes of at least 7 digits and one starts with the other.
-/// A leading `#` is ignored. The text matches when it holds `what` and
-/// `what` has at least 4 characters.
+/// Whether time `at` is not before `since`. Both are RFC 3339; compared as
+/// times, so an offset or missing milliseconds do not change the answer. A
+/// time that does not parse is compared as text.
+fn at_or_after(at: &str, since: &str) -> bool {
+    let parse = chrono::DateTime::parse_from_rfc3339;
+    match (parse(at), parse(since)) {
+        (Ok(at), Ok(since)) => at >= since,
+        _ => at >= since,
+    }
+}
+
+/// Whether an entry with `refs` and `text` is about `what`, a file path, a
+/// commit or a PR; a leading `#` is ignored.
+///
+/// A ref matches when the two are equal, when one ends with `/` and the
+/// other (a path given relative or in full; a PR given by number or by its
+/// URL), or when both are hex hashes of at least 7 digits and one starts
+/// with the other. The text matches by kind: a hash by a hex word either
+/// starts; a number as a PR (`#71`, `/pull/71`, `PR 71`); anything else as a
+/// whole path or name, a full path also by its tail of two or more parts.
 pub fn refers(refs: &Refs, text: &str, what: &str) -> bool {
-    let norm = |s: &str| {
-        s.trim()
-            .trim_start_matches('#')
-            .trim_end_matches('/')
-            .to_string()
-    };
-    let is_hash = |s: &str| s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit());
     let wanted = norm(what);
     if wanted.is_empty() {
         return false;
@@ -146,13 +155,67 @@ pub fn refers(refs: &Refs, text: &str, what: &str) -> bool {
             r == wanted
                 || r.ends_with(&format!("/{wanted}"))
                 || wanted.ends_with(&format!("/{r}"))
-                || (is_hash(&r)
-                    && is_hash(&wanted)
-                    && (r.starts_with(&wanted) || wanted.starts_with(&r)))
+                || (is_hash(&r) && is_hash(&wanted) && prefixes(&r, &wanted))
         });
-    let by_text = what.trim().chars().count() >= 4 && text.contains(what.trim());
 
-    by_ref || by_text
+    by_ref || in_text(text, &wanted)
+}
+
+fn norm(s: &str) -> String {
+    s.trim()
+        .trim_start_matches('#')
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn is_hash(s: &str) -> bool {
+    s.len() >= 7 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// One starts with the other, case aside.
+fn prefixes(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+fn in_text(text: &str, wanted: &str) -> bool {
+    static HEX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b[0-9a-fA-F]{7,40}\b").expect("hex pattern"));
+
+    if is_hash(wanted) && HEX.find_iter(text).any(|m| prefixes(m.as_str(), wanted)) {
+        return true;
+    }
+    if wanted.chars().all(|c| c.is_ascii_digit()) {
+        let pr = format!(r"(?i)(?:#|/pulls?/|\bPR\s*#?){wanted}\b");
+        return Regex::new(&pr).is_ok_and(|re| re.is_match(text));
+    }
+
+    // A full path is also named by its tail: `crates/x/main.rs` for
+    // `/home/u/app/crates/x/main.rs`.
+    let mut names = vec![wanted];
+    let parts = wanted.match_indices('/').map(|(i, _)| i);
+    names.extend(
+        parts
+            .map(|i| &wanted[i + 1..])
+            .filter(|tail| tail.contains('/')),
+    );
+
+    names.iter().any(|name| as_whole(text, name))
+}
+
+/// Whether `name` stands in `text` as a whole path or name: nothing that
+/// could go on a name before it (a `/` may: it is a longer path's tail),
+/// and nothing that could go on its last part after it.
+fn as_whole(text: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+
+    text.match_indices(name).any(|(at, _)| {
+        let before = text[..at].chars().last();
+        let after = text[at + name.len()..].chars().next();
+
+        !before.is_some_and(|c| word(c) || matches!(c, '.' | '-'))
+            && !after.is_some_and(|c| word(c) || c == '-')
+    })
 }
 
 /// A decision as the CLI prints it and `task_search about=` returns it:
@@ -266,16 +329,34 @@ mod tests {
     }
 
     #[test]
-    fn about_matches_text_of_four_chars_or_more() {
+    fn about_finds_a_pr_a_hash_and_a_path_named_in_the_text() {
         let none = Refs::default();
-        let text = "the brief in register.tsx is sent once (PR #71)";
+        let says = |text: &str, what: &str| refers(&none, text, what);
 
-        assert!(refers(&none, text, "register.tsx"));
-        assert!(refers(&none, text, "#71)"));
-        assert!(
-            !refers(&none, text, "#71"),
-            "three characters match refs only"
-        );
+        // A PR by number, with or without `#`, and not a longer number.
+        assert!(says("fixed in PR #71.", "71"));
+        assert!(says("fixed in PR #71.", "#71"));
+        assert!(says("see https://github.com/o/r/pull/71", "#71"));
+        assert!(!says("see #715 and #4716", "71"));
+        assert!(!says("see #47160", "#4716"));
+        // A hash by its prefix, either way round.
+        assert!(says(
+            "landed as 6223417.",
+            "6223417a9c1b2d3e4f5a6b7c8d9e0f1a2b3c4d5e"
+        ));
+        assert!(says("landed as 6223417a9c1b.", "6223417"));
+        assert!(!says("landed as 6223418.", "6223417"));
+        // A path or a file name as a whole, and a full path by its tail.
+        assert!(says(
+            "the brief in plugin/hooks/register.tsx:684",
+            "register.tsx"
+        ));
+        assert!(says(
+            "see crates/tj-cli/src/main.rs",
+            "/home/u/www/app/crates/tj-cli/src/main.rs"
+        ));
+        assert!(!says("see crates/tj-cli/src/domain.rs", "main.rs"));
+        assert!(!says("see main.rsx", "main.rs"));
     }
 
     #[test]
@@ -319,6 +400,15 @@ mod tests {
         );
         assert_eq!(
             texts(made(&conn, None, Some("2026-12-05T00:00:00.000Z"), 10).unwrap()),
+            ["Agent late", "User late"]
+        );
+        // The same moment with an offset, and without milliseconds.
+        assert_eq!(
+            texts(made(&conn, None, Some("2026-12-05T14:00:00+04:00"), 10).unwrap()),
+            ["Agent late", "User late"]
+        );
+        assert_eq!(
+            texts(made(&conn, None, Some("2026-12-05T10:00:00Z"), 10).unwrap()),
             ["Agent late", "User late"]
         );
     }
