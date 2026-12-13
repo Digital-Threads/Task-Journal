@@ -106,7 +106,8 @@ is not asked to write while it works. The mod never shows a message about a writ
 At the end of the agent's turn, if a commit, a PR or a fixed check happened, or three
 prompts of your own passed, the mod asks the model to read the conversation since the
 last capture. A compaction always starts one, and the mod waits for it (60 seconds at
-most). The other captures run in the background and do not hold the turn. Only one
+most; a longer one finishes after the compaction). The other captures run in the
+background and do not hold the turn. Only one
 runs at a time, and work by subagents does not count as a moment.
 
 **Capture.** The model answers with the entries worth keeping: decisions, rejections,

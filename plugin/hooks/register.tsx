@@ -63,7 +63,7 @@ const PICK_TIMEOUT_MS = 3_000
 // How many of the user's own prompts make a capture due at a turn end.
 const CAPTURE_EVERY = 3
 
-// How long a compaction waits for the capture before it goes on.
+// How long a compaction waits for the capture before it goes on without it.
 const COMPACT_WAIT_MS = 60_000
 
 // How long a capture's fork may run: one that hangs would hold the one
@@ -515,11 +515,12 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
 // Before a compaction replaces the conversation with its summary, a capture
 // reads it whole if anything happened since the last one: the compaction
-// waits for it at most COMPACT_WAIT_MS, then aborts it. A capture already
-// under way (a turn end's) is waited for instead of a second. Its calls are
-// not this hook's, so that wait counts against the hook's budget (`budgetMs`
-// left) and stops short of it; the capture is not aborted then, as its fork
-// went out moments after it started, before this compaction.
+// waits for it at most COMPACT_WAIT_MS, then goes on without it. The capture
+// is not aborted: its fork went out with the conversation before the summary,
+// and on a long conversation it answers after that wait (CAPTURE_TIMEOUT_MS
+// still bounds it). A capture already under way (a turn end's) is waited for
+// instead of a second. Its calls are not this hook's, so that wait counts
+// against the hook's budget (`budgetMs` left) and stops short of it.
 async function captureFirst($: EngineInterface, budgetMs: number): Promise<void> {
   const running = mod.capturing
   if (running !== null) {
@@ -531,8 +532,7 @@ async function captureFirst($: EngineInterface, budgetMs: number): Promise<void>
   const memory = await recall($)
   if ((!memory.hasActivity && memory.prompts === 0 && !memory.workDone) || (await current($)) === null) return
 
-  const started = startCapture($)
-  if (!(await within($, started.done, COMPACT_WAIT_MS))) started.stop.abort()
+  await within($, startCapture($).done, COMPACT_WAIT_MS)
 }
 
 export const register: Register = (on, options) => {

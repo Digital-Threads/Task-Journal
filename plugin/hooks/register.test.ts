@@ -840,11 +840,17 @@ describe('capturing the conversation', () => {
     expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0, briefDue: true })
   })
 
-  test('a compaction waits for its capture at most 60 seconds', async ($, on) => {
+  test('a compaction waits for its capture at most 60 seconds, and the capture finishes after it', async ($, on) => {
+    let answer: (reply: unknown) => void = () => {}
+    let signal: AbortSignal | undefined
     const seen = attach(on, {
       active: () => TASK,
-      // A fork that never answers; it lets go when the mod gives up.
-      forked: (next) => new Promise((resolve) => next.signal.addEventListener('abort', () => resolve({ isAnswered: false, reason: 'aborted', usage: {} }))),
+      // A fork that answers only when the test says so, as a long conversation's does.
+      forked: (next) => {
+        signal = next.signal
+
+        return new Promise((resolve) => (answer = resolve))
+      },
     })
     await $.session.start(START)
     await submit($)
@@ -860,8 +866,15 @@ describe('capturing the conversation', () => {
 
     expect(seen.compacted).toEqual([{ instructions: expect.stringContaining('tj-abc'), forks: 1 }])
     expect(captures(seen)).toHaveLength(0)
-    expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 1 })
-    expect(seen.logged).toEqual(['task-journal: the capture got no reply (aborted)'])
+    expect(signal?.aborted).toBe(false)
+
+    // The fork went out with the conversation before the summary: its reply is written when it comes.
+    answer({ isAnswered: true, text: '{"tasks": []}', usage: {} })
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, prompts: 0 })
+    expect(seen.logged).toEqual([])
   })
 
   test('a compaction with nothing new does not capture', async ($, on) => {
