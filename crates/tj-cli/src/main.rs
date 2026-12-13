@@ -1213,6 +1213,7 @@ fn real_main() -> Result<()> {
                 grew_from,
                 source: None,
                 quote: quote.filter(|q| !q.trim().is_empty()),
+                topic: None,
             };
             tj_core::passport::check(event_type, &passport, false)
                 .map_err(|e| anyhow::anyhow!(e))?;

@@ -73,6 +73,7 @@ pub mod passport;
 pub mod paths;
 pub mod project_hash;
 pub mod redact;
+pub mod scope;
 pub mod session_id;
 pub mod session_state;
 pub mod storage;

@@ -103,6 +103,14 @@ const MIGRATION_002: &str = r#"
 ALTER TABLE task_pack_cache ADD COLUMN format TEXT NOT NULL DEFAULT '';
 "#;
 
+/// A task's topic, and the marks given to decisions and rejections after they
+/// were written (`amend` entries with `meta.decision`): the newest per
+/// decision, by its timestamp.
+const MIGRATION_003: &str = r#"
+ALTER TABLE tasks ADD COLUMN topic TEXT;
+CREATE TABLE decision_marks (decision_id TEXT PRIMARY KEY, files TEXT NOT NULL, topic TEXT, marked_at TEXT NOT NULL);
+"#;
+
 /// All schema migrations in version order. Append new entries here; never
 /// edit a published migration's `sql` — write a new one instead.
 const MIGRATIONS: &[Migration] = &[
@@ -113,6 +121,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: MIGRATION_002,
+    },
+    Migration {
+        version: 3,
+        sql: MIGRATION_003,
     },
 ];
 
@@ -223,7 +235,18 @@ pub fn upsert_task_from_event(
                     rusqlite::params![event.task_id, goal],
                 )?;
             }
+            // So does a topic.
+            let topic = event.meta.get("topic").and_then(|v| v.as_str());
+            if let Some(topic) = topic.and_then(crate::scope::topic) {
+                conn.execute(
+                    "UPDATE tasks SET topic = COALESCE(topic, ?2) WHERE task_id = ?1",
+                    rusqlite::params![event.task_id, topic],
+                )?;
+            }
         }
+        // The mark of a decision (`meta.decision`) changes nothing of the
+        // task it is written in: index_event keeps it.
+        EventType::Amend if event.meta.get("decision").is_some() => {}
         EventType::Amend => {
             if let Some(goal) = event.meta.get("goal").and_then(|v| v.as_str()) {
                 set_task_goal(conn, &event.task_id, goal)?;
@@ -237,6 +260,14 @@ pub fn upsert_task_from_event(
                 }
                 Some(serde_json::Value::Null) => set_task_parent(conn, &event.task_id, None)?,
                 _ => {}
+            }
+            // A topic, normalised; `null` or an empty one takes it away.
+            if let Some(topic) = event.meta.get("topic") {
+                let topic = topic.as_str().and_then(crate::scope::topic);
+                conn.execute(
+                    "UPDATE tasks SET topic = ?2 WHERE task_id = ?1",
+                    rusqlite::params![event.task_id, topic],
+                )?;
             }
         }
         EventType::Close => {
@@ -877,6 +908,9 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     // applies. It is not reasoning: keeping it out of events_index and
     // search_fts keeps it out of packs and search.
     if event.event_type == EventType::Amend {
+        if let Some(decision) = event.meta.get("decision").and_then(|v| v.as_str()) {
+            index_mark(conn, event, decision)?;
+        }
         return invalidate_pack_cascade(conn, &event.task_id);
     }
 
@@ -1022,6 +1056,54 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     // Invalidate any cached pack for this task — and its parent, whose
     // Subtasks roll-up depends on this child.
     invalidate_pack_cascade(conn, &event.task_id)?;
+
+    Ok(())
+}
+
+/// Keeps the mark `event` gives `decision` unless a newer one is kept.
+fn index_mark(conn: &Connection, event: &Event, decision: &str) -> anyhow::Result<()> {
+    let files: Vec<String> = event
+        .meta
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| f.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let topic = event
+        .meta
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .and_then(crate::scope::topic);
+
+    conn.execute(
+        "INSERT INTO decision_marks(decision_id, files, topic, marked_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(decision_id) DO UPDATE
+           SET files = excluded.files, topic = excluded.topic, marked_at = excluded.marked_at
+           WHERE excluded.marked_at >= decision_marks.marked_at",
+        rusqlite::params![
+            decision,
+            serde_json::to_string(&files)?,
+            topic,
+            event.timestamp
+        ],
+    )?;
+
+    // The decision may sit in another task, whose briefs show its mark.
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT task_id FROM events_index WHERE event_id = ?1",
+            [decision],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(owner) = owner.filter(|t| *t != event.task_id) {
+        invalidate_pack_cascade(conn, &owner)?;
+    }
 
     Ok(())
 }
@@ -1200,20 +1282,23 @@ pub fn count_open_children(conn: &Connection, task_id: &str) -> anyhow::Result<u
 }
 
 /// Clear the pack cache for a task, its parent (the line's task list depends
-/// on it) and, when the task is a line, every task in it (their briefs show
-/// the line's decisions and title).
+/// on it), the other tasks of that line (their briefs show this task's
+/// decisions of their topic) and, when the task is a line, every task in it
+/// (their briefs show the line's decisions and title).
 pub fn invalidate_pack_cascade(conn: &Connection, task_id: &str) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM task_pack_cache WHERE task_id = ?1
-         OR task_id IN (SELECT task_id FROM tasks WHERE parent_id = ?1)",
-        rusqlite::params![task_id],
-    )?;
-    if let Some(parent) = parent_of(conn, task_id)? {
+    let clear = |id: &str| {
         conn.execute(
-            "DELETE FROM task_pack_cache WHERE task_id = ?1",
-            rusqlite::params![parent],
-        )?;
+            "DELETE FROM task_pack_cache WHERE task_id = ?1
+             OR task_id IN (SELECT task_id FROM tasks WHERE parent_id = ?1)",
+            rusqlite::params![id],
+        )
+    };
+
+    clear(task_id)?;
+    if let Some(parent) = parent_of(conn, task_id)? {
+        clear(&parent)?;
     }
+
     Ok(())
 }
 
@@ -1475,6 +1560,7 @@ mod tests {
         assert_eq!(
             tables,
             [
+                "decision_marks",
                 "decisions",
                 "events_index",
                 "evidence",
@@ -1516,6 +1602,7 @@ mod tests {
                 "outcome_tag",
                 "parent_id",
                 "kind",
+                "topic",
             ]
         );
         assert_eq!(
@@ -2720,6 +2807,35 @@ mod tests {
         let mut e = make_open_event(id, id);
         e.meta = serde_json::json!({"title": id, "kind": kind, "parent_id": line});
         upsert_task_from_event(conn, &e, "ph").unwrap();
+    }
+
+    #[test]
+    fn a_decision_in_one_task_clears_the_cached_briefs_of_its_line() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        open_in_line(&conn, "line", None, "line");
+        open_in_line(&conn, "a", Some("line"), "task");
+        open_in_line(&conn, "b", Some("line"), "task");
+        open_in_line(&conn, "elsewhere", None, "task");
+        seed_pack_cache(&conn, &["a", "b", "line", "elsewhere"]);
+
+        let decision = crate::event::Event::new(
+            "a",
+            crate::event::EventType::Decision,
+            crate::event::Author::Agent,
+            crate::event::Source::Cli,
+            "Use one font".into(),
+        );
+        index_event(&conn, &decision).unwrap();
+
+        let left: Vec<String> = conn
+            .prepare("SELECT task_id FROM task_pack_cache")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(left, ["elsewhere"]);
     }
 
     #[test]

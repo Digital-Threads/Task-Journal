@@ -2,7 +2,7 @@
 //! in `meta`, so it can be read later without the conversation it came from.
 //!
 //! The keys are `meta.why`, `meta.decided_by`, `meta.alternatives`,
-//! `meta.grew_from`, `meta.source` and `meta.quote`. `refs.*` and `supersedes` are ordinary
+//! `meta.grew_from`, `meta.source`, `meta.quote` and `meta.topic`. `refs.*` and `supersedes` are ordinary
 //! event fields and are not part of this module.
 
 use crate::event::EventType;
@@ -60,6 +60,8 @@ pub struct Passport {
     pub source: Option<SourcePlace>,
     /// The user's own words that made the call, on one the user made.
     pub quote: Option<String>,
+    /// What the call is about, in one or two words; see [`crate::scope::topic`].
+    pub topic: Option<String>,
 }
 
 /// A quote keeps this many characters; a longer one is cut and ends in `…`.
@@ -101,6 +103,9 @@ pub fn write(meta: &mut serde_json::Value, p: &Passport) {
         }
         fields.insert("quote".into(), serde_json::json!(kept));
     }
+    if let Some(topic) = p.topic.as_deref().and_then(crate::scope::topic) {
+        fields.insert("topic".into(), serde_json::json!(topic));
+    }
     if fields.is_empty() {
         return;
     }
@@ -125,6 +130,7 @@ pub fn read(meta: &serde_json::Value) -> Passport {
         grew_from: serde_json::from_value(get("grew_from")).unwrap_or_default(),
         source: serde_json::from_value(get("source")).unwrap_or_default(),
         quote: serde_json::from_value(get("quote")).unwrap_or_default(),
+        topic: serde_json::from_value(get("topic")).unwrap_or_default(),
     }
 }
 
@@ -136,13 +142,17 @@ fn filled(field: &Option<String>) -> bool {
 /// need `why` and `decided_by`; with `strict` (written by capture, which
 /// parses a conversation) they also need `grew_from` and `source`.
 /// `alternatives` belong to a `decision` only, on every kind, and `quote` to
-/// a decision or rejection the user made. Other kinds pass.
+/// a decision or rejection the user made; `topic` to a decision or rejection.
+/// Other kinds pass.
 pub fn check(kind: EventType, p: &Passport, strict: bool) -> Result<(), String> {
     let is_call = matches!(kind, EventType::Decision | EventType::Rejection);
     if filled(&p.quote) && !(is_call && p.decided_by == Some(DecidedBy::User)) {
         return Err(
             "`quote` is only valid on a decision or rejection with `decided_by` user: it holds the user's own words".into(),
         );
+    }
+    if filled(&p.topic) && !is_call {
+        return Err("`topic` is only valid on a decision or rejection".into());
     }
     if kind != EventType::Decision && !p.alternatives.is_empty() {
         let hint = if kind == EventType::Rejection {
@@ -212,6 +222,7 @@ mod tests {
                 to: "2026-12-12T10:05:00Z".into(),
             }),
             quote: None,
+            topic: None,
         }
     }
 
@@ -336,6 +347,36 @@ mod tests {
 
         let missing = serde_json::json!([{"option": "a", "chosen": true}]);
         assert!(parse_alternatives(&missing).is_err());
+    }
+
+    #[test]
+    fn a_topic_is_kept_on_a_decision_and_refused_elsewhere() {
+        let p = Passport {
+            topic: Some("  Мир  Гарри ".into()),
+            ..basic()
+        };
+        let mut meta = serde_json::json!({});
+        write(&mut meta, &p);
+        assert_eq!(meta["topic"], "мир гарри");
+        assert_eq!(read(&meta).topic.as_deref(), Some("мир гарри"));
+
+        let mut empty = serde_json::json!({});
+        write(
+            &mut empty,
+            &Passport {
+                topic: Some("  ".into()),
+                ..basic()
+            },
+        );
+        assert!(empty.get("topic").is_none());
+
+        assert!(check(EventType::Decision, &p, false).is_ok());
+        assert!(check(EventType::Rejection, &p, false).is_ok());
+        let err = check(EventType::Finding, &p, false).unwrap_err();
+        assert!(
+            err.contains("`topic` is only valid on a decision or rejection"),
+            "{err}"
+        );
     }
 
     fn by_user_with(quote: &str) -> Passport {
