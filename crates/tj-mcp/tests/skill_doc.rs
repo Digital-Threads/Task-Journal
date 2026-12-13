@@ -128,7 +128,7 @@ fn skill_teaches_reading_not_writing() {
         assert!(s.contains(needle), "skill must teach `{needle}`");
     }
 
-    // Nothing of what 0.33 removed, and no old self-tagging model.
+    // Nothing of what 1.0 removed, and no old self-tagging model.
     for gone in [
         "module",
         "chronicle",
@@ -138,7 +138,7 @@ fn skill_teaches_reading_not_writing() {
     ] {
         assert!(
             !s.contains(gone),
-            "skill must not mention `{gone}`: it is gone in 0.33"
+            "skill must not mention `{gone}`: it is gone in 1.0"
         );
     }
 

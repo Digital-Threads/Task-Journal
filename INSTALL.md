@@ -6,9 +6,9 @@ server) plus a Claude Code plugin.
 | Client | What you install | What it gets |
 |--------|------------------|--------------|
 | Claude Code 2.1.346+ | the binaries and the plugin (MCP server, skill, mod) | the journal records itself, the new session gets its task's brief, the task shows above the prompt |
-| Claude Code older than 2.1.346 | the binaries and the MCP server added by hand (the 0.33 plugin needs 2.1.346+) | the five tools; the agent keeps the journal by hand |
-| Codex | the binaries and `codex mcp add` | the five tools; the agent keeps the journal by hand |
-| Any other MCP client | the binaries and the MCP server | the five tools; the agent keeps the journal by hand |
+| Claude Code older than 2.1.346 | the binaries and the MCP server added by hand (the 1.0 plugin needs 2.1.346+) | the six tools; the agent keeps the journal by hand |
+| Codex | the binaries and `codex mcp add` | the six tools; the agent keeps the journal by hand |
+| Any other MCP client | the binaries and the MCP server | the six tools; the agent keeps the journal by hand |
 
 ## Prerequisites
 
@@ -69,7 +69,7 @@ JSON object of strings on stdin. Each capture is one extra model call on your pl
 served from the prompt cache.
 
 The mod calls the `task-journal` CLI, so the binaries must be installed and
-current (0.33+). If the CLI is older, the mod says so once and stays off.
+current (1.0+). If the CLI is older, the mod says so once and stays off.
 
 The plugin declares `engines["claude-code"]: ">=2.1.346"`. On an older Claude Code
 it is not installed, or it is off whole: no tools, no skill, no mod. Update Claude
@@ -85,13 +85,13 @@ claude mcp add task-journal -- task-journal-mcp
 
 This is for the current project only. Add `--scope user` to use it in every project.
 
-There is no mod this way: the agent gets the five tools and keeps the journal by
+There is no mod this way: the agent gets the six tools and keeps the journal by
 hand, and the server tells it to. Only the server the plugin starts tells the agent
 to leave the writing to the mod.
 
 ## Codex and other MCP clients
 
-Codex and other clients run no mod, so they get the five tools only:
+Codex and other clients run no mod, so they get the six tools only:
 `task_search`, `task_pack`, `task_create`, `event_add`, `task_close`. The server
 tells their agent to keep the journal by hand: open a task, record decisions as it
 goes with their reasons, close it with an outcome.
@@ -133,10 +133,10 @@ running next to the new one.
 
 ### From 0.32 or older
 
-0.33 starts a new journal and leaves the old one alone. Nothing is deleted unless
+1.0 starts a new journal and leaves the old one alone. Nothing is deleted unless
 you ask for it with `--delete`.
 
-1. **Remove old hooks.** Versions before 0.33 could write task-journal hooks into
+1. **Remove old hooks.** Versions before 1.0 could write task-journal hooks into
    `~/.claude/settings.json` and `~/.codex/hooks.json`. `task-journal doctor` finds
    them, and `task-journal doctor --fix` removes them. Each changed file is copied
    to `<file>.bak-<YYYYMMDDHHMMSS>` first, and other entries stay. Until you remove
@@ -153,7 +153,7 @@ you ask for it with `--delete`.
 5. **Check your own `CLAUDE.md`.** If it tells the agent to write to the journal while
    it works, remove that line. The mod records, and the agent would write twice.
 
-What 0.33 removes: the classic hooks and `install-hooks`, the classifier and its
+What 1.0 removes: the classic hooks and `install-hooks`, the classifier and its
 backends, nudges, the status line, modules and the project chronicle, memory notes,
 embeddings, dream, the terminal UI, completeness reports and `export-pr`. The tools
 `task_check`, `artifact_add`, `memory_note` and `module_*` are gone.
@@ -187,7 +187,7 @@ task-journal/
 ├── v2/
 │   ├── events/<project_hash>.jsonl      # append-only event log (source of truth)
 │   └── state/<project_hash>.sqlite      # derived state (rebuildable from the log)
-├── events/, state/, ...                 # the journal from before 0.33 (read-only archive)
+├── events/, state/, ...                 # the journal from before 1.0 (read-only archive)
 └── archive-<date>.tar.gz                # made by `task-journal archive`
 ```
 
@@ -203,8 +203,8 @@ log on the next read. To wipe the whole journal, delete the data directory.
 |---------|-----|
 | `task-journal-mcp: command not found` | `cargo install` did not run, or `~/.cargo/bin` is not on PATH (`which task-journal-mcp`). |
 | The plugin is listed but the tools are missing | Restart Claude Code completely. |
-| The plugin does not install or is off | Check `claude --version`: the 0.33 plugin needs 2.1.346 or newer. Update Claude Code, or use `claude mcp add task-journal -- task-journal-mcp`. |
-| The journal does not fill by itself | The mod needs Claude Code 2.1.346+ (`claude --version`), the plugin, `userConfig.capture` on, and `task-journal` 0.33+ on PATH. |
+| The plugin does not install or is off | Check `claude --version`: the 1.0 plugin needs 2.1.346 or newer. Update Claude Code, or use `claude mcp add task-journal -- task-journal-mcp`. |
+| The journal does not fill by itself | The mod needs Claude Code 2.1.346+ (`claude --version`), the plugin, `userConfig.capture` on, and `task-journal` 1.0+ on PATH. |
 | "the installed `task-journal` CLI is older than this plugin" | `cargo install task-journal-cli task-journal-mcp --force`. |
 | Codex says an MCP call "requires approval" | Add `default_tools_approval_mode = "approve"` to the server's block in `~/.codex/config.toml`. |
 | A pack says "task not found" | The id is wrong or from another project; `task-journal search ""` lists this project's tasks. |

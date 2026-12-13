@@ -31,7 +31,7 @@ pub struct Artifacts {
     /// token vectors above (which still power artifact search / relatedness):
     /// `links` carries a ready-to-click `{kind,url,label}` so a consumer
     /// doesn't reconstruct URLs. Harvested at close (PR/commit/
-    /// branch); a journal kept before 0.33 may hold links of other kinds.
+    /// branch); a journal kept before 1.0 may hold links of other kinds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ArtifactLink>,
 }

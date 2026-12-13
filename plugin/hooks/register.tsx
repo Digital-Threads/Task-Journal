@@ -210,7 +210,7 @@ function warnOnce($: EngineInterface, result: CliResult): void {
     result.kind === 'missing'
       ? 'task-journal: the `task-journal` CLI is not on PATH, so the journal mod is off. Install it with `cargo install task-journal-cli task-journal-mcp`.'
       : result.kind === 'old'
-        ? 'task-journal: the installed `task-journal` CLI is older than this plugin (0.33+ needed), so the journal mod is off. Update it with `cargo install task-journal-cli task-journal-mcp --force`.'
+        ? 'task-journal: the installed `task-journal` CLI is older than this plugin (1.0+ needed), so the journal mod is off. Update it with `cargo install task-journal-cli task-journal-mcp --force`.'
         : `task-journal: reading the journal failed (${result.detail}); the mod will retry in a minute.`
   $.ui.log(text)
 }

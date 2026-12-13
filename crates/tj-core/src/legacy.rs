@@ -1,4 +1,4 @@
-//! The journal of versions before 0.33: read-only history, and the archive
+//! The journal of versions before 1.0: read-only history, and the archive
 //! that replaces it on disk.
 //!
 //! Old versions kept their journal directly in the data dir (`events/`,
@@ -212,7 +212,7 @@ fn search_in(
 /// source has a line of it.
 ///
 /// The project's own log is read first. On a miss every old log is read:
-/// task ids are unique across projects, and before 0.33 each git worktree
+/// task ids are unique across projects, and before 1.0 each git worktree
 /// kept a log of its own.
 pub fn task_history(project_hash: &str, task_id: &str) -> anyhow::Result<Option<Vec<LegacyHit>>> {
     let root = crate::paths::legacy_dir()?;
@@ -733,7 +733,7 @@ fn refuse_if_open(root: &Path, files: &[&PathBuf]) -> anyhow::Result<()> {
         .collect();
     bail!(
         "refusing to delete: files are still open by process(es) {}. Close sessions running \
-         task-journal before 0.33, then run `task-journal archive --delete` again",
+         task-journal before 1.0, then run `task-journal archive --delete` again",
         who.join(", ")
     )
 }
@@ -743,7 +743,7 @@ fn refuse_if_open(_root: &Path, _files: &[&PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `root` holds a journal kept before 0.33: an `events/*.jsonl`, a
+/// Whether `root` holds a journal kept before 1.0: an `events/*.jsonl`, a
 /// `state/*.sqlite` or a `memory.sqlite` file. A bare `events/` or `state/`
 /// dir is not enough: `~/.local` has a `state/` of other programs. The one
 /// marker test for the archive commands and `doctor`, so a change to it
@@ -763,7 +763,7 @@ pub fn looks_like_old_journal(root: &Path) -> bool {
         || root.join("memory.sqlite").is_file()
 }
 
-/// The root must look like a journal kept before 0.33 (see
+/// The root must look like a journal kept before 1.0 (see
 /// [`looks_like_old_journal`]) and must not be the home directory or the
 /// filesystem root: a misset data dir would otherwise be archived and, with
 /// `--delete`, emptied.
@@ -785,7 +785,7 @@ fn check_root_against(root: &Path, home: Option<&Path>) -> anyhow::Result<()> {
     if !looks_like_old_journal(&canonical) {
         bail!(
             "refusing to use {root:?}: it holds none of events/*.jsonl, state/*.sqlite or \
-             memory.sqlite, so it does not look like a journal kept before 0.33 \
+             memory.sqlite, so it does not look like a journal kept before 1.0 \
              (is TASK_JOURNAL_DATA_DIR right?)"
         );
     }

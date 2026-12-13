@@ -11,9 +11,9 @@ struct Migration {
     sql: &'static str,
 }
 
-/// The baseline schema of the v2 store. Every database 0.33 opens lives under
+/// The baseline schema of the v2 store. Every database 1.0 opens lives under
 /// `<data_dir>/v2` and was created by it, so the chain starts here; the older
-/// chain (v001–v014) built the pre-0.33 databases, which 0.33 never opens.
+/// chain (v001–v014) built the pre-1.0 databases, which 1.0 never opens.
 ///
 /// `index_state` is the one progress mark: how far the JSONL log of a
 /// project is indexed (`last_indexed_event_id`), so `ingest_new_events` reads

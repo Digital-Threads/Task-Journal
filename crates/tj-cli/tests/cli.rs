@@ -925,7 +925,7 @@ fn migrate_project_moves_v2_files() {
     }
     std::fs::write(v2_events.join(format!("{from}.jsonl")), "new events").unwrap();
     drop(tj_core::db::open(v2_state.join(format!("{from}.sqlite"))).unwrap());
-    // The pre-0.33 journal under the same hash is archive material: untouched.
+    // The pre-1.0 journal under the same hash is archive material: untouched.
     std::fs::write(old_events.join(format!("{from}.jsonl")), "old events").unwrap();
     std::fs::write(old_state.join(format!("{from}.sqlite")), "old state").unwrap();
 
@@ -3537,7 +3537,7 @@ fn excerpt_reports_a_missing_transcript() {
         .stderr(contains("cannot open transcript"));
 }
 
-/// An old data dir (what versions before 0.33 left) plus the project dir
+/// An old data dir (what versions before 1.0 left) plus the project dir
 /// whose hash names its `events/<hash>.jsonl`. Only temp dirs: these tests
 /// never see the real data dir.
 fn old_data_dir() -> (assert_fs::TempDir, assert_fs::TempDir) {
@@ -3757,7 +3757,7 @@ fn an_old_worktree_journal_is_read_from_the_main_checkout() {
     let data = assert_fs::TempDir::new().unwrap();
     let base = assert_fs::TempDir::new().unwrap();
     let (main, wt) = repo_with_worktree(base.path());
-    // Before 0.33 a worktree had a journal of its own, named by its own path.
+    // Before 1.0 a worktree had a journal of its own, named by its own path.
     // Hashed as 0.32 did: `dunce` drops the `\\?\` prefix on Windows.
     let wt_hash = tj_core::project_hash::hash_of(&dunce::canonicalize(&wt).unwrap());
     let other = data.path().join("events/0123456789abcdef.jsonl");

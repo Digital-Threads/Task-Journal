@@ -104,7 +104,7 @@ fn canonical(p: &Path) -> anyhow::Result<PathBuf> {
     }
 }
 
-/// The hashes versions before 0.33 gave this project: its own, and one per
+/// The hashes versions before 1.0 gave this project: its own, and one per
 /// linked worktree of its repository, which had a journal of its own then.
 /// The worktrees come from `git worktree list`, so one already removed is
 /// not among them.
@@ -294,7 +294,7 @@ mod tests {
     fn legacy_hashes_name_the_project_and_each_worktree_the_old_way() {
         let d = TempDir::new().unwrap();
         let (main, wt) = repo_with_worktree(d.path());
-        // Before 0.33 a worktree's hash was that of its own root.
+        // Before 1.0 a worktree's hash was that of its own root.
         let old_hash = |p: &Path| -> String {
             let digest = Sha256::digest(
                 dunce::canonicalize(p)

@@ -167,14 +167,14 @@ The server `task-journal-mcp` has six tools.
 | Tool | What it does | Parameters |
 |------|--------------|------------|
 | `task_search` | Find tasks. An empty query lists the project's tasks, newest first. | `query`, `status` (`open`, `closed`, `any`), `project`, `event_type`, `archive` |
-| `task_pack` | The brief of a task or a line. Also reads a task id from before 0.33. | `task_id`, `mode` (`brief` or `full`) |
+| `task_pack` | The brief of a task or a line. Also reads a task id from before 1.0. | `task_id`, `mode` (`brief` or `full`) |
 | `task_create` | Open a task, or a line with `kind: "line"`. | `title`, `goal`, `initial_context`, `line`, `kind`, `session_id` |
 | `event_add` | Add an entry to a task or a line. | `task_id`, `event_type`, `text`, `why`, `decided_by`, `alternatives`, `grew_from`, `files`, `commits`, `prs`, `supersedes`, `corrects`, `next`, `session_id` |
 | `task_close` | Close a task. | `task_id`, `reason`, `outcome`, `outcome_tag` (`done`, `abandoned`, `superseded`), `session_id` |
 | `task_move` | Move a task into an open line, or out of its line. | `task_id`, and `line` or `no_line` |
 
 `task_pack` brief mode is at most 12,000 characters; full mode is at most 32 KiB.
-`task_search` with `archive=true` searches the journal from before 0.33; it takes
+`task_search` with `archive=true` searches the journal from before 1.0; it takes
 no `status` or `event_type`.
 
 The server the plugin starts, on Claude Code 2.1.346 and newer, gives read-only
@@ -218,8 +218,8 @@ Run `task-journal --help`, or `task-journal <command> --help`.
 | `events list` | Show the latest events |
 | `export` | Export tasks as Markdown or JSON |
 | `rebuild-state` | Rebuild the SQLite state from the log |
-| `doctor` | Check the install (`--fix` removes hooks that versions before 0.33 left behind) |
-| `archive` | Pack the journal from before 0.33 (`--delete` removes the old files) |
+| `doctor` | Check the install (`--fix` removes hooks that versions before 1.0 left behind) |
+| `archive` | Pack the journal from before 1.0 (`--delete` removes the old files) |
 | `migrate-project` | Move a project's data when the project moved on disk |
 
 Four more are for the mod, and need no manual use: `state`, `candidates`, `capture`,
@@ -239,7 +239,7 @@ task-journal brief tj-a5eccj3wn6
 
 ## Upgrading from 0.32 or older
 
-0.33 changes how the journal works. It is a new journal; the old one is kept and
+1.0 changes how the journal works. It is a new journal; the old one is kept and
 stays readable.
 
 - **The classic hooks, the classifier, nudges, the status line, modules and the
@@ -277,7 +277,7 @@ task-journal/
   v2/
     events/<project_hash>.jsonl      # source of truth (append-only)
     state/<project_hash>.sqlite      # derived state (rebuildable)
-  events/, state/, ...               # the journal from before 0.33 (archive)
+  events/, state/, ...               # the journal from before 1.0 (archive)
   archive-<date>.tar.gz              # made by `task-journal archive`
 ```
 

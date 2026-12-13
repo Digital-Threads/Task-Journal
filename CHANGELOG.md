@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.33.0] - 2026-12-12
+## [1.0.0] - 2026-12-12
 
 Task Journal now keeps the journal by itself. Inside Claude Code the mod reads the
 session at the moments that matter and writes the decisions, rejections and
@@ -21,7 +21,7 @@ classifier and everything that only served them are gone.
   `~/.claude/settings.json` or `~/.codex/hooks.json`, run `task-journal doctor
   --fix`. It copies each changed file to `<file>.bak-<YYYYMMDDHHMMSS>` and leaves
   other entries alone.
-- **The journal from before 0.33 stays readable.** Nothing is deleted or moved.
+- **The journal from before 1.0 stays readable.** Nothing is deleted or moved.
   `task_search` with `archive=true` and `task-journal search --archive` search it,
   the old logs of the project's git worktrees included (`--archive --all-projects`
   searches every old log), and `task_pack` reads an old task id from it, whichever
@@ -70,7 +70,7 @@ classifier and everything that only served them are gone.
   `task-journal event` takes the same ones except `files` and `commits`.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
 - **A band above the prompt** shows the session's task and its line.
-- **`task-journal archive`** packs the pre-0.33 journal and checks the archive;
+- **`task-journal archive`** packs the pre-1.0 journal and checks the archive;
   `--delete` removes the old files only after the check passed.
 - **`task-journal doctor --fix`** removes the `task-journal` hooks older versions
   left in `~/.claude/settings.json` and `~/.codex/hooks.json`. `doctor` also says

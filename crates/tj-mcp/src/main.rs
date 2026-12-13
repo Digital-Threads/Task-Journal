@@ -224,7 +224,7 @@ pub struct TaskSearchParams {
     /// (`decision`, `evidence`, `finding`, `rejection`, ...).
     /// Accepts any value in [`tj_core::event::EventType::ALL`].
     pub event_type: Option<String>,
-    /// Search the journal kept by versions before 0.33 (read-only): the old
+    /// Search the journal kept by versions before 1.0 (read-only): the old
     /// logs of the project and of its git worktrees.
     pub archive: Option<bool>,
 }
@@ -484,7 +484,7 @@ impl TaskJournalServer {
                     .as_deref()
                     .map_or(Ok(tj_core::pack::PackMode::Brief), str::parse)
                     .map_err(anyhow::Error::msg)?;
-                // An id from before 0.33 is not in the new journal: read its
+                // An id from before 1.0 is not in the new journal: read its
                 // lines from the old log (or the archive) instead.
                 let old_history = if tj_core::db::task_exists(&conn, &p.task_id)? {
                     None
@@ -549,7 +549,7 @@ impl TaskJournalServer {
                     if p.status.is_some() || p.event_type.is_some() {
                         anyhow::bail!("`status` and `event_type` do not apply to `archive`");
                     }
-                    // Before 0.33 each worktree of a repository had a log of its own.
+                    // Before 1.0 each worktree of a repository had a log of its own.
                     let logs =
                         tj_core::legacy::Logs::Of(tj_core::project_hash::legacy_hashes(&dir)?);
                     let hits = tj_core::legacy::search(logs, &raw_query, 50)?;
@@ -1914,7 +1914,7 @@ mod tests {
     }
 
     /// Put an old-format journal for the handler tests' project where
-    /// versions before 0.33 kept it: `<data_dir>/events/<hash>.jsonl`.
+    /// versions before 1.0 kept it: `<data_dir>/events/<hash>.jsonl`.
     fn write_old_journal(lines: &[serde_json::Value]) {
         let (hash, _, _) = project_paths().unwrap();
         let events = tj_core::paths::legacy_dir().unwrap().join("events");
@@ -2055,7 +2055,7 @@ mod tests {
                 .success();
             assert!(ok, "git {args:?}");
         }
-        // Before 0.33 a worktree had a journal of its own, named by its own path.
+        // Before 1.0 a worktree had a journal of its own, named by its own path.
         // Hashed as 0.32 did: `dunce` drops the `\\?\` prefix on Windows.
         let wt_hash = tj_core::project_hash::hash_of(&dunce::canonicalize(&wt).unwrap());
         let events = tj_core::paths::legacy_dir().unwrap().join("events");

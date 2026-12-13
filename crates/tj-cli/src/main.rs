@@ -535,7 +535,7 @@ fn run_doctor(fix: bool) -> Result<DoctorReport> {
     let mut issues: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    // 1. hooks that versions before 0.33 left in Claude Code / Codex config.
+    // 1. hooks that versions before 1.0 left in Claude Code / Codex config.
     // With --fix they are removed first, then checked again like any other.
     let hook_files = hook_config_files();
     if fix {
@@ -819,14 +819,14 @@ enum Commands {
         /// (`decision`, `evidence`, `finding`, `rejection`, ...).
         #[arg(long = "type", value_name = "TYPE")]
         event_type: Option<String>,
-        /// Search the journal kept by versions before 0.33 (read-only):
+        /// Search the journal kept by versions before 1.0 (read-only):
         /// a case-insensitive substring of an entry's text, newest first.
         /// It reads the old logs of this project and of its git worktrees;
         /// with `--all-projects`, every old log.
         #[arg(long, conflicts_with = "event_type")]
         archive: bool,
     },
-    /// Pack the journal kept by versions before 0.33 into
+    /// Pack the journal kept by versions before 1.0 into
     /// `<data_dir>/archive-<date>.tar.gz` and verify it. The old files are
     /// removed only with `--delete`, and only after the check passed.
     Archive {
@@ -856,7 +856,7 @@ enum Commands {
         project: Option<String>,
     },
     /// Self-check the install: data dirs, known projects, schema migrations,
-    /// and hooks that versions before 0.33 left in Claude Code or Codex
+    /// and hooks that versions before 1.0 left in Claude Code or Codex
     /// config. Exits 0 when all checks pass; 1 otherwise.
     Doctor {
         /// Emit a machine-readable JSON report instead of human text.
@@ -882,7 +882,7 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
-    /// Hidden leftover of the classic hooks. Installs from before 0.33 still
+    /// Hidden leftover of the classic hooks. Installs from before 1.0 still
     /// call it from `~/.claude/settings.json`, so it stays: it takes any
     /// arguments, reads and drops stdin, and writes nothing.
     #[command(hide = true, trailing_var_arg = true)]
@@ -1085,7 +1085,7 @@ fn real_main() -> Result<()> {
                 tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
             }
             let pmode: tj_core::pack::PackMode = mode.parse().map_err(anyhow::Error::msg)?;
-            // An id from before 0.33 is not in the new journal: read its
+            // An id from before 1.0 is not in the new journal: read its
             // lines from the old log (or the archive) instead.
             if !tj_core::db::task_exists(&conn, &task_id)? {
                 if let Some(hits) = tj_core::legacy::task_history(&project_hash, &task_id)? {
@@ -1605,7 +1605,7 @@ fn real_main() -> Result<()> {
             archive,
         } => {
             if archive {
-                // Before 0.33 each worktree of a repository had a log of its own.
+                // Before 1.0 each worktree of a repository had a log of its own.
                 let logs = if all_projects {
                     tj_core::legacy::Logs::All
                 } else {

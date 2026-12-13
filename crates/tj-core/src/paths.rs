@@ -27,12 +27,12 @@ pub fn data_dir() -> anyhow::Result<PathBuf> {
 }
 
 /// The journal this version writes: `<data_dir>/v2`. Every database in it
-/// is created by 0.33 or later, so the schema starts from one baseline.
+/// is created by 1.0 or later, so the schema starts from one baseline.
 pub fn store_dir() -> anyhow::Result<PathBuf> {
     Ok(data_dir()?.join("v2"))
 }
 
-/// Where versions before 0.33 kept their journal (`events/`, `state/`, …):
+/// Where versions before 1.0 kept their journal (`events/`, `state/`, …):
 /// the data dir itself. Never opened as a journal — only read as an archive.
 pub fn legacy_dir() -> anyhow::Result<PathBuf> {
     data_dir()
