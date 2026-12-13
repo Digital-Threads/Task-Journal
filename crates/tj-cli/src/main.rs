@@ -915,8 +915,9 @@ enum Commands {
         /// Only the ones with no mark: no files and no topic.
         #[arg(long)]
         unmarked: bool,
-        #[arg(long, default_value_t = 20)]
-        limit: usize,
+        /// How many, newest first: 20 by default, every one with `--unmarked`.
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Pack the journal kept by versions before 1.0 into
     /// `<data_dir>/archive-<date>.tar.gz` and verify it. The old files are
@@ -1812,6 +1813,8 @@ fn real_main() -> Result<()> {
             limit,
         } => {
             let since = since.as_deref().map(since_time).transpose()?;
+            // The ones still to mark are listed whole: marking stops at none of them.
+            let limit = limit.unwrap_or(if unmarked { usize::MAX } else { 20 });
             let pick = tj_core::decisions::Pick {
                 by,
                 since: since.as_deref(),

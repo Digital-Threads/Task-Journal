@@ -496,17 +496,13 @@ fn render_line_decisions(
 
     // The line's rules: its decisions and rejections in force, the same ones
     // `scope::rules` lists for the mod.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.event_id, e.detail FROM events_index e
          LEFT JOIN decisions d ON d.decision_id = e.event_id
-         WHERE e.task_id = ?1 AND e.type IN ('decision', 'rejection') AND e.corrected_by IS NULL
-           AND (d.status IS NULL OR d.status = 'active')
-           AND NOT EXISTS (
-             SELECT 1 FROM events_index s
-             WHERE s.corrected_by IS NULL
-               AND json_extract(s.detail, '$.supersedes') = e.event_id)
+         WHERE e.task_id = ?1 AND e.type IN ('decision', 'rejection') AND {}
          ORDER BY e.event_id DESC",
-    )?;
+        scope::IN_FORCE
+    ))?;
     let rows = stmt
         .query_map(rusqlite::params![line_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -533,7 +529,9 @@ fn render_line_decisions(
 
     let topic = scope::task_topic(conn, task_id)?;
     let files = scope::task_files(conn, task_id)?;
-    let mut about = Vec::new();
+    // A rule about the task, in full and by its first sentence with its mark:
+    // the full one where there is room for it.
+    let mut about: Vec<(String, String)> = Vec::new();
     let mut unmarked = Vec::new();
     let mut others: HashMap<String, usize> = HashMap::new();
     for (id, text, detail) in rows {
@@ -550,21 +548,21 @@ fn render_line_decisions(
         };
 
         if mode == PackMode::Full {
-            about.push(format!("- {id} {text}{label}{by}\n"));
+            let line = format!("- {id} {text}{label}{by}\n");
+            about.push((line.clone(), line));
         } else if mark.is_empty() {
             unmarked.push(format!("- {id} {}{by}\n", headline(&text)));
         } else if (mark.topic.is_some() && mark.topic == topic) || files_meet(&mark.files, &files) {
+            let short = format!("- {id} {}{label}{by}\n", headline(&text));
             let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let text = clip_inline(&flat, BRIEF_ENTRY_CAP, clipped);
             let why = p.why.map(|w| format!("  Why: {w}\n")).unwrap_or_default();
-            about.push(format!("- {id} {text}{label}{by}\n{why}"));
+            about.push((format!("- {id} {text}{label}{by}\n{why}"), short));
         } else {
             let key = mark.topic.unwrap_or_else(|| "(no topic)".into());
             *others.entry(key).or_default() += 1;
         }
     }
-
-    about.extend(unmarked);
 
     let mut counted = others.into_iter().collect::<Vec<_>>();
     counted.sort_by(|(a, x), (b, y)| y.cmp(x).then_with(|| a.cmp(b)));
@@ -581,21 +579,43 @@ fn render_line_decisions(
 
     let note = match mode {
         PackMode::Brief => format!(
-            "In full: the rules about this task's topic or files; first sentence: the rules \
-             with no mark. All in full: task_pack(\"{line_id}\")\n"
+            "In full: the rules about this task's topic or files, as many as fit; first \
+             sentence: the rest of them and the rules with no mark. All in full: \
+             task_pack(\"{line_id}\")\n"
         ),
         PackMode::Full => String::new(),
     };
 
-    let list = if about.is_empty() {
+    // Every rule first gets its short line; what room is left turns the rules
+    // about the task into full ones, newest first. Marking a rule so never
+    // pushes another out of the brief.
+    let room = mode
+        .cap(BRIEF_LINE_DECISIONS_CAP)
+        .saturating_sub(mode.size(&note) + mode.size(&other_topics));
+    let short = about.iter().map(|(_, s)| mode.size(s)).sum::<usize>()
+        + unmarked.iter().map(|u| mode.size(u)).sum::<usize>();
+    let mut spare = room.saturating_sub(short);
+    let mut items = Vec::new();
+    for (full, short) in about {
+        let extra = mode.size(&full).saturating_sub(mode.size(&short));
+        if extra <= spare {
+            spare -= extra;
+            items.push(full);
+        } else {
+            *clipped = true;
+            items.push(short);
+        }
+    }
+    items.extend(unmarked);
+
+    let list = if items.is_empty() {
         String::new()
     } else {
         capped_list(
             mode,
-            &about,
-            mode.cap(BRIEF_LINE_DECISIONS_CAP)
-                .saturating_sub(mode.size(&note) + mode.size(&other_topics)),
-            |n| format!("- … {n} older line decisions: task_pack(\"{line_id}\")\n"),
+            &items,
+            room,
+            |n| format!("- … {n} more line rules: task_pack(\"{line_id}\")\n"),
             clipped,
         )
     };
@@ -622,16 +642,16 @@ fn render_other_tasks(
         return Ok(String::new());
     }
 
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT e.event_id, e.task_id, t.title FROM events_index e
          JOIN tasks t ON t.task_id = e.task_id
          LEFT JOIN decisions d ON d.decision_id = e.event_id
          WHERE t.parent_id = ?1 AND e.task_id != ?2
-           AND e.type IN ('decision', 'rejection') AND e.corrected_by IS NULL
-           AND (d.status IS NULL OR d.status = 'active')
+           AND e.type IN ('decision', 'rejection') AND {}
            AND (?3 IS NULL OR e.timestamp > ?3)
          ORDER BY e.timestamp DESC, e.event_id DESC",
-    )?;
+        scope::IN_FORCE
+    ))?;
     let rows = stmt
         .query_map(rusqlite::params![line_id, task_id, after], |r| {
             Ok((
@@ -1755,6 +1775,30 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_rejection_of_another_task_is_not_shown() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("harry"));
+        sibling(&conn, "tj-u", "Castle", Some("harry"), 1);
+        let mut refused = ev_at("tj-u", EventType::Rejection, "No castle map. Too big.", 2);
+        refused.meta = serde_json::json!({ "why": "w", "decided_by": "user" });
+        put(&conn, &refused);
+        let mut newer = ev_at(
+            "tj-u",
+            EventType::Decision,
+            "Use the castle map. It fits now.",
+            3,
+        );
+        newer.meta = serde_json::json!({ "why": "w", "decided_by": "user" });
+        newer.supersedes = Some(refused.event_id.clone());
+        put(&conn, &newer);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let others = section(&brief.text, "From other tasks");
+        assert!(others.contains("Use the castle map."), "{others}");
+        assert!(!others.contains("No castle map."), "{others}");
+    }
+
+    #[test]
     fn a_closed_task_of_the_same_topic_shows_its_decisions() {
         let (_d, conn) = db();
         line_with_task(&conn, Some("harry"));
@@ -1927,6 +1971,38 @@ mod tests {
     }
 
     #[test]
+    fn marking_rules_never_hides_the_others_from_the_brief() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("templates"));
+        let mut ids = Vec::new();
+        for i in 0..10 {
+            let text = format!(
+                "Template rule {i:02}. {}",
+                "Long reasoning here. ".repeat(38)
+            );
+            ids.push(rule(&conn, "tj-line", &text, &[], Some("templates"), i + 1).event_id);
+        }
+        for i in 0..20 {
+            let text = format!("Plain rule {i:02}. More.");
+            ids.push(rule(&conn, "tj-line", &text, &[], None, i + 20).event_id);
+        }
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        for id in &ids {
+            assert!(decisions.contains(id.as_str()), "{id}:\n{decisions}");
+        }
+        assert!(decisions.chars().count() <= BRIEF_LINE_DECISIONS_CAP + 30);
+        // A rule about the task with no room left to show it in full keeps
+        // its first sentence and its mark.
+        assert!(
+            decisions.contains("Template rule 00. [templates] (user)\n"),
+            "{decisions}"
+        );
+        assert!(brief.metadata.truncated);
+    }
+
+    #[test]
     fn many_line_decisions_are_capped() {
         let (_d, conn) = db();
         open_line(&conn, "tj-line", "Auth");
@@ -1944,7 +2020,7 @@ mod tests {
         assert!(shown > 0 && shown < 120, "{shown}");
         assert!(
             decisions.contains(&format!(
-                "- … {} older line decisions: task_pack(\"tj-line\")\n",
+                "- … {} more line rules: task_pack(\"tj-line\")\n",
                 120 - shown
             )),
             "{decisions}"

@@ -72,9 +72,11 @@ classifier and everything that only served them are gone.
   print where the work stopped and what is next, the rules of the line, the
   decisions and rejections of the line's other tasks, and the task's history with
   the latest 15 entries in full. The line's rules about the task's topic or files
-  come in full with their why and their mark, the rules with no mark by their first
-  sentence, and the rest are counted by topic on one line (`task_pack` on the line
-  gives them all). "From other tasks" lists the decisions and rejections of the
+  come in full with their why and their mark, as many as fit, and the rest of them
+  by their first sentence with their mark; the rules with no mark come by their
+  first sentence, and the rules of other topics are counted by topic on one line
+  (`task_pack` on the line gives them all). Marking a rule never pushes another out
+  of the brief. "From other tasks" lists the decisions and rejections of the
   line's other tasks, open or closed, of the same topic or about the same files,
   newest first. The brief of a line groups its tasks by topic. The brief is at most
   12,000 characters; `full` is at most 32 KiB. The mod puts it in the prompt's
@@ -121,7 +123,8 @@ classifier and everything that only served them are gone.
   agent gets the same from `task_search` with `about`.
 - **`task-journal decisions`** lists decisions and rejections, newest first;
   `--by agent` shows the calls the agent made without the user, to review them;
-  `--rules` lists only the lines' own, and `--unmarked` only the ones with no mark.
+  `--rules` lists only the lines' own, and `--unmarked` every one with no mark,
+  past the default limit of 20.
   `--since` takes a day or a time, `--all-projects` reads every project.
 - **Secrets stay out of the journal.** Before an entry is written, keys and
   tokens of known formats (AWS, GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe,

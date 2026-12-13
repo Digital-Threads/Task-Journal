@@ -228,23 +228,28 @@ pub struct Rule {
     pub topic: Option<String>,
 }
 
+/// The SQL condition that keeps a decision or rejection `e` (left-joined to
+/// its `decisions` row as `d`) that still stands: not corrected, not retired,
+/// and named in no `supersedes`. The replaced ids are listed once, not looked
+/// up again for each row, so a journal of thousands of entries stays fast.
+pub(crate) const IN_FORCE: &str = "e.corrected_by IS NULL
+   AND (d.status IS NULL OR d.status = 'active')
+   AND e.event_id NOT IN (
+     SELECT json_extract(s.detail, '$.supersedes') FROM events_index s
+     WHERE s.corrected_by IS NULL AND json_extract(s.detail, '$.supersedes') IS NOT NULL)";
+
 /// The decisions and rejections of open lines that still stand (none
 /// corrected or replaced them) and whose mark has files, newest first.
 pub fn rules(conn: &Connection) -> anyhow::Result<Vec<Rule>> {
     let rows: Vec<(String, String, String, Option<String>)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT e.event_id, e.task_id, t.title, e.detail FROM events_index e
              JOIN tasks t ON t.task_id = e.task_id
              LEFT JOIN decisions d ON d.decision_id = e.event_id
              WHERE t.kind = 'line' AND t.status = 'open'
-               AND e.type IN ('decision', 'rejection') AND e.corrected_by IS NULL
-               AND (d.status IS NULL OR d.status = 'active')
-               AND NOT EXISTS (
-                 SELECT 1 FROM events_index s
-                 WHERE s.corrected_by IS NULL
-                   AND json_extract(s.detail, '$.supersedes') = e.event_id)
-             ORDER BY e.timestamp DESC, e.event_id DESC",
-        )?
+               AND e.type IN ('decision', 'rejection') AND {IN_FORCE}
+             ORDER BY e.timestamp DESC, e.event_id DESC"
+        ))?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
 
@@ -597,6 +602,52 @@ mod tests {
         assert_eq!(from_root("/r/app", "src/a.rs"), "src/a.rs");
         assert_eq!(from_root("/r/app", "/r/app-old/x.rs"), "/r/app-old/x.rs");
         assert_eq!(from_root("/r/app", "/etc/hosts"), "/etc/hosts");
+    }
+
+    #[test]
+    fn rules_stay_fast_on_a_large_journal() {
+        let (_d, conn) = db();
+        put(
+            &conn,
+            &opened(
+                "line",
+                serde_json::json!({ "title": "World", "kind": "line" }),
+            ),
+        );
+        put(
+            &conn,
+            &opened(
+                "t",
+                serde_json::json!({ "title": "T", "parent_id": "line" }),
+            ),
+        );
+        for i in 0..30 {
+            put(
+                &conn,
+                &decided("line", &format!("Rule {i}"), &["templates/"], None, i),
+            );
+        }
+        // The entries of a project two months into its journal.
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..8_000 {
+            conn.execute(
+                "INSERT INTO events_index(event_id, task_id, type, timestamp, detail)
+                 VALUES (?1, 't', 'decision', '2026-01-02T00:00:00.000Z', '{\"why\":\"w\"}')",
+                [format!("bulk-{i:05}")],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+
+        let started = std::time::Instant::now();
+        let found = rules(&conn).unwrap();
+
+        assert_eq!(found.len(), 30);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

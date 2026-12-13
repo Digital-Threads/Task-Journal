@@ -4572,6 +4572,35 @@ fn decisions_lists_the_unmarked_rules() {
 }
 
 #[test]
+fn decisions_lists_every_unmarked_rule() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let (line, _task) = line_and_task(xdg.path(), proj.path());
+    for i in 0..25 {
+        decide(
+            xdg.path(),
+            proj.path(),
+            &line,
+            &format!("Rule {i:02}"),
+            "user",
+            "",
+        );
+    }
+
+    let unmarked = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["decisions", "--rules", "--unmarked"],
+    );
+    for i in 0..25 {
+        assert!(unmarked.contains(&format!("Rule {i:02}")), "{unmarked}");
+    }
+
+    let latest = tj_out(xdg.path(), proj.path(), &["decisions", "--rules"]);
+    assert!(!latest.contains("Rule 00"), "{latest}");
+}
+
+#[test]
 fn rules_prints_the_root_and_the_rules() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let proj = assert_fs::TempDir::new().unwrap();

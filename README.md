@@ -33,7 +33,7 @@ The border renders; the name block overflows on narrow cards.
 Next: Wrap the name block and re-run the preview tests.
 
 ## Line decisions
-In full: the rules about this task's topic or files; first sentence: the rules with no mark. All in full: task_pack("tj-qpdkkzkq6a")
+In full: the rules about this task's topic or files, as many as fit; first sentence: the rest of them and the rules with no mark. All in full: task_pack("tj-qpdkkzkq6a")
 - 01M9RFN3DH0EHKC6NN6YQSNPBH Every template lives in factory/blocks/<slug>/ and is built from the same block list. [templates · factory/blocks/] (together)
   Why: One block list keeps every template in step when a block changes.
 - 01M9RFN9AGJ9YD3F1XD6975X2W Names are set in each template's own font. (user)
@@ -148,8 +148,10 @@ the session to another task, and after a compaction. A session that comes back t
 task whose brief it read gets only the entries written since; after a compaction or
 on resume it gets the whole brief again. The brief says on which day the latest
 checkpoint was recorded and how many entries came after it. The line's rules about
-the task's topic or files come in full with their why, the rules with no mark by
-their first sentence, and the rest are counted by topic on one line. "From other
+the task's topic or files come in full with their why, as many as fit, and the rest
+of them by their first sentence with their mark; the rules with no mark come by
+their first sentence, and the rules of other topics are counted by topic on one
+line. Marking a rule never pushes another out of the brief. "From other
 tasks" lists the decisions and rejections of the line's other tasks, open or
 closed, of the same topic or about the same files. It is not in the system
 prompt, so the prompt cache stays intact.
@@ -270,7 +272,7 @@ Run `task-journal --help`, or `task-journal <command> --help`.
 | `close`, `reopen` | Close a task with an outcome, or reopen it |
 | `search` | Full-text search (`--type`, `--all-projects`, `--archive`) |
 | `why` | The tasks about a file, commit, PR or tracker id, then the decisions and rejections about it, newest first, with their why |
-| `decisions` | Decisions and rejections, newest first (`--by agent\|user\|together`, `--since`, `--all-projects`; `--rules` for the lines' own, `--unmarked` for the ones with no mark) |
+| `decisions` | Decisions and rejections, newest first, the latest 20 (`--limit`) (`--by agent\|user\|together`, `--since`, `--all-projects`; `--rules` for the lines' own, `--unmarked` for every one with no mark) |
 | `events list` | Show the latest events |
 | `export` | Export tasks as Markdown, JSON or HTML, secrets masked and the home folder as `~` (`--format sqlite` is a full copy) |
 | `rebuild-state` | Rebuild the SQLite state from the log |
