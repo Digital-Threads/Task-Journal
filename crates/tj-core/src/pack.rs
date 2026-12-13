@@ -417,9 +417,15 @@ fn render_where_we_are(
         clipped,
     );
     let mut out = String::from("\n## Where we are\n");
-    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(&at) {
-        let day = at.with_timezone(&chrono::Local).date_naive();
-        out.push_str(&format!("{}\n", recorded(day, today())));
+    if let Ok(when) = chrono::DateTime::parse_from_rfc3339(&at) {
+        let day = when.with_timezone(&chrono::Local).date_naive();
+        let since: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events_index
+             WHERE task_id=?1 AND corrected_by IS NULL AND timestamp > ?2",
+            rusqlite::params![task_id, at],
+            |r| r.get(0),
+        )?;
+        out.push_str(&format!("{}\n", recorded(day, today(), since)));
     }
     out.push_str(&format!("{text}\n"));
     let next = parse_detail(detail)
@@ -440,16 +446,22 @@ fn today() -> chrono::NaiveDate {
     chrono::Local::now().date_naive()
 }
 
-/// When a checkpoint was written, and how long ago: `Recorded 2026-12-13,
-/// 3 days ago.` A day after `today` (a clock set back) reads as today.
-fn recorded(day: chrono::NaiveDate, today: chrono::NaiveDate) -> String {
+/// When a checkpoint was written, how long ago, and how many entries the
+/// task got after it: `Recorded 2026-12-13, 3 days ago; 5 entries since.`
+/// A day after `today` (a clock set back) reads as today.
+fn recorded(day: chrono::NaiveDate, today: chrono::NaiveDate, since: i64) -> String {
     let age = match (today - day).num_days() {
         ..=0 => "today".to_string(),
         1 => "yesterday".to_string(),
         n => format!("{n} days ago"),
     };
+    let after = match since {
+        ..=0 => String::new(),
+        1 => "; 1 entry since".to_string(),
+        n => format!("; {n} entries since"),
+    };
 
-    format!("Recorded {day}, {age}.")
+    format!("Recorded {day}, {age}{after}.")
 }
 
 /// The cache's `format`: the program's version and the day of rendering.
@@ -1297,22 +1309,29 @@ mod tests {
     fn recorded_reads_today_yesterday_and_days_ago() {
         let day = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
 
-        assert_eq!(recorded(day(13), day(13)), "Recorded 2026-12-13, today.");
+        assert_eq!(recorded(day(13), day(13), 0), "Recorded 2026-12-13, today.");
         assert_eq!(
-            recorded(day(12), day(13)),
+            recorded(day(13), day(13), 1),
+            "Recorded 2026-12-13, today; 1 entry since."
+        );
+        assert_eq!(
+            recorded(day(12), day(13), 0),
             "Recorded 2026-12-12, yesterday."
         );
         assert_eq!(
-            recorded(day(10), day(13)),
+            recorded(day(10), day(13), 0),
             "Recorded 2026-12-10, 3 days ago."
         );
-        assert_eq!(recorded(day(14), day(13)), "Recorded 2026-12-14, today.");
+        assert_eq!(recorded(day(14), day(13), 0), "Recorded 2026-12-14, today.");
     }
 
     #[test]
     fn where_we_are_says_when_it_was_recorded() {
         let (_d, conn) = db();
-        open_task(&conn, "tj-t", "T");
+        // Opened before the checkpoint, as a task always is.
+        let mut open = ev_at("tj-t", EventType::Open, "x", 0);
+        open.meta = serde_json::json!({ "title": "T" });
+        put(&conn, &open);
         let mut cp = ev("tj-t", EventType::Checkpoint, "Stopped at step two");
         cp.timestamp = "2026-01-01T12:00:00.000Z".into();
         put(&conn, &cp);
@@ -1325,6 +1344,19 @@ mod tests {
             "{here}"
         );
         assert!(here.contains(" days ago.\nStopped at step two"), "{here}");
+
+        // Work written after the checkpoint is counted: the checkpoint may be stale.
+        for text in ["Found the cause", "Fixed it"] {
+            let mut later = ev("tj-t", EventType::Finding, text);
+            later.timestamp = "2026-01-02T09:00:00.000Z".into();
+            put(&conn, &later);
+        }
+        let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let here = section(&pack.text, "Where we are");
+        assert!(
+            here.contains(" days ago; 2 entries since.\nStopped at step two"),
+            "{here}"
+        );
     }
 
     #[test]
