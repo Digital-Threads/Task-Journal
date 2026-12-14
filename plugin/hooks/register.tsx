@@ -97,7 +97,7 @@ const BUDGET_SPARE_MS = 1_000
 const NOTE_RULES = 5
 
 // A capture under way, and how to abort its fork.
-type Capture = { done: Promise<void>; stop: AbortController }
+type Capture = { done: Promise<Outcome>; stop: AbortController }
 
 // How a capture ended: it wrote (the mark moved), it failed (one log line, the
 // memory as it was), or there was nothing to do (nothing to fork, or a /clear
@@ -485,6 +485,8 @@ function startCapture($: EngineInterface): Capture {
     .then(outcome => {
       // A work moment does not end the pause: only CAPTURE_EVERY more prompts do.
       if (outcome === 'failed') mod.pausedUntil = mod.prompts + CAPTURE_EVERY
+
+      return outcome
     })
     .finally(() => {
       timer.cancel()
@@ -496,7 +498,7 @@ function startCapture($: EngineInterface): Capture {
 }
 
 // Waits for `work` at most `ms`; resolves whether it finished in time.
-function within($: EngineInterface, work: Promise<void>, ms: number): Promise<boolean> {
+function within($: EngineInterface, work: Promise<unknown>, ms: number): Promise<boolean> {
   return new Promise(resolve => {
     const timer = $.clock.after(ms, () => resolve(false))
     void work.then(() => {
@@ -680,13 +682,14 @@ async function rulesFor($: EngineInterface, file: string, agentId: string | unde
 // still bounds it). A capture already under way (a turn end's) is waited for
 // first. Its calls are not this hook's, so that wait counts against the
 // hook's budget (`budgetMs` left) and stops short of it. Once it is done, the
-// turns after its mark are captured too, in what is left of COMPACT_WAIT_MS.
+// turns after its mark are captured too, in what is left of COMPACT_WAIT_MS,
+// unless it failed: a second fork at once would most likely fail the same way.
 async function captureFirst($: EngineInterface, budgetMs: number): Promise<void> {
   const started = await $.clock.now()
   const running = mod.capturing
   if (running !== null) {
     await within($, running.done, Math.max(0, Math.min(COMPACT_WAIT_MS, budgetMs - BUDGET_SPARE_MS)))
-    if (mod.capturing !== null) return
+    if (mod.capturing !== null || (await running.done) === 'failed') return
   }
 
   const memory = await recall($)

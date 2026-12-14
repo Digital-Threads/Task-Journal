@@ -54,7 +54,8 @@ classifier and everything that only served them are gone.
   capture writes gets the branch, commit and PR of the checkout only within 15
   minutes of its segment's end. A rewind drops the files, commits and PRs gathered
   since the last capture from the next one's facts; the capture still reads the
-  turns kept. A session can move between
+  turns kept. A compaction that finds a capture under way waits for it, and starts
+  no second one at once if it failed. A session can move between
   tasks, and each entry goes to its own task; new tasks of one capture that name
   the same new line share it. The model is asked for a checkpoint on every task
   whose work moved in the segment (an entry, a change, a commit), with entries or

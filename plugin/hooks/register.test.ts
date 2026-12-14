@@ -1271,6 +1271,30 @@ describe('capturing the conversation', () => {
     expect(seen.compacted).toEqual([{ instructions: expect.stringContaining('tj-abc'), forks: 2 }])
   })
 
+  test('a compaction during a capture that fails does not fork again at once', async ($, on) => {
+    const answers: ((reply: unknown) => void)[] = []
+    const seen = attach(on, {
+      active: () => TASK,
+      forked: () => new Promise((resolve) => answers.push(resolve)),
+    })
+    await $.session.start(START)
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+    expect(seen.forks).toHaveLength(1)
+
+    await submit($, 'Also check the cache')
+    const compacting = $.session.compact(COMPACT)
+    await seen.clock.settle()
+    answers[0]?.({ isAnswered: true, text: 'Nothing worth keeping.', usage: {} })
+    await seen.clock.settle()
+    answers[1]?.({ isAnswered: true, text: '{"tasks": []}', usage: {} })
+    await compacting
+
+    expect(seen.forks).toHaveLength(1)
+    expect(seen.compacted).toEqual([{ instructions: expect.stringContaining('tj-abc'), forks: 1 }])
+  })
+
   test('a commit and a prompt that land while a capture runs survive it and trigger the next', async ($, on) => {
     let answer = () => {}
     const seen = attach(on, {
