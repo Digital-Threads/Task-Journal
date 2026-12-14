@@ -866,7 +866,8 @@ export function isTail(value: unknown): value is Tail {
     typeof v.project === 'string' &&
     typeof v.cwd === 'string' &&
     typeof v.at === 'number' &&
-    (v.pinned === undefined || v.pinned === null || typeof v.pinned === 'string')
+    (v.pinned === undefined || v.pinned === null || typeof v.pinned === 'string') &&
+    (v.tries === undefined || typeof v.tries === 'number')
   )
 }
 

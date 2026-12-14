@@ -53,6 +53,8 @@ export type Tail = {
   at: number
   // The task the session was pinned to; absent on a tail kept by an earlier build.
   pinned?: string | null
+  // How many of its captures failed; absent before the first. The third drops it.
+  tries?: number
 }
 
 declare module 'claude-code' {

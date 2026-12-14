@@ -66,7 +66,8 @@ classifier and everything that only served them are gone.
 - **The tail of a session.** When a session ends or `/clear` runs before the last
   capture, the mod keeps the tail and captures it later: at once after `/clear`, at
   the next start in the same project after a session end. A tail older than 7
-  days is dropped.
+  days is dropped, and so is one whose capture failed 3 times (each try is a
+  model call).
 - **Attaching a session to its task.** On a session's first prompt (typed, sent
   from a phone, or handed over by `claude -p` or another Agent SDK host),
   `task-journal candidates` lists up to 8 open tasks and lines by branch name,

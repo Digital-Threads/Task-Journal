@@ -175,8 +175,12 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
   return 'done'
 }
 
+// The failed captures a tail gets: each costs a model call, at a session start.
+const TAIL_TRIES = 3
+
 // The tails of `project`: claimed, then captured one by one. A tail whose
-// transcript is gone is forgotten; one that failed goes back to the list.
+// transcript is gone is forgotten; one that failed goes back to the list,
+// until its capture failed TAIL_TRIES times.
 async function sweep($: EngineInterface, cli: Cli, project: string): Promise<void> {
   const taken = await claim($, project, await $.session.id())
 
@@ -189,9 +193,12 @@ async function sweep($: EngineInterface, cli: Cli, project: string): Promise<voi
     }
 
     // A tail that cannot go back is lost, but not the ones after it.
-    if (outcome === 'failed') {
+    const tries = (tail.tries ?? 0) + 1
+    if (outcome === 'failed' && tries >= TAIL_TRIES) {
+      $.ui.log(`task-journal: the tail of session ${tail.session} is dropped: its capture failed ${tries} times`)
+    } else if (outcome === 'failed') {
       try {
-        await keep($, tail)
+        await keep($, { ...tail, tries })
       } catch (err) {
         $.ui.log(`task-journal: putting a tail back failed (${String(err)})`)
       }

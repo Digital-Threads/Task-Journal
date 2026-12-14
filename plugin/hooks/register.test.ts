@@ -1644,9 +1644,19 @@ describe("a session's tail", () => {
     await seen.clock.settle()
 
     expect(captures(seen)).toHaveLength(1)
-    expect(storedTails(seen)).toEqual([TAIL])
+    expect(storedTails(seen)).toEqual([{ ...TAIL, tries: 1 }])
     expect(seen.logged).toHaveLength(1)
     expect(seen.logged[0]).toContain('writing the tail capture failed')
+  })
+
+  test('a tail whose capture failed three times is dropped', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [{ ...TAIL, tries: 2 }], reply: 'I cannot say.' })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    expect(storedTails(seen)).toEqual([])
+    expect(seen.logged).toContain('task-journal: the tail of session session-0 is dropped: its capture failed 3 times')
   })
 
   test('a model that gives no JSON keeps the tail', async ($, on) => {
@@ -1656,7 +1666,7 @@ describe("a session's tail", () => {
     await seen.clock.settle()
 
     expect(captures(seen)).toHaveLength(0)
-    expect(storedTails(seen)).toEqual([TAIL])
+    expect(storedTails(seen)).toEqual([{ ...TAIL, tries: 1 }])
     expect(seen.logged).toEqual(['task-journal: the tail capture failed (the reply held no capture JSON): "I cannot say."'])
     expect(failures(seen)).toEqual([
       ['task-journal', 'capture', '--session', 'session-0', '--from', TAIL.from, '--to', TAIL_EXCERPT.to, '--failed', 'the tail capture failed (the reply held no capture JSON): "I cannot say."'],
@@ -1679,7 +1689,7 @@ describe("a session's tail", () => {
     await seen.clock.advance(1)
     await seen.clock.settle()
 
-    expect(storedTails(seen)).toEqual([TAIL])
+    expect(storedTails(seen)).toEqual([{ ...TAIL, tries: 1 }])
     expect(seen.logged).toEqual(['task-journal: the tail capture got no reply (aborted)'])
   })
 
