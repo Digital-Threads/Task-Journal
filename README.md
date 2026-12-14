@@ -373,6 +373,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 claude plugin validate --strict plugin
+claude plugin test plugin
 ```
 
 Smoke test scripts live in `.beads/hooks/` (used by phased dev work; see

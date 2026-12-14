@@ -43,6 +43,23 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
+  mod:
+    name: mod (claude plugin validate + test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Claude Code
+        # The lowest version plugin.json's engines admits: the mod is checked
+        # against the oldest Claude Code it claims to run on.
+        run: npm install -g @anthropic-ai/claude-code@2.1.346
+
+      - name: claude plugin validate --strict
+        run: claude plugin validate --strict plugin
+
+      - name: claude plugin test
+        run: claude plugin test plugin
+
   msrv:
     name: msrv (rust 1.89)
     runs-on: ubuntu-latest
