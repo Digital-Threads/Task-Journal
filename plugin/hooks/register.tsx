@@ -700,6 +700,10 @@ export const register: Register = (on, options) => {
     mod.cwd = e.cwd
     mod.rules = null
     mod.hasRulesFailed = false
+    // A reload runs session.start again, maybe inside a turn whose start the
+    // module's new copy never saw. Busy may also be a background agent alone:
+    // then the next turn's end sets it right.
+    mod.isTurnRunning = (await $.session.info()).state?.status === 'busy'
     await refresh($)
 
     // Tails the sessions before this one left in the project; in a session

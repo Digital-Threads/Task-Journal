@@ -25,6 +25,7 @@ function session(on: On, stdout: () => string, logged: string[] = [], id: () => 
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: id() }))
   on('session.surfaces', () => ({ value: ['terminal'] }) as never)
+  on('session.info', () => ({ value: { transcriptPath: '' } }) as never)
   on('process.run', () => ({ value: ran(stdout()) }))
   on('ui.log', (_$, e, next) => {
     logged.push(e.text)
@@ -212,6 +213,8 @@ type Beneath = {
   rulesRoots?: string[]
   // Where the session is drawn; a terminal when not given, none in a plain `claude -p` run.
   surfaces?: string[]
+  // What the session is doing, as `$.session.info()` tells it; absent when not given.
+  status?: 'busy' | 'waiting' | 'idle'
 }
 
 // The session began at STARTED, and the mocked clock stands at NOW.
@@ -319,7 +322,7 @@ function attach(on: On, beneath: Beneath = {}) {
 
     return { value: { isAnswered: true, text: beneath.forked ?? '{"tasks": []}', usage: {} } } as never
   })
-  on('session.info', () => ({ value: { transcriptPath: TRANSCRIPT } }) as never)
+  on('session.info', () => ({ value: { transcriptPath: TRANSCRIPT, ...(beneath.status === undefined ? {} : { state: { status: beneath.status } }) } }) as never)
   on('session.model', () => ({ value: 'sonnet' }))
   on('fs.exists', (_$, e) => ({ value: !(beneath.missing ?? []).includes(e.path) }))
   on('session.usage', () => ({ value: { startedAt: Date.parse(STARTED), context: {}, rateLimits: [] } }) as never)
@@ -877,6 +880,28 @@ describe('capturing the conversation', () => {
 
     expect(seen.memory).toMatchObject({ workDone: false, prompts: 3 })
     expect(seen.forks).toHaveLength(0)
+  })
+
+  test("a subagent's turn is no activity of the main thread", async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+
+    await $.turn.start({ text: 'Look into the cache', turnId: 'turn-a', agentId: 'agent-1' } as never)
+
+    expect(seen.memory?.hasActivity ?? false).toBe(false)
+    expect(seen.memory?.anchor ?? null).toBe(null)
+  })
+
+  test('a mod reloaded mid-turn still knows the turn runs: the rest of it opens the next segment', async ($, on) => {
+    // A reload runs session.start again; the turn that was running started before it.
+    const seen = attach(on, { active: () => TASK, status: 'busy', memory: { ...FRESH, pinned: 'tj-abc', prompts: 1, hasActivity: true } })
+    await $.session.start(START)
+
+    await $.session.compact(COMPACT)
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
+    expect(seen.memory).toMatchObject({ capturedTo: NOW, hasActivity: true, anchor: null })
   })
 
   test('the last answer goes into the capture prompt', async ($, on) => {
