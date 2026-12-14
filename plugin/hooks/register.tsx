@@ -674,20 +674,22 @@ async function rulesFor($: EngineInterface, file: string, agentId: string | unde
 // is not aborted: its fork went out with the conversation before the summary,
 // and on a long conversation it answers after that wait (CAPTURE_TIMEOUT_MS
 // still bounds it). A capture already under way (a turn end's) is waited for
-// instead of a second. Its calls are not this hook's, so that wait counts
-// against the hook's budget (`budgetMs` left) and stops short of it.
+// first. Its calls are not this hook's, so that wait counts against the
+// hook's budget (`budgetMs` left) and stops short of it. Once it is done, the
+// turns after its mark are captured too, in what is left of COMPACT_WAIT_MS.
 async function captureFirst($: EngineInterface, budgetMs: number): Promise<void> {
+  const started = await $.clock.now()
   const running = mod.capturing
   if (running !== null) {
     await within($, running.done, Math.max(0, Math.min(COMPACT_WAIT_MS, budgetMs - BUDGET_SPARE_MS)))
-
-    return
+    if (mod.capturing !== null) return
   }
 
   const memory = await recall($)
   if ((!memory.hasActivity && memory.prompts === 0 && !memory.workDone) || (await current($)) === null) return
 
-  await within($, startCapture($).done, COMPACT_WAIT_MS)
+  const left = COMPACT_WAIT_MS - ((await $.clock.now()) - started)
+  await within($, startCapture($).done, Math.max(0, left))
 }
 
 export const register: Register = (on, options) => {
