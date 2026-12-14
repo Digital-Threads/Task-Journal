@@ -900,6 +900,23 @@ describe('capturing the conversation', () => {
     expect(seen.forks).toHaveLength(1)
   })
 
+  test('a failing check piped to head with its summary cut off is not taken for fixed', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    let output = 'test result: FAILED. 2 passed; 1 failed'
+    on('tool.call', () => ({ result: { stdout: output, stderr: '' } }) as never)
+    await $.session.start(START)
+    await submit($)
+
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace 2>&1 | tail -5' } as never)
+    output = '   Compiling app v0.1.0\n     Running unittests'
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace 2>&1 | head -2' } as never)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.memory).toMatchObject({ failing: ['cargo test --workspace'], workDone: false })
+    expect(seen.forks).toHaveLength(0)
+  })
+
   test('subagent turns never capture', async ($, on) => {
     const seen = attach(on, { active: () => TASK })
     bash(on)

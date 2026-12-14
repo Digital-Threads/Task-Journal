@@ -308,6 +308,16 @@ describe('hasCheckFailed', () => {
     expect(hasCheckFailed('claude plugin test . | tail -3', false, ' 170 pass\n 1 fail')).toBe(true)
     expect(hasCheckFailed('pytest -q | tail -1', false, '2 failed, 10 passed in 0.5s')).toBe(true)
     expect(hasCheckFailed('pytest -q | tail -1', false, '12 passed in 0.5s')).toBe(false)
+    expect(hasCheckFailed('cargo clippy 2>&1 | tail -2', false, '    Finished `dev` profile [unoptimized] target(s) in 3.1s')).toBe(false)
+  })
+
+  test('a piped check whose output shows neither a failure nor a pass is not known', () => {
+    expect(hasCheckFailed('cargo test 2>&1 | head -40', false, '   Compiling a v0.1.0\n     Running unittests')).toBe(null)
+    expect(hasCheckFailed('npx tsc -p . | tail -3', false, '')).toBe(null)
+  })
+
+  test('a check continued on the next line with a backslash is one part', () => {
+    expect(hasCheckFailed('cargo test \\\n  --workspace', true, '')).toBe(true)
   })
 })
 
@@ -353,6 +363,9 @@ describe('checkOf', () => {
     expect(checkOf('bunx -p typescript@5 tsc -p .')).toBe('bunx -p typescript@5 tsc -p .')
     expect(checkOf('cargo fmt --all && cargo clippy -- -D warnings && cargo test')).toBe('cargo clippy -- -D warnings && cargo test')
     expect(checkOf('pytest -k "a | b"')).toBe('pytest -k "a | b"')
+    expect(checkOf('cargo test \\\n  --workspace')).toBe('cargo test --workspace')
+    expect(checkOf('(cd crates && cargo test)')).toBe('cargo test')
+    expect(checkOf('cargo test &> /tmp/log')).toBe('cargo test')
   })
 
   test('a command is kept trimmed, its spaces one', () => {

@@ -432,13 +432,25 @@ const CHECK_FAILED = [
   /^npm ERR!/m,
 ]
 
+// What a test run or build that passed prints: a piped check is known to
+// pass only by it (`| head` may cut off the summary).
+const CHECK_PASSED = [
+  /\btest result: ok\b/,
+  /^\s*Finished\b/m,
+  /\b\d+ (?:pass|passed|passing)\b/,
+  /^ok\s/m,
+  /^PASS\b/m,
+  /\bBUILD SUCCESS(?:FUL)?\b/,
+]
+
 interface Part {
   text: string
   // The operator after the part: `&&`, `||`, `|`, `;`, or '' at the end.
   then: string
 }
 
-// A command's parts, split at `&&`, `||`, `|`, `;` and line ends outside quotes.
+// A command's parts, split at `&&`, `||`, `|`, `;` and line ends outside quotes;
+// a backslash before a line end continues the line.
 function partsOf(command: string): Part[] {
   const parts: Part[] = []
   let text = ''
@@ -453,6 +465,12 @@ function partsOf(command: string): Part[] {
       }
       if (c === quote) quote = ''
       text += c
+      continue
+    }
+    if (c === '\\') {
+      const next = command.charAt(i + 1)
+      text += next === '\n' ? ' ' : c + next
+      i++
       continue
     }
     if (c === '"' || c === "'") quote = c
@@ -471,10 +489,15 @@ function partsOf(command: string): Part[] {
   return parts
 }
 
+// A part without the brackets of a subshell around it: `(cd a && cargo test)`.
+function bare(text: string): string {
+  return text.trim().replace(/^\(+\s*/, '').replace(/\s*\)+$/, '')
+}
+
 // Whether a part of a command tests or builds: by the program it runs, not by
 // a word in it (`cat jest.config.js` is no check).
 function isCheckPart(text: string): boolean {
-  const words = text.trim().split(/\s+/).filter((w) => !/^\w+=/.test(w))
+  const words = bare(text).split(/\s+/).filter((w) => !/^\w+=/.test(w))
   const program = (words[0] ?? '').split('/').pop() ?? ''
 
   return (CHECK_PROGRAMS.has(program) || RUNNERS.has(program)) && CHECKS.some((pattern) => pattern.test(text))
@@ -488,21 +511,24 @@ function isCheckPart(text: string): boolean {
 export function checkOf(command: string): string | null {
   const checks = partsOf(command)
     .filter((p) => isCheckPart(p.text))
-    .map((p) => normalizeCommand(p.text.replace(/\s*\d*[<>]>?&?\s*\S+/g, '')))
+    .map((p) => normalizeCommand(bare(p.text).replace(/\s*(?:\d+|&)?[<>]>?&?\s*\S+/g, '')))
 
   return checks.length === 0 ? null : checks.join(' && ')
 }
 
 /**
- * Whether a check failed. The tool's error is the exit status of the
- * command's last part: it tells when each checking part ends the command or
- * is followed by `&&`. A check piped on, or followed by `;` or `||`, failed
- * when its output says so.
+ * Whether a check failed; null when that is not known. The tool's error is
+ * the exit status of the command's last part: it tells when each checking
+ * part ends the command or is followed by `&&`. A check piped on, or followed
+ * by `;` or `||`, failed when its output says so, and passed when it says
+ * that instead.
  */
-export function hasCheckFailed(command: string, isError: boolean, output: string): boolean {
+export function hasCheckFailed(command: string, isError: boolean, output: string): boolean | null {
   const isStatusItsOwn = partsOf(command).every((p) => !isCheckPart(p.text) || p.then === '&&' || p.then === '')
+  if (isStatusItsOwn) return isError
+  if (CHECK_FAILED.some((pattern) => pattern.test(output))) return true
 
-  return isStatusItsOwn ? isError : CHECK_FAILED.some((pattern) => pattern.test(output))
+  return CHECK_PASSED.some((pattern) => pattern.test(output)) ? false : null
 }
 
 /** The hash `git commit` prints in `[<branch> <hash>]` (`(root-commit)` before it on a first commit), or null. */

@@ -118,8 +118,9 @@ const mod = {
   // The project the journal's state last named for this session, kept when a
   // later read fails: the session's tail is stored under it.
   project: null as string | null,
-  // Set when a /clear ended a session: the first read of the new session's
-  // state starts capturing the stored tails.
+  // Set when a /clear ended a session, or a session nobody sees started: the
+  // next read of the state of a session someone sees starts capturing the
+  // stored tails.
   isSweepDue: false,
   session: '',
   retryAt: 0,
@@ -451,10 +452,12 @@ async function noteCommand($: EngineInterface, raw: string, isError: boolean, ou
   const check = checkOf(raw)
   if (!isDone && check === null) return
 
-  const isFailed = check !== null && hasCheckFailed(raw, isError, output)
+  // A check whose result is not known (piped to `head`, its summary cut off)
+  // neither fails nor is fixed.
+  const failed = check === null ? null : hasCheckFailed(raw, isError, output)
   const wasFailing = check !== null && (await recall($)).failing.includes(check)
-  const isFixed = check !== null && !isFailed && wasFailing
-  const hasFailed = check !== null && isFailed && !wasFailing
+  const isFixed = failed === false && wasFailing
+  const hasFailed = failed === true && !wasFailing
   if (!isDone && !isFixed && !hasFailed) return
   if (!(await isSeen($))) return
 
@@ -920,7 +923,7 @@ export const register: Register = (on, options) => {
     // session_id is not the new session's by its entries. Closing the pinned
     // task lets the pin go; logging to another task does not move it.
     if (name === 'task_create') {
-      const pinned = createdTaskOf(ran.result)
+      const pinned = createdTaskOf(ran.result) ?? createdTaskOf(ran.text)
       await remember($, () => ({ pinned }))
     } else if (name === 'task_close' && args.task_id === (await recall($)).pinned) {
       await remember($, () => ({ pinned: null }))
