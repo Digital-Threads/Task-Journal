@@ -55,6 +55,8 @@ pub const BRIEF_CHECKPOINT_CAP: usize = 1_000;
 pub const BRIEF_NEXT_CAP: usize = 500;
 /// The text of one full History entry.
 pub const BRIEF_ENTRY_CAP: usize = 2_000;
+/// One passport line of a full History entry (Why, Rejected, Refs…).
+pub const BRIEF_PASSPORT_LINE_CAP: usize = 500;
 /// The whole `## Line decisions` section body: about 35 rules at one line
 /// each, as a long-lived line gathers.
 pub const BRIEF_LINE_DECISIONS_CAP: usize = 4_000;
@@ -259,10 +261,12 @@ impl Entry {
     }
 }
 
-/// The passport lines of an event, the ones it has.
-fn passport_lines(detail: &Detail) -> String {
+/// The passport lines of an event, the ones it has, each cut to `cap`
+/// characters.
+fn passport_lines(detail: &Detail, cap: usize, clipped: &mut bool) -> String {
     let p = passport::read(&detail.meta);
-    let mut out = String::new();
+    let mut lines = String::new();
+    let out = &mut lines;
 
     if let Some(why) = &p.why {
         out.push_str(&format!("Why: {why}\n"));
@@ -318,7 +322,10 @@ fn passport_lines(detail: &Detail) -> String {
         ));
     }
 
-    out
+    lines
+        .lines()
+        .map(|line| format!("{}\n", clip_inline(line, cap, clipped)))
+        .collect()
 }
 
 fn rationale(alt: &passport::Alternative) -> String {
@@ -385,7 +392,11 @@ fn history(
         entries.push(Entry {
             head: format!("\n### {ts} {ty} {id}\n"),
             text: clip_text(&text, mode.cap(BRIEF_ENTRY_CAP), clipped),
-            passport: passport_lines(&parse_detail(detail)),
+            passport: passport_lines(
+                &parse_detail(detail),
+                mode.cap(BRIEF_PASSPORT_LINE_CAP),
+                clipped,
+            ),
             line: format!("- {ts} {ty} {id}: {one_line}\n"),
         });
     }
@@ -1292,6 +1303,37 @@ mod tests {
         );
 
         assert!(history.contains(&expected), "{history}");
+    }
+
+    #[test]
+    fn a_brief_cuts_each_long_passport_line() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let long = "x".repeat(3_000);
+        let mut dec = ev_at("tj-t", EventType::Decision, "Use SQLite", 1);
+        dec.meta = serde_json::json!({
+            "why": long,
+            "decided_by": "agent",
+            "alternatives": [{"option": "Postgres", "chosen": false, "rationale": long}],
+            "grew_from": "the offline requirement"
+        });
+        put(&conn, &dec);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let history = section(&brief.text, "History");
+        for label in ["Why: ", "Rejected: "] {
+            let line = history.lines().find(|l| l.starts_with(label)).unwrap();
+            assert_eq!(line.chars().count(), BRIEF_PASSPORT_LINE_CAP, "{label}");
+            assert!(line.ends_with('…'), "{line}");
+        }
+        assert!(
+            history.contains("Grew from: the offline requirement\n"),
+            "{history}"
+        );
+        assert!(brief.metadata.truncated);
+
+        let full = assemble(&conn, "tj-t", PackMode::Full).unwrap();
+        assert!(full.text.contains(&format!("Why: {long}\n")));
     }
 
     #[test]
