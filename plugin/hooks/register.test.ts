@@ -207,6 +207,8 @@ type Beneath = {
   rules?: unknown[]
   // `task-journal rules` fails.
   isRulesFailing?: boolean
+  // The spellings of the root `task-journal rules` names; '/work' alone when not given.
+  rulesRoots?: string[]
 }
 
 // The session began at STARTED, and the mocked clock stands at NOW.
@@ -279,7 +281,9 @@ function attach(on: On, beneath: Beneath = {}) {
     if (command === 'rules') {
       if (beneath.isRulesFailing) return { value: { ...ran(''), exitCode: 1, stderr: 'Error: database is locked' } }
 
-      return { value: ran(JSON.stringify({ schema: 'tj-rules/1', root: '/work', rules: beneath.rules ?? [] })) }
+      const roots = beneath.rulesRoots ?? ['/work']
+
+      return { value: ran(JSON.stringify({ schema: 'tj-rules/1', root: roots[0], roots, rules: beneath.rules ?? [] })) }
     }
 
     if (command === 'capture') {
@@ -578,6 +582,17 @@ describe('attaching a session to its task', () => {
     expect(seen.memory).toMatchObject({ pinned: null })
   })
 
+  test('a prompt an SDK host hands over (claude -p, an IDE, the desktop app) is the user\'s', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+    await $.session.start(START)
+
+    await submit($, 'Fix the refresh bug', { kind: 'sdk' })
+
+    expect(seen.asked).toHaveLength(1)
+    expect(contextOf(seen, 0)?.join('\n')).toContain('# brief of tj-pick')
+    expect(seen.memory).toMatchObject({ prompts: 1, pinned: 'tj-pick' })
+  })
+
   test('a prompt that is not the user\'s own passes untouched', async ($, on) => {
     const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
     await $.session.start(START)
@@ -729,6 +744,20 @@ describe('capturing the conversation', () => {
 
     expect(seen.forks).toHaveLength(2)
     expect(String(seen.forks[1]?.prompt)).toContain('files: (none)\ncommits: (none)\nprs: (none)')
+  })
+
+  test('the files of a capture are given from the root the rules name', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, rulesRoots: ['/work/sub'] })
+    tools(on)
+    await $.session.start(START)
+    await submit($)
+
+    await read($, '/work/sub/templates/a.html')
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(String(seen.forks[0]?.prompt)).toContain('files: templates/a.html\n')
   })
 
   test('a failing then passing test run triggers a capture', async ($, on) => {
@@ -1769,6 +1798,47 @@ describe('line rules at the moment of work', () => {
 
     expect((await read($)).context).toEqual([noteOf('tj-r2')])
     expect(rulesCalls(seen)).toHaveLength(2)
+  })
+
+  test('a file under another spelling of the root gets the rule', async ($, on) => {
+    attach(on, { active: () => TASK, rules: [rule('tj-r1')], rulesRoots: ['/real/work', '/work'] })
+    tools(on)
+    await $.session.start(START)
+
+    expect((await read($, '/work/templates/a.html')).context).toEqual([noteOf('tj-r1')])
+  })
+
+  test('the rules are read again after the journal is written from Bash', async ($, on) => {
+    const rules = [rule('tj-r1')]
+    const seen = attach(on, { active: () => TASK, rules })
+    tools(on)
+    await $.session.start(START)
+    await read($)
+    rules.push(rule('tj-r2'))
+
+    await $.tool.call({ tool: 'Bash', command: 'task-journal mark tj-r2 --files templates/' } as never)
+
+    expect((await read($)).context).toEqual([noteOf('tj-r2')])
+    expect(rulesCalls(seen)).toHaveLength(2)
+  })
+
+  test('a failing rules call is logged once in a session, captures or not', async ($, on) => {
+    const seen = attach(on, {
+      active: () => TASK,
+      isRulesFailing: true,
+      forked: '{"tasks": [{"task": {"id": "tj-t"}, "entries": [{"type": "finding", "text": "x"}]}]}',
+    })
+    tools(on)
+    await $.session.start(START)
+    await read($)
+
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+    await read($)
+
+    expect(rulesCalls(seen)).toHaveLength(2)
+    expect(seen.logged.filter((l) => l.includes('line rules'))).toHaveLength(1)
   })
 
   test('a failing rules call adds nothing and is logged once', async ($, on) => {

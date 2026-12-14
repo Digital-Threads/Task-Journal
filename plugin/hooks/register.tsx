@@ -49,7 +49,8 @@ import {
   parseState,
   pickPrompt,
   prsOf,
-  relativeTo,
+  fromRoots,
+  isJournalWrite,
   rulesNote,
   sectionText,
   statusText,
@@ -147,9 +148,12 @@ const mod = {
   // After a failed capture, turn ends wait until `prompts` reaches this, so
   // a failure that lasts costs a fork every few prompts, not every turn.
   pausedUntil: 0,
-  // The rules of the project's open lines and the root their paths start
-  // from, read once from the CLI and again after the journal is written.
-  rules: null as Promise<{ root: string; rules: Rule[] }> | null,
+  // The rules of the project's open lines and every spelling of the root
+  // their paths start from, read once from the CLI and again after the
+  // journal is written.
+  rules: null as Promise<{ roots: string[]; rules: Rule[] }> | null,
+  // A failed read of the rules was logged in this session.
+  hasRulesFailed: false,
   // The rule ids each subagent got (the main thread's are in SessionMemory).
   shownByAgent: new Map<string, Set<string>>(),
 }
@@ -523,8 +527,11 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
     return 'failed'
   }
 
-  // Files inside the working copy are given from its root, as entries name them.
-  const files = signs.files.map((file) => (repo.root === null ? null : relativeTo(repo.root, file)) ?? file)
+  // Files inside the working copy are given from its root, as entries and the
+  // rules name them: the root the CLI names, else the repository's.
+  const { roots } = await rulesOf($)
+  const bases = roots.length > 0 ? roots : repo.root === null ? [] : [repo.root]
+  const files = signs.files.map((file) => fromRoots(bases, file) ?? file)
   const facts = { files, commits, prs }
   const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo, anchor: memory.anchor, facts })
   const reply = await $.model.fork({ prompt }, { signal })
@@ -593,16 +600,20 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 // The rules of the project's open lines, read from the CLI once and again only
 // after the journal is written, so a file read does not wait on the CLI each
 // time. A failed read is logged and counts as no rules until then.
-function rulesOf($: EngineInterface): Promise<{ root: string; rules: Rule[] }> {
+function rulesOf($: EngineInterface): Promise<{ roots: string[]; rules: Rule[] }> {
   mod.rules ??= (async () => {
     const result = await cli($, ['rules'])
     const read = result.kind === 'ok' ? parseRules(result.stdout) : null
     if (read !== null) return read
 
-    if (result.kind === 'ok') $.ui.log('task-journal: reading the line rules failed (they came in another schema)')
-    else logFailure($, 'reading the line rules', result)
+    // Logged once a session: an older CLI fails the same way after every write.
+    if (!mod.hasRulesFailed) {
+      mod.hasRulesFailed = true
+      if (result.kind === 'ok') $.ui.log('task-journal: reading the line rules failed (they came in another schema)')
+      else logFailure($, 'reading the line rules', result)
+    }
 
-    return { root: '', rules: [] }
+    return { roots: [], rules: [] }
   })()
 
   return mod.rules
@@ -613,8 +624,8 @@ function rulesOf($: EngineInterface): Promise<{ root: string; rules: Rule[] }> {
 // most NOTE_RULES go in a note; the rest are named and come with the next
 // call. Null when there is nothing new.
 async function rulesFor($: EngineInterface, file: string, agentId: string | undefined): Promise<string | null> {
-  const { root, rules } = await rulesOf($)
-  const rel = rules.length === 0 ? null : relativeTo(root, file)
+  const { roots, rules } = await rulesOf($)
+  const rel = rules.length === 0 ? null : fromRoots(roots, file)
   if (rel === null) return null
 
   const governing = rules.filter((r) => r.files.some((f) => covers(f, rel)))
@@ -671,6 +682,7 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     mod.cwd = e.cwd
     mod.rules = null
+    mod.hasRulesFailed = false
     await refresh($)
 
     // Tails the sessions before this one left in the project.
@@ -696,6 +708,7 @@ export const register: Register = (on, options) => {
 
     mod.isSweepDue = isCaptureOn && e.reason === 'clear'
     mod.hasWarned = false
+    mod.hasRulesFailed = false
     mod.state = null
     mod.project = null
     mod.session = ''
@@ -815,6 +828,10 @@ export const register: Register = (on, options) => {
       // and adds the line rules of a file read or changed as a note after it.
       const ran = await next(e)
       if (ran.deny !== undefined) return ran
+
+      // A journal written from the terminal (`task-journal mark`, say) may
+      // change the rules: they are read again at the next file.
+      if (e.tool === 'Bash' && ran.isError !== true && isJournalWrite(e.command)) mod.rules = null
 
       const file =
         e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write' ? e.file_path : e.tool === 'NotebookEdit' ? e.notebook_path : undefined

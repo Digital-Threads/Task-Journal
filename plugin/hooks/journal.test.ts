@@ -5,7 +5,9 @@ import {
   commitOf,
   compactInstruction,
   covers,
+  fromRoots,
   isCheckCommand,
+  isJournalWrite,
   isOwnPrompt,
   isStale,
   isTail,
@@ -261,14 +263,15 @@ describe('parsePick', () => {
 })
 
 describe('isOwnPrompt', () => {
-  test('the user typing, a phone, or no origin at all', () => {
+  test('the user typing, a phone, an SDK host (claude -p, an IDE, the desktop app), or no origin at all', () => {
     expect(isOwnPrompt(undefined)).toBe(true)
     expect(isOwnPrompt('composer')).toBe(true)
     expect(isOwnPrompt('bridge')).toBe(true)
+    expect(isOwnPrompt('sdk')).toBe(true)
   })
 
   test('a notification, a peer, a schedule or a plugin is not the user', () => {
-    for (const kind of ['task-notification', 'scheduled-trigger', 'peer', 'sdk', 'plugin']) {
+    for (const kind of ['task-notification', 'scheduled-trigger', 'peer', 'plugin']) {
       expect(isOwnPrompt(kind)).toBe(false)
     }
   })
@@ -359,6 +362,15 @@ describe('relativeTo', () => {
     expect(relativeTo('/work', '/work/src/a.rs')).toBe('src/a.rs')
     expect(relativeTo('/work/', '/work/src/a.rs')).toBe('src/a.rs')
     expect(relativeTo('C:\\work', 'C:\\work\\src\\a.rs')).toBe('src/a.rs')
+    expect(relativeTo('C:\\work', 'c:\\work\\src\\a.rs')).toBe('src/a.rs')
+    expect(relativeTo('c:/work', 'C:/work/src/a.rs')).toBe('src/a.rs')
+  })
+
+  test('fromRoots takes the first root a file is under', () => {
+    expect(fromRoots(['/real/proj', '/link/proj'], '/link/proj/src/a.rs')).toBe('src/a.rs')
+    expect(fromRoots(['/real/proj', '/link/proj'], '/real/proj/src/a.rs')).toBe('src/a.rs')
+    expect(fromRoots(['/real/proj'], '/elsewhere/a.rs')).toBe(null)
+    expect(fromRoots([], '/real/proj/a.rs')).toBe(null)
   })
 
   test('a file outside the root, or one that climbs out of it, is null', () => {
@@ -397,7 +409,13 @@ describe('parseRules', () => {
   test('reads the root and the rules', () => {
     const stdout = JSON.stringify({ schema: 'tj-rules/1', root: '/work', rules: [rule('tj-1'), { id: 'no-files' }] })
 
-    expect(parseRules(stdout)).toEqual({ root: '/work', rules: [rule('tj-1')] })
+    expect(parseRules(stdout)).toEqual({ root: '/work', roots: ['/work'], rules: [rule('tj-1')] })
+  })
+
+  test('reads every spelling of the root', () => {
+    const stdout = JSON.stringify({ schema: 'tj-rules/1', root: '/real', roots: ['/real', '/link', 7], rules: [] })
+
+    expect(parseRules(stdout)).toEqual({ root: '/real', roots: ['/real', '/link'], rules: [] })
   })
 
   test('rejects garbage and other schemas', () => {
@@ -427,6 +445,14 @@ describe('rulesNote', () => {
 
     expect(note.length).toBeLessThanOrEqual(4_000)
     for (const n of [1, 2, 3, 4, 5]) expect(note).toContain(`- tj-${n} (line «Template factory»): x`)
+  })
+
+  test('long line titles and a long path are cut too', () => {
+    const long = [1, 2, 3, 4, 5].map((n) => rule(`tj-${n}`, { line_title: 't'.repeat(2_000), text: 'x'.repeat(500) }))
+    const note = rulesNote(`${'d/'.repeat(1_000)}a.html`, long, [])
+
+    expect(note.length).toBeLessThanOrEqual(4_000)
+    for (const n of [1, 2, 3, 4, 5]) expect(note).toContain(`- tj-${n} (line «t`)
   })
 })
 
@@ -486,6 +512,23 @@ describe('capturePrompt', () => {
     expect(text).not.toContain('close: only when the user said the task is done')
   })
 
+  test('a checkpoint goes on every task whose work moved, entries or not', () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).toContain(
+      '- checkpoint: on the group of every task whose work moved in this segment — an entry, a change, a commit, a step done — where its work stopped and the next step; null only on a group whose work did not move.',
+    )
+    expect(text).toContain('- Nothing moved and nothing worth keeping: {"tasks": []}.')
+  })
+
+  test('a decision says the call, not what was done to carry it out', () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).toContain(
+      '- The text of a decision or a rejection is the call itself, as it holds from now on; what was done to carry it out (a file written, a commit, a push) goes in the checkpoint, not in that text.',
+    )
+  })
+
   test("the capture prompt lists the lines' topics and asks for topics", () => {
     const topics = { ...candidates, topics: { 'tj-line': ['auth', 'tokens'], 'tj-empty': [] } }
     const text = capturePrompt({ candidates: topics, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
@@ -494,8 +537,15 @@ describe('capturePrompt', () => {
     expect(text).toContain('{"id": "tj-…", "topic": "…"}')
     expect(text).toContain('"topic": "…" | null')
     expect(text).toContain(
-      '- topic: one or two lowercase words for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. A decision with for_line true always gets files and a topic.',
+      '- topic: one or two lowercase words for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. The session\'s task in a line with no topic yet gets one in its group\'s ref: {"id": "tj-…", "topic": "…"}. A decision with for_line true always gets files and a topic.',
     )
+  })
+
+  test('a task in a line with no topic yet is shown so', () => {
+    const inLine = { ...candidates, current: { ...(candidates.current as NonNullable<Candidates['current']>), line: 'tj-line', topic: null } }
+    const text = capturePrompt({ candidates: inLine, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).toContain('tj-now (in line tj-line, no topic yet): Current work')
   })
 
   test('the topic of the task and of each candidate is shown', () => {
@@ -520,6 +570,41 @@ describe('capturePrompt', () => {
     expect(text).toContain(
       '- files: what the entry is about — code that changed, a document the work followed — paths from the project root; a folder ends with / when a rule holds for all of it. Take them from the facts below and the conversation; not every file that was read.',
     )
+  })
+})
+
+describe('capturePrompt facts', () => {
+  test('a long list of facts keeps the latest, and says how many came before', () => {
+    const candidates = parseCandidates(CANDIDATES) as Candidates
+    const files = Array.from({ length: 100 }, (_, i) => `src/f${i}.rs`)
+    const commits = Array.from({ length: 30 }, (_, i) => `c0ffee${i}`.padEnd(7, '0'))
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: { files, commits, prs: [] } })
+
+    expect(text).toContain(`files: (60 earlier), ${files.slice(60).join(', ')}\n`)
+    expect(text).toContain(`commits: (10 earlier), ${commits.slice(10).join(', ')}\n`)
+    expect(text).not.toContain('src/f59.rs,')
+  })
+})
+
+describe('isJournalWrite', () => {
+  test('a command that writes the journal', () => {
+    for (const command of [
+      'task-journal mark 01ABC --files templates/',
+      'cd /work && task-journal event tj-1 --type decision --text x',
+      'task-journal event-correct 01ABC --text y',
+      'task-journal move tj-1 --line tj-2',
+      'task-journal close tj-1',
+      'task-journal reopen tj-1',
+      'task-journal create "New" --line tj-2',
+    ]) {
+      expect(isJournalWrite(command)).toBe(true)
+    }
+  })
+
+  test('a command that only reads it', () => {
+    for (const command of ['task-journal why src/a.rs', 'task-journal rules', 'task-journal decisions --rules', 'echo task-journal-mark']) {
+      expect(isJournalWrite(command)).toBe(false)
+    }
   })
 })
 
