@@ -833,7 +833,9 @@ pub fn archive(root: &Path, delete: bool) -> anyhow::Result<Option<ArchiveOutcom
 }
 
 /// Whether `root` is gone or holds only what this version keeps there:
-/// `v2/` and archives. Reads the root's own entries, nothing below them.
+/// `v2/` and archives, and empty folders (what an archive with `--delete`
+/// leaves). Reads the root's own entries, and of a folder only whether it
+/// holds anything; one that cannot be read counts as old data.
 fn holds_nothing_old(root: &Path) -> anyhow::Result<bool> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -842,7 +844,9 @@ fn holds_nothing_old(root: &Path) -> anyhow::Result<bool> {
     };
     for entry in entries {
         let entry = entry.with_context(|| format!("read {root:?}"))?;
-        if !is_not_old_data(&entry.file_name()) {
+        let is_empty_dir = entry.file_type().is_ok_and(|t| t.is_dir())
+            && fs::read_dir(entry.path()).is_ok_and(|mut inside| inside.next().is_none());
+        if !is_not_old_data(&entry.file_name()) && !is_empty_dir {
             return Ok(false);
         }
     }
@@ -1683,6 +1687,19 @@ mod tests {
             write(real.path(), marker, b"x");
             assert!(looks_like_old_journal(real.path()), "{marker}");
         }
+    }
+
+    #[test]
+    fn a_root_with_only_empty_old_folders_has_nothing_to_archive() {
+        // What a journal archived with --delete leaves: its folders, empty.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("events")).unwrap();
+        fs::create_dir_all(root.join("state")).unwrap();
+        write(root, "v2/events/h.jsonl", b"{}");
+
+        assert!(archive(root, true).unwrap().is_none());
+        assert!(root.join("events").is_dir(), "nothing removed");
     }
 
     #[test]

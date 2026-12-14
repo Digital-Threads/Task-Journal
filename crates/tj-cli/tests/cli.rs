@@ -4949,3 +4949,34 @@ fn a_path_into_a_worktree_inside_the_project_is_kept_from_its_root() {
     let roots: Vec<String> = serde_json::from_value(rules["roots"].clone()).unwrap();
     assert!(roots.contains(&nested.display().to_string()), "{roots:?}");
 }
+
+#[test]
+fn search_finds_cyrillic_words_in_any_case() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let task = tj_out(xdg.path(), proj.path(), &["create", "Шаблоны писем"]);
+    let task = task.trim();
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            task,
+            "--type",
+            "decision",
+            "--why",
+            "так сказал владелец",
+            "--decided-by",
+            "user",
+            "--text",
+            "Шаблоны только на трёх языках",
+        ],
+    );
+
+    for query in ["языках", "ЯЗЫКАХ", "шаблоны", "трёх"] {
+        let out = tj_out(xdg.path(), proj.path(), &["search", query]);
+        assert!(out.contains(task), "{query}: {out}");
+    }
+    let none = tj_out(xdg.path(), proj.path(), &["search", "собака"]);
+    assert!(!none.contains(task), "{none}");
+}
