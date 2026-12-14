@@ -482,8 +482,9 @@ fn files_meet(a: &[String], b: &[String]) -> bool {
 
 /// Section 3: the decisions of the task's line that still stand, newest
 /// first. A brief gives in full, with why, the rules about the task's topic
-/// or files; by first sentence the rules with no mark; and counts the rest
-/// by topic on one line. Full gives every rule in full with its mark.
+/// or files; by first sentence the rules with no mark; and counts the rules
+/// of other topics on one line, or, for a task with no topic yet, gives them
+/// by first sentence too. Full gives every rule in full with its mark.
 fn render_line_decisions(
     conn: &Connection,
     task_id: &str,
@@ -558,9 +559,13 @@ fn render_line_decisions(
             let text = clip_inline(&flat, BRIEF_ENTRY_CAP, clipped);
             let why = p.why.map(|w| format!("  Why: {w}\n")).unwrap_or_default();
             about.push((format!("- {id} {text}{label}{by}\n{why}"), short));
-        } else {
+        } else if topic.is_some() {
             let key = mark.topic.unwrap_or_else(|| "(no topic)".into());
             *others.entry(key).or_default() += 1;
+        } else {
+            // A task with no topic yet has no other topics: every rule
+            // reaches it, by its first sentence.
+            unmarked.push(format!("- {id} {}{label}{by}\n", headline(&text)));
         }
     }
 
@@ -579,9 +584,8 @@ fn render_line_decisions(
 
     let note = match mode {
         PackMode::Brief => format!(
-            "In full: the rules about this task's topic or files, as many as fit; first \
-             sentence: the rest of them and the rules with no mark. All in full: \
-             task_pack(\"{line_id}\")\n"
+            "In full: the rules about this task's topic or files, as many as fit; by \
+             their first sentence: the rest. All in full: task_pack(\"{line_id}\")\n"
         ),
         PackMode::Full => String::new(),
     };
@@ -1757,6 +1761,42 @@ mod tests {
         for gone in ["Templates one", "Engine one", "A file rule"] {
             assert!(!decisions.contains(gone), "{decisions}");
         }
+    }
+
+    #[test]
+    fn a_task_without_a_topic_gets_every_marked_rule_by_its_first_sentence() {
+        let (_d, conn) = db();
+        line_with_task(&conn, None);
+        let templates = rule(
+            &conn,
+            "tj-line",
+            "Templates one. More.",
+            &[],
+            Some("templates"),
+            1,
+        );
+        let file = rule(
+            &conn,
+            "tj-line",
+            "A file rule. More.",
+            &["src/x.rs"],
+            None,
+            2,
+        );
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+        assert!(!decisions.contains("Other topics"), "{decisions}");
+        for (e, headline) in [
+            (&file, "A file rule. [src/x.rs] (user)"),
+            (&templates, "Templates one. [templates] (user)"),
+        ] {
+            assert!(
+                decisions.contains(&format!("- {} {headline}\n", e.event_id)),
+                "{decisions}"
+            );
+        }
+        assert!(!decisions.contains("More."), "{decisions}");
     }
 
     #[test]
