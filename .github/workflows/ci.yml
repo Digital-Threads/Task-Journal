@@ -70,7 +70,7 @@ jobs:
         # The action tag IS the toolchain version installed; @1.89 pins MSRV.
         # (Dependabot bumped this to @1.100 in #17, which tries to install a
         # non-existent rust 1.100.0 — revert to the real MSRV.)
-        uses: dtolnay/rust-toolchain@1.89
+        uses: dtolnay/rust-toolchain@1.120
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
