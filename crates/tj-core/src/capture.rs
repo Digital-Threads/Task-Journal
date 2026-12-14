@@ -36,7 +36,7 @@ pub struct CaptureInput {
 #[derive(Debug, Deserialize)]
 pub struct Group {
     pub task: TaskRef,
-    #[serde(default, deserialize_with = "nullable")]
+    #[serde(default, deserialize_with = "one_by_one")]
     pub entries: Vec<Entry>,
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
@@ -97,6 +97,10 @@ pub struct Entry {
     /// The entry is about the whole line: it goes to the task's line.
     #[serde(default, deserialize_with = "nullable")]
     pub for_line: bool,
+    /// Why the entry could not be read (a field of the wrong type): it is
+    /// dropped with this reason, and the rest of the input stands.
+    #[serde(skip)]
+    pub invalid: Option<String>,
 }
 
 /// Where the work stopped (`now`) and the next step.
@@ -172,6 +176,30 @@ impl TryFrom<RefShape<NewLine>> for LineRef {
 }
 
 /// `null` reads as the field's default, like a missing key.
+/// The entries one by one: one that cannot be read is kept as `invalid`,
+/// with its `type` and its `text` (or, when that is no string, the entry as
+/// JSON) to name it, so it alone is dropped.
+fn one_by_one<'de, D>(deserializer: D) -> Result<Vec<Entry>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = nullable(deserializer)?;
+
+    Ok(raw
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<Entry>(value.clone()).unwrap_or_else(|e| Entry {
+                r#type: value["type"].as_str().unwrap_or_default().to_string(),
+                text: value["text"]
+                    .as_str()
+                    .map_or_else(|| value.to_string(), str::to_string),
+                invalid: Some(format!("a field has the wrong type ({e})")),
+                ..Entry::default()
+            })
+        })
+        .collect())
+}
+
 fn nullable<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -445,6 +473,9 @@ impl Planner<'_> {
         target: &Target,
         on_line: bool,
     ) -> anyhow::Result<Result<Event, String>> {
+        if let Some(reason) = &entry.invalid {
+            return Ok(Err(reason.clone()));
+        }
         let Some(&(type_name, kind)) = ACCEPTED.iter().find(|(name, _)| *name == entry.r#type)
         else {
             return Ok(Err(format!(
@@ -1507,6 +1538,33 @@ mod tests {
         .unwrap();
 
         assert!(plan(&conn, &ctx(), &input).is_err());
+    }
+
+    #[test]
+    fn an_entry_with_a_field_of_the_wrong_type_is_dropped_alone() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-task", json!({"title": "T"}));
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"},
+            "entries": [
+                {"type": "finding", "text": "Files as one string", "files": "src/a.rs"},
+                {"type": "finding", "text": 42},
+                finding("all green")
+            ]}]}),
+        );
+
+        assert_eq!(types(&plan), [EventType::Finding]);
+        assert_eq!(plan.events[0].text, "all green");
+        assert_eq!(plan.dropped.len(), 2, "{:?}", plan.dropped);
+        assert_eq!(plan.dropped[0].text, "Files as one string");
+        assert!(
+            plan.dropped[0].reason.contains("wrong type"),
+            "{:?}",
+            plan.dropped
+        );
+        assert!(plan.dropped[1].text.contains("42"), "{:?}", plan.dropped);
     }
 
     #[test]
