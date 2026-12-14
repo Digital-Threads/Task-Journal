@@ -36,6 +36,8 @@ pub struct LegacyHit {
     /// The old line's `type` (`decision`, `hypothesis`, `module`, …).
     pub kind: String,
     pub text: String,
+    /// The task's title, from its `open` line, when a search read that line.
+    pub title: Option<String>,
 }
 
 /// What an archive holds: every regular file, as a path relative to the
@@ -167,12 +169,29 @@ impl Logs {
 }
 
 /// Case-insensitive substring search over the `text` of the old logs in
-/// `logs`, newest first, at most `limit` hits. It reads the live files and
-/// every archive that holds one of them, and counts a line once (by its
-/// event id). No file and no archive is an empty result; an empty query is
-/// an error.
+/// `logs`, newest first, at most `limit` hits, each with its task's title
+/// when the logs hold its `open` line. It reads the live files and every
+/// archive that holds one of them, and counts a line once (by its event id).
+/// No file and no archive is an empty result; an empty query is an error.
 pub fn search(logs: Logs, query: &str, limit: usize) -> anyhow::Result<Vec<LegacyHit>> {
     search_in(&crate::paths::legacy_dir()?, &logs, query, limit)
+}
+
+/// [`search`] in the logs of `hashes`, and when they hold no hit, in every
+/// old log: before 1.0 each git worktree kept a log of its own, and the hash
+/// of one removed since is named by no checkout now (task ids are unique
+/// across projects).
+pub fn search_own_first(
+    hashes: Vec<String>,
+    query: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<LegacyHit>> {
+    let own = search(Logs::Of(hashes), query, limit)?;
+    if !own.is_empty() {
+        return Ok(own);
+    }
+
+    search(Logs::All, query, limit)
 }
 
 fn search_in(
@@ -188,8 +207,12 @@ fn search_in(
 
     let mut seen = HashSet::new();
     let mut hits = Vec::new();
+    let mut titles = HashMap::new();
     for_each_source(root, logs, |reader| {
         for_each_hit(reader, |key, hit| {
+            if hit.kind == "open" {
+                titles.insert(hit.task_id.clone(), hit.text.clone());
+            }
             if hit.text.to_lowercase().contains(&needle) && seen.insert(key) {
                 hits.push(hit);
             }
@@ -197,6 +220,9 @@ fn search_in(
 
         Ok(false)
     })?;
+    for hit in &mut hits {
+        hit.title = titles.get(&hit.task_id).cloned();
+    }
 
     // A log is chronological, so reversing first keeps the order of lines
     // that share a timestamp newest first through the stable sort.
@@ -313,6 +339,7 @@ fn parse_hit(line: &[u8]) -> Option<(String, LegacyHit)> {
         timestamp: field("timestamp")?,
         kind: field("type")?,
         text: field("text")?,
+        title: None,
     };
     let key = field("event_id").unwrap_or_else(|| {
         format!(
@@ -1202,12 +1229,14 @@ mod tests {
                 timestamp: "2026-01-01T10:00:00Z".into(),
                 kind: "open".into(),
                 text: "first\nsecond".into(),
+                title: None,
             },
             LegacyHit {
                 task_id: "tj-a".into(),
                 timestamp: "2026-01-03T10:00:00Z".into(),
                 kind: "decision".into(),
                 text: "Use the Factory".into(),
+                title: None,
             },
         ];
 
@@ -1227,6 +1256,7 @@ mod tests {
                 timestamp: format!("2026-01-01T10:00:{i:03}Z"),
                 kind: "finding".into(),
                 text: "x".repeat(100),
+                title: None,
             })
             .collect();
 

@@ -225,7 +225,8 @@ pub struct TaskSearchParams {
     /// Accepts any value in [`tj_core::event::EventType::ALL`].
     pub event_type: Option<String>,
     /// Search the journal kept by versions before 1.0 (read-only): the old
-    /// logs of the project and of its git worktrees.
+    /// logs of the project and of its git worktrees; with no hit there, every
+    /// old log (a worktree removed before 1.0 kept one too).
     pub archive: Option<bool>,
     /// A file path, a commit, a PR or a tracker id: lists the decisions and
     /// rejections about it, newest first, each hit's `kind` the entry's type
@@ -274,13 +275,16 @@ fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
 }
 
 /// One line of the old journal in the shape of a search hit: `title` is the
-/// start of the text, `status` is `archive`, `last_event_at` the entry's time.
+/// task's title (the start of the text when the old logs lack its open line),
+/// `status` is `archive`, `last_event_at` the entry's time.
 fn archive_search_hit(hit: tj_core::legacy::LegacyHit) -> TaskSearchHit {
     let one_line = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
 
     TaskSearchHit {
         task_id: hit.task_id,
-        title: one_line.chars().take(ARCHIVE_TITLE_CHARS).collect(),
+        title: hit
+            .title
+            .unwrap_or_else(|| one_line.chars().take(ARCHIVE_TITLE_CHARS).collect()),
         status: "archive".into(),
         last_event_at: hit.timestamp,
         goal: None,
@@ -620,9 +624,8 @@ impl TaskJournalServer {
                         anyhow::bail!("`status` and `event_type` do not apply to `archive`");
                     }
                     // Before 1.0 each worktree of a repository had a log of its own.
-                    let logs =
-                        tj_core::legacy::Logs::Of(tj_core::project_hash::legacy_hashes(&dir)?);
-                    let hits = tj_core::legacy::search(logs, &raw_query, 50)?;
+                    let hashes = tj_core::project_hash::legacy_hashes(&dir)?;
+                    let hits = tj_core::legacy::search_own_first(hashes, &raw_query, 50)?;
 
                     return Ok(hits.into_iter().map(archive_search_hit).collect());
                 }
@@ -2193,6 +2196,26 @@ mod tests {
         assert!(plain.results.is_empty());
 
         assert!(search("", Some(true)).await.is_err());
+
+        // A hit's title is its task's, from the task's open line.
+        let decision = search("factory", Some(true)).await.unwrap().0;
+        let hit = serde_json::to_value(&decision.tasks[0]).unwrap();
+        assert_eq!(hit["kind"], "decision");
+        assert_eq!(hit["title"], "Фабрика шаблонов");
+
+        // The log of a worktree removed before 1.0 has a hash no checkout
+        // names now: with no hit in the project's own logs, every old log is read.
+        let events = tj_core::paths::legacy_dir().unwrap().join("events");
+        let gone = [old_line(
+            "tj-gone",
+            "2026-01-03T10:00:00Z",
+            "decision",
+            "Cache the renders",
+        )];
+        let gone: Vec<String> = gone.iter().map(|l| l.to_string()).collect();
+        std::fs::write(events.join("0123456789abcdef.jsonl"), gone.join("\n")).unwrap();
+        let removed = search("cache the renders", Some(true)).await.unwrap().0;
+        assert_eq!(removed.results, ["tj-gone"]);
     }
 
     #[tokio::test]

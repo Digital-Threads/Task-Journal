@@ -23,9 +23,10 @@ classifier and everything that only served them are gone.
   other entries alone.
 - **The journal from before 1.0 stays readable.** Nothing is deleted or moved.
   `task_search` with `archive=true` and `task-journal search --archive` search it,
-  the old logs of the project's git worktrees included (`--archive --all-projects`
-  searches every old log), and `task_pack` reads an old task id from it, whichever
-  old log holds it. `task-journal archive` packs it
+  the old logs of the project's git worktrees included; with no hit there, every
+  old log, so a worktree removed before 1.0 is found too (`--archive
+  --all-projects` searches every old log at once). A hit's title is its task's.
+  `task_pack` reads an old task id from it, whichever old log holds it. `task-journal archive` packs it
   into `<data dir>/archive-<date>.tar.gz` and checks the archive. Add `--delete`
   only after you close the Claude Code and Codex sessions that still run an older
   version; it removes the old files only if the check passed.

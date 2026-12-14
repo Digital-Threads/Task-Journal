@@ -1875,14 +1875,16 @@ fn real_main() -> Result<()> {
             archive,
         } => {
             if archive {
-                // Before 1.0 each worktree of a repository had a log of its own.
-                let logs = if all_projects {
-                    tj_core::legacy::Logs::All
+                // Before 1.0 each worktree of a repository had a log of its
+                // own; with no hit in them, every old log is read.
+                let hits = if all_projects {
+                    tj_core::legacy::search(tj_core::legacy::Logs::All, &query, limit)?
                 } else {
                     let cwd = std::env::current_dir()?;
-                    tj_core::legacy::Logs::Of(tj_core::project_hash::legacy_hashes(&cwd)?)
+                    let hashes = tj_core::project_hash::legacy_hashes(&cwd)?;
+                    tj_core::legacy::search_own_first(hashes, &query, limit)?
                 };
-                for hit in tj_core::legacy::search(logs, &query, limit)? {
+                for hit in hits {
                     let text = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
                     println!("{}\t{}\t{}\t{text}", hit.task_id, hit.timestamp, hit.kind);
                 }
