@@ -44,8 +44,14 @@ classifier and everything that only served them are gone.
 - **Capture at key moments.** The mod asks the session's own model to read the
   conversation after a successful `git commit`, `gh pr create` or `gh pr merge`, a
   check that failed and later passed, every third prompt of yours, and a
-  compaction. The answer goes through the new `task-journal capture`, which drops
-  entries without a passport and ones already recorded. A session can move between
+  compaction. A check run in a pipe or a chain (`cargo test 2>&1 | tail`) counts
+  too. The answer goes through the new `task-journal capture`, which drops
+  entries without a passport and ones already recorded; an entry with a field of
+  the wrong type is dropped alone, its reason masked like its text, and a new task
+  of which nothing is kept is not opened, nor the new line it named. A close the
+  capture writes gets the branch, commit and PR of the checkout only within 15
+  minutes of its segment's end. A rewind drops the files, commits and PRs of the
+  turns it undid from the next capture. A session can move between
   tasks, and each entry goes to its own task; new tasks of one capture that name
   the same new line share it. The model is asked for a checkpoint on every task
   whose work moved in the segment (an entry, a change, a commit), with entries or
@@ -73,7 +79,9 @@ classifier and everything that only served them are gone.
   from a phone, or handed over by `claude -p` or another Agent SDK host),
   `task-journal candidates` lists up to 8 open tasks and lines by branch name,
   words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
-  picks one or none. With none, the first capture opens a task.
+  picks one or none. With none, the first capture opens a task. A task the agent
+  opens with `task_create` becomes the session's task by the id the server
+  answered, after a `/clear` too.
 - **A session nobody sees stays out of the journal.** In a session no terminal,
   app or phone draws (a plain `claude -p` run, a script on the Agent SDK) the mod
   picks no task, sends no brief, captures nothing and keeps no tail of it; the
@@ -84,7 +92,8 @@ classifier and everything that only served them are gone.
   print where the work stopped and what is next, the rules of the line, the
   decisions and rejections of the line's other tasks, and the task's history with
   the latest 15 entries in full; of its checkpoints, the history keeps the
-  latest only (`full` keeps them all). Its first line gives the task's title, id
+  latest only (`full` keeps them all), and each line of an entry's passport is cut
+  at 500 characters (`full` keeps it whole). Its first line gives the task's title, id
   and status. The line's rules about the task's topic or files
   come in full with their why and their mark, as many as fit, and the rest of them
   by their first sentence with their mark; the rules with no mark come by their
@@ -168,7 +177,8 @@ classifier and everything that only served them are gone.
   writes the home folder as `~`; `export --format sqlite` stays a full copy.
 - **A band above the prompt** shows the session's task and its line.
 - **`task-journal archive`** packs the pre-1.0 journal and checks the archive;
-  `--delete` removes the old files only after the check passed.
+  `--delete` removes the old files only after the check passed. A data folder
+  with only empty old folders has nothing to archive.
 - **`task-journal doctor --fix`** removes the `task-journal` hooks older versions
   left in `~/.claude/settings.json` and `~/.codex/hooks.json`. `doctor` also says
   whether an old journal folder exists.
@@ -250,6 +260,8 @@ classifier and everything that only served them are gone.
 - **Dependencies with published security advisories are updated:** `rusqlite` 0.41
   (`libsqlite3-sys` 0.39), `rmcp` 3.13 and `serde_json` 1.0.157. `url` left the
   tree together with `ureq`. `cargo audit` finds no vulnerabilities.
+- **A full file path in an entry keeps its leading `/`** in the index; it was cut
+  off, so `why` could miss the entry by its refs.
 
 ## [0.32.0] - 2026-11-06
 
