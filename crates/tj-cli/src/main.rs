@@ -1459,7 +1459,12 @@ fn real_main() -> Result<()> {
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
             let mut run = tj_core::capture_log::CaptureRun {
                 at: String::new(),
-                project: cwd.display().to_string(),
+                // The folder by its full name: on Windows the working
+                // directory may come in its short 8.3 form.
+                project: dunce::canonicalize(&cwd)
+                    .unwrap_or_else(|_| cwd.clone())
+                    .display()
+                    .to_string(),
                 session: session.clone(),
                 from: from.clone(),
                 to: to.clone(),

@@ -4942,7 +4942,7 @@ fn a_path_into_a_worktree_inside_the_project_is_kept_from_its_root() {
     let base = assert_fs::TempDir::new().unwrap();
     let (main, _beside) = repo_with_worktree(base.path());
     let main = dunce::canonicalize(&main).unwrap();
-    let nested = main.join(".claude/worktrees/x");
+    let nested = main.join(".claude").join("worktrees").join("x");
     let ok = std::process::Command::new("git")
         .args(["worktree", "add", "-q", nested.to_str().unwrap()])
         .current_dir(&main)

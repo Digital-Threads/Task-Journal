@@ -24,10 +24,10 @@ serde_json = { workspace = true }
 rusqlite = { workspace = true }
 chrono = { workspace = true }
 tempfile = { workspace = true }
+dunce = { workspace = true }
 
 [dev-dependencies]
 assert_fs = { workspace = true }
 predicates = { workspace = true }
 assert_cmd = ">=2, <2.2.3"
 rusqlite = { workspace = true }
-dunce = { workspace = true }
