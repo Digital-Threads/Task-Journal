@@ -33,6 +33,9 @@ struct RulesReport {
     schema: &'static str,
     /// The working copy the rules' paths start from.
     root: String,
+    /// Every spelling of `root`: itself, then the one through the symbolic
+    /// link the session's folder was opened by, if any.
+    roots: Vec<String>,
     rules: Vec<tj_core::scope::Rule>,
 }
 
@@ -1118,6 +1121,16 @@ fn real_main() -> Result<()> {
             }
             let conn = tj_core::db::open(&state_path)?;
             tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+            // A full path inside this copy is kept from its root.
+            let root = tj_core::project_hash::working_copy(&cwd)
+                .display()
+                .to_string();
+            let files = files.map(|files| {
+                files
+                    .iter()
+                    .map(|f| tj_core::scope::from_root(&root, f))
+                    .collect()
+            });
             let event = tj_core::scope::mark_event(
                 &conn,
                 &id,
@@ -1134,9 +1147,8 @@ fn real_main() -> Result<()> {
         }
         Commands::Rules => {
             let cwd = std::env::current_dir()?;
-            let root = tj_core::project_hash::working_copy(&cwd)
-                .display()
-                .to_string();
+            let roots = tj_core::project_hash::working_copy_spellings(&cwd);
+            let root = roots[0].clone();
             let mut rules = match project_journal()? {
                 Some(conn) => tj_core::scope::rules(&conn)?,
                 None => Vec::new(),
@@ -1152,6 +1164,7 @@ fn real_main() -> Result<()> {
             let report = RulesReport {
                 schema: "tj-rules/1",
                 root,
+                roots,
                 rules,
             };
             println!("{}", serde_json::to_string(&report)?);
@@ -1782,6 +1795,12 @@ fn real_main() -> Result<()> {
             }
         }
         Commands::Why { what, limit } => {
+            // A full path inside this copy is asked from its root.
+            let cwd = std::env::current_dir()?;
+            let root = tj_core::project_hash::working_copy(&cwd)
+                .display()
+                .to_string();
+            let what = tj_core::scope::from_root(&root, &what);
             let (tasks, found) = match project_journal()? {
                 Some(conn) => (
                     tj_core::decisions::tasks_about(&conn, &what, limit)?,
@@ -2157,8 +2176,17 @@ fn capture(
     // Parsed before the journal is touched: a bad answer writes nothing.
     let mut input = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
-    let input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
+    let mut input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
         .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
+    // A full path inside this copy is kept from its root.
+    let root = tj_core::project_hash::working_copy(cwd)
+        .display()
+        .to_string();
+    for entry in input.tasks.iter_mut().flat_map(|g| g.entries.iter_mut()) {
+        for file in &mut entry.files {
+            *file = tj_core::scope::from_root(&root, file);
+        }
+    }
 
     let events_path = tj_core::paths::events_dir()?.join(format!("{project_hash}.jsonl"));
     let state_path = tj_core::paths::state_dir()?.join(format!("{project_hash}.sqlite"));

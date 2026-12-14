@@ -207,13 +207,23 @@ pub fn from_root(root: &str, file: &str) -> String {
         return file;
     }
 
-    match file
-        .strip_prefix(root)
-        .and_then(|rest| rest.strip_prefix('/'))
-    {
+    // A Windows drive letter is the same drive in either case.
+    let rest = match (drive(root), drive(&file)) {
+        (Some(a), Some(b)) if a.eq_ignore_ascii_case(&b) => file[2..].strip_prefix(&root[2..]),
+        _ => file.strip_prefix(root),
+    };
+    match rest.and_then(|rest| rest.strip_prefix('/')) {
         Some(rest) => rest.to_string(),
         None => file,
     }
+}
+
+/// The drive letter of a Windows path such as `C:/x`.
+fn drive(p: &str) -> Option<char> {
+    let mut chars = p.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+
+    (chars.next() == Some(':')).then_some(letter)
 }
 
 /// A rule of a line as the mod reads it (`task-journal rules`).
@@ -602,6 +612,13 @@ mod tests {
         assert_eq!(from_root("/r/app", "src/a.rs"), "src/a.rs");
         assert_eq!(from_root("/r/app", "/r/app-old/x.rs"), "/r/app-old/x.rs");
         assert_eq!(from_root("/r/app", "/etc/hosts"), "/etc/hosts");
+    }
+
+    #[test]
+    fn a_windows_drive_letter_matches_in_either_case() {
+        assert_eq!(from_root(r"C:\r\app", r"c:\r\app\src\a.rs"), "src/a.rs");
+        assert_eq!(from_root("c:/r/app", "C:/r/app/templates/"), "templates/");
+        assert_eq!(from_root("C:/r/app", "D:/r/app/x.rs"), "D:/r/app/x.rs");
     }
 
     #[test]

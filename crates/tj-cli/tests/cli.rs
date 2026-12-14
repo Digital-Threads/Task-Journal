@@ -4667,3 +4667,149 @@ fn rules_prints_the_root_and_the_rules() {
     );
     assert_eq!(r["topic"], "templates");
 }
+
+/// A git working copy in `proj`: its root for the marks.
+fn git_root(proj: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::write(proj.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+
+    dunce::canonicalize(proj).unwrap()
+}
+
+#[test]
+fn a_full_path_is_kept_from_the_root() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let root = git_root(proj.path());
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+    let decision = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Templates are en, ru, hy only",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+
+    // A mark given with a full path, from a folder inside the copy.
+    let full = format!("{}/", root.join("templates").display());
+    tj_out(
+        xdg.path(),
+        &proj.path().join("src"),
+        &["mark", &decision, "--files", &format!("{full},src/a.rs")],
+    );
+    assert_eq!(
+        marks_of(xdg.path(), &decision)[0]["meta"]["files"],
+        serde_json::json!(["templates/", "src/a.rs"])
+    );
+
+    // An entry of a capture.
+    let input = serde_json::json!({"tasks": [{
+        "task": {"id": task},
+        "entries": [{"type": "finding", "text": "Fonts load late",
+                     "files": [root.join("src").join("b.rs").display().to_string()]}],
+        "checkpoint": null, "close": null
+    }]});
+    capture_out(xdg.path(), proj.path(), "s1", &input.to_string());
+    let finding = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "finding")
+        .unwrap();
+    assert_eq!(finding["refs"]["files"], serde_json::json!(["src/b.rs"]));
+}
+
+#[test]
+fn why_takes_a_full_path_from_the_root() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let root = git_root(proj.path());
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+    let decision = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Sources stay small",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["mark", &decision, "--files", "src/"],
+    );
+
+    let inside = root.join("src").join("a.rs").display().to_string();
+    let out = tj_out(xdg.path(), proj.path(), &["why", &inside]);
+    assert!(out.contains("Sources stay small"), "{out}");
+
+    let deeper = root.join("crates").join("x").join("src").join("a.rs");
+    let out = tj_out(
+        xdg.path(),
+        proj.path(),
+        &["why", &deeper.display().to_string()],
+    );
+    assert!(out.starts_with("Nothing here is about"), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn rules_names_the_root_as_the_folder_was_opened_too() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let real = base.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let root = git_root(&real);
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .env("PWD", link.join("src"))
+        .current_dir(link.join("src"))
+        .arg("rules")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["root"], root.display().to_string());
+    assert_eq!(
+        v["roots"],
+        serde_json::json!([root.display().to_string(), link.display().to_string()])
+    );
+
+    // Opened by its real path, the root is named once.
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .env("PWD", root.join("src"))
+        .current_dir(root.join("src"))
+        .arg("rules")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["roots"], serde_json::json!([root.display().to_string()]));
+}

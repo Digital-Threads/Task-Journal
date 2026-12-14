@@ -255,6 +255,9 @@ pub struct TaskSearchHit {
     /// Archive hits only: the old entry's full text (`title` is its start).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// `about` task hits only: the id of the line the task is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
@@ -266,6 +269,7 @@ fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
         goal: r.get(4)?,
         kind: None,
         text: None,
+        line: None,
     })
 }
 
@@ -282,6 +286,7 @@ fn archive_search_hit(hit: tj_core::legacy::LegacyHit) -> TaskSearchHit {
         goal: None,
         kind: Some(hit.kind),
         text: Some(hit.text),
+        line: None,
     }
 }
 
@@ -297,6 +302,7 @@ fn about_search_hit(found: &tj_core::decisions::Found) -> TaskSearchHit {
         goal: None,
         kind: Some(found.kind.clone()),
         text: Some(tj_core::decisions::render(found)),
+        line: None,
     }
 }
 
@@ -310,6 +316,7 @@ fn task_about_hit(hit: &tj_core::decisions::TaskHit) -> TaskSearchHit {
         goal: hit.goal.clone(),
         kind: Some("task".into()),
         text: None,
+        line: hit.line.as_ref().map(|(id, _)| id.clone()),
     }
 }
 
@@ -558,7 +565,7 @@ impl TaskJournalServer {
 
     #[tool(
         name = "task_search",
-        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit. `about`: a file path, commit, PR or tracker id — lists the decisions and rejections about it instead, each with its why in `text`, then the tasks where it appears (`kind` task)."
+        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit. `about`: a file path, commit, PR or tracker id — lists the decisions and rejections about it instead, each with its why in `text`, then the tasks where it appears (`kind` task, with its `line` when it is in one)."
     )]
     async fn task_search(
         &self,
@@ -598,6 +605,11 @@ impl TaskJournalServer {
                         .lock()
                         .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+                    // A full path inside the project is asked from its root.
+                    let root = tj_core::project_hash::working_copy(&dir)
+                        .display()
+                        .to_string();
+                    let what = &tj_core::scope::from_root(&root, what);
                     let found = tj_core::decisions::about(&conn, what, 50)?;
                     let tasks = tj_core::decisions::tasks_about(&conn, what, 50)?;
 
@@ -826,7 +838,16 @@ impl TaskJournalServer {
                 );
                 event.corrects = p.corrects.clone();
                 event.supersedes = p.supersedes.clone();
-                event.refs.files = p.files.clone().unwrap_or_default();
+                // A full path inside the project is kept from its root.
+                let root = tj_core::project_hash::working_copy(&project_dir()?)
+                    .display()
+                    .to_string();
+                event.refs.files = p
+                    .files
+                    .iter()
+                    .flatten()
+                    .map(|f| tj_core::scope::from_root(&root, f))
+                    .collect();
                 event.refs.commits = p.commits.clone().unwrap_or_default();
                 event.refs.prs = p.prs.clone().unwrap_or_default();
                 tj_core::passport::write(&mut event.meta, &passport);
@@ -2455,6 +2476,107 @@ mod tests {
         assert_eq!(hits[0].title, "Review PR");
         assert_eq!(hits[0].status, "open");
         assert_eq!(res.results, [task]);
+    }
+
+    #[tokio::test]
+    async fn task_search_about_names_the_line_of_a_task() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let line = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Release line".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: Some("line".into()),
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let task = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Release notes".into(),
+                initial_context: None,
+                goal: None,
+                line: Some(line.clone()),
+                kind: None,
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        server
+            .event_add(Parameters(EventAddParams {
+                task_id: task.clone(),
+                event_type: "finding".into(),
+                text: "PR #7301 needs release notes".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let res = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("7301".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let hit = res
+            .tasks
+            .iter()
+            .find(|t| t.kind.as_deref() == Some("task") && t.task_id == task)
+            .expect("the task hit");
+        assert_eq!(hit.line.as_deref(), Some(line.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_full_path_is_kept_and_asked_from_the_root() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let root = dunce::canonicalize(project_dir().unwrap()).unwrap();
+        let task = create_task(&server, "Paths from the root").await;
+
+        let res = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "decision".into(),
+                text: "Vendor code stays untouched".into(),
+                why: Some("updates replace it".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::User),
+                files: Some(vec![format!("{}/", root.join("vendor0").display())]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            journal_event(&res.event_id)["refs"]["files"],
+            serde_json::json!(["vendor0/"])
+        );
+
+        let about = |what: std::path::PathBuf| {
+            let server = TaskJournalServer;
+            async move {
+                server
+                    .task_search(Parameters(TaskSearchParams {
+                        about: Some(what.display().to_string()),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .0
+                    .results
+            }
+        };
+        assert_eq!(about(root.join("vendor0").join("a.rs")).await.len(), 1);
+        assert!(about(root.join("x").join("vendor0").join("a.rs"))
+            .await
+            .is_empty());
     }
 
     #[test]

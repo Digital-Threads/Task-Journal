@@ -261,20 +261,37 @@ pub fn refers(refs: &Refs, text: &str, what: &str) -> bool {
         return false;
     }
 
-    // A file ref ending in `/` is a folder: it covers what is in it.
-    let folders = refs.files.iter().map(|f| (f, f.trim().ends_with('/')));
-    let others = refs.commits.iter().chain(&refs.prs).map(|r| (r, false));
-    let by_ref = folders.chain(others).any(|(r, folder)| {
+    let tail = |long: &str, short: &str| long.ends_with(&format!("/{short}"));
+
+    // A file ref ending in `/` is a folder: it covers what is in it. A path
+    // from the project root matches from the root only; a full path, or a
+    // bare file name, also by its tail.
+    let by_file = refs.files.iter().any(|f| {
+        let folder = f.trim().ends_with('/');
+        let r = norm(f);
+        r == wanted
+            || ((is_full(&r) || !wanted.contains('/')) && tail(&r, &wanted))
+            || ((is_full(&wanted) || !r.contains('/')) && tail(&wanted, &r))
+            || (folder
+                && (wanted.starts_with(&format!("{r}/"))
+                    || (is_full(&wanted) && wanted.contains(&format!("/{r}/")))))
+    });
+    let by_other = refs.commits.iter().chain(&refs.prs).any(|r| {
         let r = norm(r);
         r == wanted
-            || r.ends_with(&format!("/{wanted}"))
-            || wanted.ends_with(&format!("/{r}"))
+            || tail(&r, &wanted)
+            || tail(&wanted, &r)
             || (is_hash(&r) && is_hash(&wanted) && prefixes(&r, &wanted))
-            || (folder
-                && (wanted.starts_with(&format!("{r}/")) || wanted.contains(&format!("/{r}/"))))
     });
 
-    by_ref || in_text(text, &wanted)
+    by_file || by_other || in_text(text, &wanted)
+}
+
+/// A full path: from `/` or a Windows drive.
+fn is_full(p: &str) -> bool {
+    let b = p.as_bytes();
+
+    p.starts_with('/') || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
 }
 
 fn norm(s: &str) -> String {
@@ -646,6 +663,20 @@ mod tests {
         for what in ["templates.rs", "templatesx/a.html", "other/x.html"] {
             assert!(!refers(&r, "", what), "{what}");
         }
+    }
+
+    #[test]
+    fn a_path_from_the_root_matches_only_from_the_root() {
+        let folder = refs(&["src/"], &[], &[]);
+        let file = refs(&["src/main.rs"], &[], &[]);
+        let name = refs(&["main.rs"], &[], &[]);
+
+        assert!(refers(&folder, "", "src/scope.rs"));
+        assert!(!refers(&folder, "", "crates/tj-core/src/scope.rs"));
+        assert!(refers(&file, "", "src/main.rs"));
+        assert!(!refers(&file, "", "crates/x/src/main.rs"));
+        // A bare file name is that file wherever it is.
+        assert!(refers(&name, "", "crates/x/src/main.rs"));
     }
 
     #[test]

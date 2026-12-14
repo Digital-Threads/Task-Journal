@@ -36,6 +36,33 @@ pub fn working_copy(start: &Path) -> PathBuf {
     nearest_root(&dir)
 }
 
+/// Every spelling of the root of the working copy `start` is in: as
+/// `working_copy` gives it, then, when the shell opened `start` through a
+/// symbolic link (its `PWD` leads to `start`), as that link spells it.
+pub fn working_copy_spellings(start: &Path) -> Vec<String> {
+    let root = working_copy(start);
+    let mut roots = vec![root.display().to_string()];
+
+    let here = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let Some(pwd) = std::env::var_os("PWD").map(PathBuf::from) else {
+        return roots;
+    };
+    if dunce::canonicalize(&pwd).ok().as_deref() != Some(here.as_path()) {
+        return roots;
+    }
+    let depth = here
+        .strip_prefix(&root)
+        .map_or(0, |below| below.components().count());
+    if let Some(logical) = pwd.ancestors().nth(depth) {
+        let logical = logical.display().to_string();
+        if !roots.contains(&logical) {
+            roots.push(logical);
+        }
+    }
+
+    roots
+}
+
 /// The plain upward walk behind `project_root`, with no worktree mapping.
 fn nearest_root(start: &Path) -> PathBuf {
     let mut cur = start;
