@@ -1121,14 +1121,11 @@ fn real_main() -> Result<()> {
             }
             let conn = tj_core::db::open(&state_path)?;
             tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            // A full path inside this copy is kept from its root.
-            let root = tj_core::project_hash::working_copy(&cwd)
-                .display()
-                .to_string();
+            // A full path in this project is kept from its copy's root.
             let files = files.map(|files| {
                 files
                     .iter()
-                    .map(|f| tj_core::scope::from_root(&root, f))
+                    .map(|f| tj_core::project_hash::from_copy(&cwd, f))
                     .collect()
             });
             let event = tj_core::scope::mark_event(
@@ -1153,11 +1150,11 @@ fn real_main() -> Result<()> {
                 Some(conn) => tj_core::scope::rules(&conn)?,
                 None => Vec::new(),
             };
-            // A rule marked with a full path inside this copy compares like
-            // one marked from its root.
+            // A rule marked with a full path in this project, in any
+            // spelling, compares like one marked from its root.
             for rule in &mut rules {
                 for file in &mut rule.files {
-                    *file = tj_core::scope::from_root(&root, file);
+                    *file = tj_core::project_hash::from_copy(&cwd, file);
                 }
             }
 
@@ -1795,16 +1792,13 @@ fn real_main() -> Result<()> {
             }
         }
         Commands::Why { what, limit } => {
-            // A full path inside this copy is asked from its root.
+            // A full path, or one from a subfolder, is asked from the root.
             let cwd = std::env::current_dir()?;
-            let root = tj_core::project_hash::working_copy(&cwd)
-                .display()
-                .to_string();
-            let what = tj_core::scope::from_root(&root, &what);
+            let what = tj_core::project_hash::asked_from(&cwd, &what);
             let (tasks, found) = match project_journal()? {
                 Some(conn) => (
-                    tj_core::decisions::tasks_about(&conn, &what, limit)?,
-                    tj_core::decisions::about(&conn, &what, limit)?,
+                    tj_core::decisions::tasks_about(&conn, &what, limit, Some(&cwd))?,
+                    tj_core::decisions::about(&conn, &what, limit, Some(&cwd))?,
                 ),
                 None => (Vec::new(), Vec::new()),
             };
@@ -2178,13 +2172,10 @@ fn capture(
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
     let mut input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
         .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
-    // A full path inside this copy is kept from its root.
-    let root = tj_core::project_hash::working_copy(cwd)
-        .display()
-        .to_string();
+    // A full path in this project is kept from its copy's root.
     for entry in input.tasks.iter_mut().flat_map(|g| g.entries.iter_mut()) {
         for file in &mut entry.files {
-            *file = tj_core::scope::from_root(&root, file);
+            *file = tj_core::project_hash::from_copy(cwd, file);
         }
     }
 

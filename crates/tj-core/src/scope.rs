@@ -199,7 +199,8 @@ pub fn line_topics(conn: &Connection, line_id: &str) -> anyhow::Result<Vec<Strin
     Ok(topics.into_iter().collect())
 }
 
-/// `file` from `root` when it is a full path inside it; as given otherwise.
+/// `file` from `root` when it is a full path inside it; as given otherwise,
+/// the root itself and a way out of it (`..`) too.
 pub fn from_root(root: &str, file: &str) -> String {
     let (root, file) = (path(root), path(file));
     let root = root.trim_end_matches('/');
@@ -213,8 +214,10 @@ pub fn from_root(root: &str, file: &str) -> String {
         _ => file.strip_prefix(root),
     };
     match rest.and_then(|rest| rest.strip_prefix('/')) {
-        Some(rest) => rest.to_string(),
-        None => file,
+        Some(rest) if !rest.is_empty() && !rest.split('/').any(|part| part == "..") => {
+            rest.to_string()
+        }
+        _ => file,
     }
 }
 
@@ -612,6 +615,10 @@ mod tests {
         assert_eq!(from_root("/r/app", "src/a.rs"), "src/a.rs");
         assert_eq!(from_root("/r/app", "/r/app-old/x.rs"), "/r/app-old/x.rs");
         assert_eq!(from_root("/r/app", "/etc/hosts"), "/etc/hosts");
+        // The root itself, or a way out of it, stays as given.
+        assert_eq!(from_root("/r/app", "/r/app/"), "/r/app/");
+        assert_eq!(from_root("/r/app", "/r/app"), "/r/app");
+        assert_eq!(from_root("/r/app", "/r/app/../x.rs"), "/r/app/../x.rs");
     }
 
     #[test]

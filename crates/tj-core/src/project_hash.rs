@@ -38,22 +38,34 @@ pub fn working_copy(start: &Path) -> PathBuf {
 
 /// Every spelling of the root of the working copy `start` is in: as
 /// `working_copy` gives it, then, when the shell opened `start` through a
-/// symbolic link (its `PWD` leads to `start`), as that link spells it.
+/// symbolic link to the root or above it (its `PWD` leads to `start`), as
+/// that link spells it.
 pub fn working_copy_spellings(start: &Path) -> Vec<String> {
+    let pwd = std::env::var_os("PWD").map(PathBuf::from);
+    spellings_with(start, pwd.as_deref())
+}
+
+fn spellings_with(start: &Path, pwd: Option<&Path>) -> Vec<String> {
     let root = working_copy(start);
     let mut roots = vec![root.display().to_string()];
 
     let here = dunce::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
-    let Some(pwd) = std::env::var_os("PWD").map(PathBuf::from) else {
+    let Some(pwd) = pwd else {
         return roots;
     };
-    if dunce::canonicalize(&pwd).ok().as_deref() != Some(here.as_path()) {
+    if dunce::canonicalize(pwd).ok().as_deref() != Some(here.as_path()) {
         return roots;
     }
     let depth = here
         .strip_prefix(&root)
         .map_or(0, |below| below.components().count());
-    if let Some(logical) = pwd.ancestors().nth(depth) {
+    // Only a spelling that leads to the root: a link to a subfolder, or one
+    // inside the project, spells no root.
+    let logical = pwd
+        .ancestors()
+        .nth(depth)
+        .filter(|logical| dunce::canonicalize(logical).ok().as_deref() == Some(root.as_path()));
+    if let Some(logical) = logical {
         let logical = logical.display().to_string();
         if !roots.contains(&logical) {
             roots.push(logical);
@@ -61,6 +73,88 @@ pub fn working_copy_spellings(start: &Path) -> Vec<String> {
     }
 
     roots
+}
+
+/// `file` as a path from the root of its working copy, when it is a full
+/// path in this project, as seen from `cwd`. Links in it are followed, so
+/// every spelling of the project gives the same path, and a file of another
+/// worktree of the project starts from that worktree's root. As given
+/// otherwise: a path from the root already, a file outside the project, the
+/// root itself, a `..` past what exists.
+pub fn from_copy(cwd: &Path, file: &str) -> String {
+    let given = file.trim();
+    if !crate::decisions::is_full(given) {
+        return file.to_string();
+    }
+    let Some((real, dir)) = resolve(Path::new(given)) else {
+        return file.to_string();
+    };
+    let mut real = real.display().to_string();
+    if given.ends_with(['/', '\\']) && !real.ends_with('/') {
+        real.push('/');
+    }
+
+    let here = working_copy(cwd);
+    let own = working_copy(&dir);
+    let mut copies = vec![here.clone()];
+    if own != here && project_root(&own) == project_root(&here) {
+        copies.insert(0, own);
+    }
+    for copy in copies {
+        let rel = crate::scope::from_root(&copy.display().to_string(), &real);
+        if !crate::decisions::is_full(&rel) {
+            return rel;
+        }
+    }
+
+    file.to_string()
+}
+
+/// A path someone asks about, as the journal keeps it: a full path through
+/// `from_copy`; a path relative to `cwd` below the root, when it names
+/// something there, from the root; anything else (a path from the root, a
+/// commit, a PR) as given.
+pub fn asked_from(cwd: &Path, what: &str) -> String {
+    let given = what.trim();
+    if crate::decisions::is_full(given) {
+        return from_copy(cwd, what);
+    }
+    let here = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let below = here.join(given);
+    if here == working_copy(&here) || given.is_empty() || !below.exists() {
+        return what.to_string();
+    }
+    let rel = from_copy(&here, &below.display().to_string());
+
+    if crate::decisions::is_full(&rel) {
+        what.to_string()
+    } else {
+        rel
+    }
+}
+
+/// `p` with the links of its longest existing part followed, and the folder
+/// that part is or is in; `None` when nothing of it exists or a part after
+/// it is `..`.
+fn resolve(p: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut existing = p;
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        rest.push(existing.file_name()?);
+        existing = existing.parent()?;
+    }
+    let found = dunce::canonicalize(existing).ok()?;
+    let dir = if found.is_dir() {
+        found.clone()
+    } else {
+        found.parent()?.to_path_buf()
+    };
+    let mut real = found;
+    for part in rest.iter().rev() {
+        real.push(part);
+    }
+
+    Some((real, dir))
 }
 
 /// The plain upward walk behind `project_root`, with no worktree mapping.
@@ -312,6 +406,124 @@ mod tests {
         let wt = base.join("wt");
         git_in(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
         (main, wt)
+    }
+
+    /// A git repository at `base/repo` with the folder `crates/core`.
+    fn repo_in(base: &Path) -> PathBuf {
+        let main = base.join("repo");
+        std::fs::create_dir_all(main.join("crates/core")).unwrap();
+        git_in(&main, &["init", "-q"]);
+        main
+    }
+
+    #[test]
+    fn a_full_path_is_kept_from_the_root_of_its_copy() {
+        let d = TempDir::new().unwrap();
+        let main = repo_in(&dunce::canonicalize(d.path()).unwrap());
+        let root = main.display().to_string();
+        let core = main.join("crates/core");
+
+        assert_eq!(
+            from_copy(&main, &format!("{root}/crates/core/a.rs")),
+            "crates/core/a.rs"
+        );
+        assert_eq!(
+            from_copy(&core, &format!("{root}/crates/core/")),
+            "crates/core/"
+        );
+        assert_eq!(from_copy(&core, &format!("{root}/new/b.rs")), "new/b.rs");
+        assert_eq!(from_copy(&main, &format!("{root}/crates/../x.rs")), "x.rs");
+        // As given: a path from the root, a file outside, the root itself, a
+        // `..` after the part that exists.
+        for given in [
+            "crates/core/a.rs".to_string(),
+            "/etc/hosts".to_string(),
+            root.clone(),
+            format!("{root}/"),
+            format!("{root}/nope/../../x.rs"),
+        ] {
+            assert_eq!(from_copy(&main, &given), given);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_path_through_a_link_is_kept_from_the_root() {
+        let d = TempDir::new().unwrap();
+        let base = dunce::canonicalize(d.path()).unwrap();
+        let main = repo_in(&base);
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&main, &link).unwrap();
+
+        let through = format!("{}/crates/core/a.rs", link.display());
+        let real = format!("{}/crates/core/a.rs", main.display());
+        assert_eq!(from_copy(&main, &through), "crates/core/a.rs");
+        assert_eq!(from_copy(&link, &through), "crates/core/a.rs");
+        assert_eq!(from_copy(&link, &real), "crates/core/a.rs");
+    }
+
+    #[test]
+    fn a_full_path_in_another_worktree_of_the_project_starts_from_its_root() {
+        let d = TempDir::new().unwrap();
+        let main = repo_in(&dunce::canonicalize(d.path()).unwrap());
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let nested = main.join(".worktrees/x");
+        git_in(&main, &["worktree", "add", "-q", nested.to_str().unwrap()]);
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+
+        let in_nested = format!("{}/src/a.rs", nested.display());
+        let in_main = format!("{}/crates/core/b.rs", main.display());
+        assert_eq!(from_copy(&main, &in_nested), "src/a.rs");
+        assert_eq!(from_copy(&nested, &in_main), "crates/core/b.rs");
+    }
+
+    #[test]
+    fn a_path_asked_from_a_subfolder_is_asked_from_the_root() {
+        let d = TempDir::new().unwrap();
+        let main = repo_in(&dunce::canonicalize(d.path()).unwrap());
+        std::fs::write(main.join("crates/core/a.rs"), "").unwrap();
+        let core = main.join("crates/core");
+
+        assert_eq!(asked_from(&core, "a.rs"), "crates/core/a.rs");
+        assert_eq!(asked_from(&core, "./a.rs"), "crates/core/a.rs");
+        // Nothing of that name below: as given, a path from the root, a
+        // commit or a PR alike.
+        for given in ["crates/core/a.rs", "src/b.rs", "1a2b3c4", "#71"] {
+            assert_eq!(asked_from(&core, given), given);
+        }
+        assert_eq!(asked_from(&main, "crates/core/a.rs"), "crates/core/a.rs");
+        let full = format!("{}/crates/core/a.rs", main.display());
+        assert_eq!(asked_from(&core, &full), "crates/core/a.rs");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_spells_the_root_only_when_it_leads_to_the_root() {
+        let d = TempDir::new().unwrap();
+        let base = dunce::canonicalize(d.path()).unwrap();
+        let main = repo_in(&base);
+        let core = main.join("crates/core");
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&main, &link).unwrap();
+        let short = base.join("short");
+        std::os::unix::fs::symlink(&core, &short).unwrap();
+        let inner = main.join("core-link");
+        std::os::unix::fs::symlink(&core, &inner).unwrap();
+        let root = main.display().to_string();
+
+        assert_eq!(
+            spellings_with(&core, Some(&link.join("crates/core"))),
+            [root.clone(), link.display().to_string()]
+        );
+        // A link to a subfolder, a link inside the project, a PWD elsewhere.
+        for pwd in [&short, &inner, &base] {
+            assert_eq!(
+                spellings_with(&core, Some(pwd)),
+                vec![root.clone()],
+                "{pwd:?}"
+            );
+        }
+        assert_eq!(spellings_with(&core, None), vec![root]);
     }
 
     #[test]

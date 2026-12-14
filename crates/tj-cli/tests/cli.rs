@@ -4813,3 +4813,84 @@ fn rules_names_the_root_as_the_folder_was_opened_too() {
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["roots"], serde_json::json!([root.display().to_string()]));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_full_path_through_a_link_is_kept_from_the_root() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let real = base.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let root = git_root(&real);
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let (_line, task) = line_and_task(xdg.path(), &root);
+    let decision = tj_out(
+        xdg.path(),
+        &root,
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Templates are en, ru, hy only",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+
+    // Marked from the folder opened through the link, in its spelling.
+    let through = format!("{}/templates/", link.display());
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .env("PWD", &link)
+        .current_dir(&link)
+        .args(["mark", &decision, "--files", &through])
+        .assert()
+        .success();
+    assert_eq!(
+        marks_of(xdg.path(), &decision)[0]["meta"]["files"],
+        serde_json::json!(["templates/"])
+    );
+
+    let out = tj_out(xdg.path(), &root, &["why", "templates/x.html"]);
+    assert!(out.contains("Templates are en, ru, hy only"), "{out}");
+}
+
+#[test]
+fn why_asks_a_path_from_a_subfolder_from_the_root() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let proj = assert_fs::TempDir::new().unwrap();
+    let root = git_root(proj.path());
+    std::fs::create_dir_all(root.join("crates/core")).unwrap();
+    std::fs::write(root.join("crates/core/x.rs"), "").unwrap();
+    let (_line, task) = line_and_task(xdg.path(), proj.path());
+    let decision = tj_out(
+        xdg.path(),
+        proj.path(),
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Core stays pure",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+    tj_out(
+        xdg.path(),
+        proj.path(),
+        &["mark", &decision, "--files", "crates/core/x.rs"],
+    );
+
+    let out = tj_out(xdg.path(), &root.join("crates"), &["why", "core/x.rs"]);
+    assert!(out.contains("Core stays pure"), "{out}");
+}

@@ -11,6 +11,7 @@ use regex::Regex;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::LazyLock;
 
 /// One decision as it is read back.
@@ -132,13 +133,20 @@ fn text_of(conn: &Connection, event_id: &str) -> String {
 
 /// The decisions about `what` (a file path, a commit or a PR), newest first,
 /// at most `limit`. See [`refers`] for what counts as about; the files of a
-/// decision's mark count as its refs.
-pub fn about(conn: &Connection, what: &str, limit: usize) -> anyhow::Result<Vec<Found>> {
+/// decision's mark count as its refs. With `cwd`, a file kept as a full path
+/// in the project is compared from its root, as `what` is.
+pub fn about(
+    conn: &Connection,
+    what: &str,
+    limit: usize,
+    cwd: Option<&Path>,
+) -> anyhow::Result<Vec<Found>> {
     Ok(all(conn)?
         .into_iter()
         .filter(|f| {
             let mut refs = f.refs.clone();
             refs.files.extend(f.mark.files.iter().cloned());
+            from_copy(&mut refs.files, cwd);
             refers(&refs, &f.text, what)
         })
         .take(limit)
@@ -148,7 +156,14 @@ pub fn about(conn: &Connection, what: &str, limit: usize) -> anyhow::Result<Vec<
 /// The tasks with an entry about `what`, newest first, at most `limit`: by
 /// the entry's refs, the artifacts the index took from it (commits, PR
 /// links, files, tracker ids) or its text. A corrected entry does not count.
-pub fn tasks_about(conn: &Connection, what: &str, limit: usize) -> anyhow::Result<Vec<TaskHit>> {
+/// With `cwd`, a file kept as a full path in the project is compared from its
+/// root, as `what` is.
+pub fn tasks_about(
+    conn: &Connection,
+    what: &str,
+    limit: usize,
+    cwd: Option<&Path>,
+) -> anyhow::Result<Vec<TaskHit>> {
     let rows: Vec<(String, String, Option<String>, Option<String>)> = conn
         .prepare(
             "SELECT event_id, task_id, detail, artifacts FROM events_index
@@ -173,6 +188,7 @@ pub fn tasks_about(conn: &Connection, what: &str, limit: usize) -> anyhow::Resul
         refs.commits.extend(artifacts.commit_hashes);
         refs.prs.extend(artifacts.pr_urls);
         refs.files.extend(artifacts.files);
+        from_copy(&mut refs.files, cwd);
         let names_issue = artifacts
             .linked_issues
             .iter()
@@ -265,13 +281,14 @@ pub fn refers(refs: &Refs, text: &str, what: &str) -> bool {
 
     // A file ref ending in `/` is a folder: it covers what is in it. A path
     // from the project root matches from the root only; a full path, or a
-    // bare file name, also by its tail.
+    // bare file name (not a folder), also by its tail.
+    let bare = |raw: &str, p: &str| !p.contains('/') && !raw.trim().ends_with('/');
     let by_file = refs.files.iter().any(|f| {
         let folder = f.trim().ends_with('/');
         let r = norm(f);
         r == wanted
-            || ((is_full(&r) || !wanted.contains('/')) && tail(&r, &wanted))
-            || ((is_full(&wanted) || !r.contains('/')) && tail(&wanted, &r))
+            || ((is_full(&r) || bare(what, &wanted)) && tail(&r, &wanted))
+            || ((is_full(&wanted) || bare(f, &r)) && tail(&wanted, &r))
             || (folder
                 && (wanted.starts_with(&format!("{r}/"))
                     || (is_full(&wanted) && wanted.contains(&format!("/{r}/")))))
@@ -287,8 +304,18 @@ pub fn refers(refs: &Refs, text: &str, what: &str) -> bool {
     by_file || by_other || in_text(text, &wanted)
 }
 
+/// The full paths of `files` in the project of `cwd`, from its root.
+fn from_copy(files: &mut [String], cwd: Option<&Path>) {
+    let Some(cwd) = cwd else {
+        return;
+    };
+    for file in files.iter_mut().filter(|f| is_full(f.trim())) {
+        *file = crate::project_hash::from_copy(cwd, file);
+    }
+}
+
 /// A full path: from `/` or a Windows drive.
-fn is_full(p: &str) -> bool {
+pub(crate) fn is_full(p: &str) -> bool {
     let b = p.as_bytes();
 
     p.starts_with('/') || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
@@ -537,11 +564,11 @@ mod tests {
             put(&conn, e);
         }
 
-        let found = about(&conn, "src/a.rs", 10).unwrap();
+        let found = about(&conn, "src/a.rs", 10, None).unwrap();
         let texts = found.iter().map(|f| f.text.as_str()).collect::<Vec<_>>();
         assert_eq!(texts, ["New", "Old"]);
         assert_eq!(found[0].task_title, "Task A");
-        assert_eq!(about(&conn, "src/a.rs", 1).unwrap().len(), 1);
+        assert_eq!(about(&conn, "src/a.rs", 1, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -680,6 +707,36 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_is_not_a_bare_name() {
+        let root = refs(&["src/"], &[], &[]);
+        let deep = refs(&["crates/x/src/"], &[], &[]);
+
+        for what in ["src/a.rs", "src", "src/"] {
+            assert!(refers(&root, "", what), "{what}");
+        }
+        for what in ["crates/x/src", "crates/x/src/", "crates/x/src/a.rs"] {
+            assert!(!refers(&root, "", what), "{what}");
+        }
+        assert!(!refers(&deep, "", "src/"));
+    }
+
+    #[test]
+    fn a_full_folder_ref_answers_a_path_from_the_root() {
+        let (d, conn) = db();
+        let root = dunce::canonicalize(d.path()).unwrap();
+        std::fs::create_dir_all(root.join("crates/core")).unwrap();
+        open(&conn, "tj-a", "Task A");
+        let mut e = call("tj-a", EventType::Decision, "Core rule", "user", 1);
+        e.refs.files = vec![format!("{}/crates/core/", root.display())];
+        put(&conn, &e);
+
+        let asked = "crates/core/src/scope.rs";
+        assert_eq!(about(&conn, asked, 10, Some(&root)).unwrap().len(), 1);
+        assert_eq!(tasks_about(&conn, asked, 10, Some(&root)).unwrap().len(), 1);
+        assert!(about(&conn, asked, 10, None).unwrap().is_empty());
+    }
+
+    #[test]
     fn about_finds_a_decision_by_its_marks_folder() {
         let (_d, conn) = db();
         open(&conn, "tj-a", "Task A");
@@ -701,7 +758,7 @@ mod tests {
         mark.meta = serde_json::json!({ "decision": e.event_id, "files": ["templates/"], "topic": "templates" });
         put(&conn, &mark);
 
-        let found = about(&conn, "templates/hy/index.html", 10).unwrap();
+        let found = about(&conn, "templates/hy/index.html", 10, None).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].event_id, e.event_id);
     }
@@ -747,7 +804,7 @@ mod tests {
         put(&conn, &fix);
 
         let ids = |what: &str| {
-            tasks_about(&conn, what, 10)
+            tasks_about(&conn, what, 10, None)
                 .unwrap()
                 .into_iter()
                 .map(|h| h.task_id)
@@ -759,10 +816,10 @@ mod tests {
         assert_eq!(ids("src/a.rs"), ["tj-d"]);
         assert!(ids("nothing.rs").is_empty());
 
-        let c = &tasks_about(&conn, "DEV-4173", 10).unwrap()[0];
+        let c = &tasks_about(&conn, "DEV-4173", 10, None).unwrap()[0];
         assert_eq!(c.line, Some(("tj-l".to_string(), "World".to_string())));
         assert_eq!(c.status, "open");
-        let a = &tasks_about(&conn, "1a2b3c4", 10).unwrap()[0];
+        let a = &tasks_about(&conn, "1a2b3c4", 10, None).unwrap()[0];
         assert_eq!(a.goal.as_deref(), Some("G"));
         assert_eq!(a.title, "Task tj-a");
     }

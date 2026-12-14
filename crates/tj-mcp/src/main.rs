@@ -605,13 +605,11 @@ impl TaskJournalServer {
                         .lock()
                         .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                    // A full path inside the project is asked from its root.
-                    let root = tj_core::project_hash::working_copy(&dir)
-                        .display()
-                        .to_string();
-                    let what = &tj_core::scope::from_root(&root, what);
-                    let found = tj_core::decisions::about(&conn, what, 50)?;
-                    let tasks = tj_core::decisions::tasks_about(&conn, what, 50)?;
+                    // A full path, or one from a subfolder, is asked from
+                    // the root.
+                    let what = &tj_core::project_hash::asked_from(&dir, what);
+                    let found = tj_core::decisions::about(&conn, what, 50, Some(&dir))?;
+                    let tasks = tj_core::decisions::tasks_about(&conn, what, 50, Some(&dir))?;
 
                     let mut hits = found.iter().map(about_search_hit).collect::<Vec<_>>();
                     hits.extend(tasks.iter().map(task_about_hit));
@@ -838,15 +836,13 @@ impl TaskJournalServer {
                 );
                 event.corrects = p.corrects.clone();
                 event.supersedes = p.supersedes.clone();
-                // A full path inside the project is kept from its root.
-                let root = tj_core::project_hash::working_copy(&project_dir()?)
-                    .display()
-                    .to_string();
+                // A full path in the project is kept from its copy's root.
+                let dir = project_dir()?;
                 event.refs.files = p
                     .files
                     .iter()
                     .flatten()
-                    .map(|f| tj_core::scope::from_root(&root, f))
+                    .map(|f| tj_core::project_hash::from_copy(&dir, f))
                     .collect();
                 event.refs.commits = p.commits.clone().unwrap_or_default();
                 event.refs.prs = p.prs.clone().unwrap_or_default();
