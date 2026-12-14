@@ -55,6 +55,9 @@ The mod runs inside Claude Code and needs no setup. It:
 - on a new session's first prompt, attaches the session to its task and puts the
   task's brief in the prompt's context (a small model, `haiku`, chooses among the
   open tasks and lines; it gets 3 seconds);
+- when the agent reads or changes a file a line's rule governs, adds the rule after
+  the tool's result, once per conversation and again after a compaction; you do not
+  see it, and it works with capture off too;
 - shows the task and its line in a band above the prompt;
 - tells the agent, in the system prompt, to read the journal when you ask and not to
   write while it works.

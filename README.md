@@ -33,7 +33,7 @@ The border renders; the name block overflows on narrow cards.
 Next: Wrap the name block and re-run the preview tests.
 
 ## Line decisions
-In full: the rules about this task's topic or files, as many as fit; first sentence: the rest of them and the rules with no mark. All in full: task_pack("tj-qpdkkzkq6a")
+In full: the rules about this task's topic or files, as many as fit; by their first sentence: the rest. All in full: task_pack("tj-qpdkkzkq6a")
 - 01M9RFN3DH0EHKC6NN6YQSNPBH Every template lives in factory/blocks/<slug>/ and is built from the same block list. [templates · factory/blocks/] (together)
   Why: One block list keeps every template in step when a block changes.
 - 01M9RFN9AGJ9YD3F1XD6975X2W Names are set in each template's own font. (user)
@@ -139,7 +139,8 @@ each dropped entry with its reason, and why a capture failed (`--all-projects` f
 every project, `--json` for a script). The mod also logs each dropped entry; a
 transcript shows that line only for a mod loaded from a folder.
 
-**Brief.** On a new session's first prompt, the mod attaches the session to its task.
+**Brief.** On a new session's first prompt (typed, or handed over by `claude -p`, an
+IDE extension or the desktop app), the mod attaches the session to its task.
 `task-journal candidates` lists up to 8 open tasks and lines by branch name, words in
 your prompt, and recency. A small model (`haiku`, 3 seconds at most) picks the one this
 work is, or none. If there is none, the first capture opens a task. The mod then puts
@@ -151,7 +152,8 @@ checkpoint was recorded and how many entries came after it. The line's rules abo
 the task's topic or files come in full with their why, as many as fit, and the rest
 of them by their first sentence with their mark; the rules with no mark come by
 their first sentence, and the rules of other topics are counted by topic on one
-line. Marking a rule never pushes another out of the brief. "From other
+line; a task with no topic yet gets every rule, by its first sentence where it is
+not about the task's files. Marking a rule never pushes another out of the brief. "From other
 tasks" lists the decisions and rejections of the line's other tasks, open or
 closed, of the same topic or about the same files. It is not in the system
 prompt, so the prompt cache stays intact.
@@ -174,13 +176,15 @@ result: the line, the whole text, the why and the id, at most 5 rules and 4,000
 characters per call; the rest come with the next call on such a file. Each rule
 comes once per conversation, and again after a compaction; a subagent has its own
 count. You do not see the note. The mod reads the rules from `task-journal rules`
-once, and again after the journal is written. A rule advises; it never blocks a call.
+once, and again after the journal is written, a `task-journal` command run in the
+terminal included. A rule advises; it never blocks a call.
 
 **Marking older rules.** A rule recorded before marks existed has none: the brief
 shows it by its first sentence, and it reaches no file. Ask the agent to mark a
 line's rules. It lists them with `task-journal decisions --rules --unmarked`,
 proposes files and a topic for each, and a topic for each task, as one table, and
-writes them with `task-journal mark` only after your yes.
+writes them with `task-journal mark` only after your yes. A full path inside the
+project is kept from its root.
 
 **Passport.** A decision or a rejection carries its passport: what was decided
 (`text`), why (`why`), who decided (`decided_by`: `user`, `agent` or `together`).
