@@ -4980,3 +4980,52 @@ fn search_finds_cyrillic_words_in_any_case() {
     let none = tj_out(xdg.path(), proj.path(), &["search", "собака"]);
     assert!(!none.contains(task), "{none}");
 }
+
+#[test]
+fn a_close_captured_long_after_its_segment_is_not_stamped_with_the_checkout_now() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let proj = dunce::canonicalize(base.path()).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["checkout", "-q", "-b", "feat/later"],
+        &["commit", "-q", "--allow-empty", "-m", "x"],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&proj)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+    let close = |to: &str| {
+        let task = tj_out(xdg.path(), &proj, &["create", "T"]);
+        let input = serde_json::json!({"tasks": [{"task": {"id": task.trim()},
+            "close": {"outcome": "Shipped"}}]})
+        .to_string();
+        Command::cargo_bin("task-journal")
+            .unwrap()
+            .env("XDG_DATA_HOME", xdg.path())
+            .env("PATH", path_without_claude())
+            .current_dir(&proj)
+            .args(["capture", "--session", "s", "--transcript", "/t/s.jsonl"])
+            .args(["--from", "2026-12-12T10:00:00Z", "--to", to])
+            .write_stdin(input)
+            .assert()
+            .success();
+        let events = read_events_jsonl(xdg.path());
+        let last = events.lines().last().unwrap().to_string();
+        assert!(last.contains("\"close\""), "{last}");
+        last
+    };
+
+    // A session's tail, captured an hour after it ended: the checkout may have moved.
+    let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    assert!(!close(&hour_ago).contains("feat/later"));
+
+    // A live capture: the checkout is the one the work ended in.
+    let now = chrono::Utc::now().to_rfc3339();
+    assert!(close(&now).contains("feat/later"));
+}

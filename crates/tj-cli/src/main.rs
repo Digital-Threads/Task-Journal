@@ -2194,6 +2194,7 @@ fn capture(
     let conn = tj_core::db::open(&state_path)?;
     tj_core::db::ingest_new_events(&conn, &events_path, project_hash)?;
 
+    let is_fresh = tj_core::harvest::is_fresh(&to, chrono::Utc::now());
     let ctx = tj_core::capture::CaptureContext {
         project_hash: project_hash.to_string(),
         session_id: session.clone(),
@@ -2204,9 +2205,11 @@ fn capture(
     let mut plan = tj_core::capture::plan(&conn, &ctx, &input)?;
 
     // The same close harvest as `close`: the commit, branch and PR of
-    // this checkout, so the closed brief shows what shipped.
+    // this checkout, so the closed brief shows what shipped. Not for a
+    // segment that ended long ago (a session's tail): the checkout may have
+    // moved on since.
     let close = tj_core::event::EventType::Close;
-    if plan.events.iter().any(|e| e.event_type == close) {
+    if is_fresh && plan.events.iter().any(|e| e.event_type == close) {
         let artifacts = tj_core::harvest::harvest(cwd);
         for event in plan.events.iter_mut().filter(|e| e.event_type == close) {
             tj_core::harvest::stamp(event, &artifacts);

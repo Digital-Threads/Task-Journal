@@ -126,6 +126,19 @@ pub fn harvest(dir: &Path) -> Artifacts {
     })
 }
 
+/// How long after a captured segment's end its close is still stamped with
+/// the checkout's commit, branch and PR. A live capture writes within
+/// minutes (its fork has five); a session's tail is captured later, when the
+/// checkout may have moved on, and is stamped with nothing rather than that.
+pub const FRESH_MINUTES: i64 = 15;
+
+/// Whether a segment that ended at `to` (RFC 3339) is fresh at `now`: see
+/// [`FRESH_MINUTES`]. A `to` that is no time is not.
+pub fn is_fresh(to: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(to)
+        .is_ok_and(|end| now.signed_duration_since(end) <= chrono::Duration::minutes(FRESH_MINUTES))
+}
+
 /// Put harvested `arts` on a close `event`: the whole set in `meta.artifacts`,
 /// and the commits and PRs in `refs`, where the brief reads them. Does nothing
 /// for an empty set.
@@ -237,6 +250,19 @@ fn gh_repo_url(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_is_fresh_for_fifteen_minutes_after_its_end() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        assert!(is_fresh("2026-12-14T12:00:00Z", now));
+        assert!(is_fresh("2026-12-14T11:45:00.000Z", now));
+        assert!(!is_fresh("2026-12-14T11:44:59Z", now));
+        assert!(!is_fresh("2026-12-13T12:00:00Z", now));
+        assert!(!is_fresh("not a time", now));
+    }
 
     #[test]
     fn stamp_puts_commits_and_prs_in_refs_and_keeps_meta_artifacts() {
