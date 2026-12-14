@@ -17,6 +17,7 @@
 
 # Local design specs & plans (not versioned)
 .docs/
+docs/superpowers/
 
 # Types Claude Code lays beside a mod it loads from this folder
 plugin/.claude-plugin/types/
