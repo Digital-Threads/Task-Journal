@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **A piped run of Node's own test runner counts as a check.** The mod now reads
+  its totals, `ℹ fail 1` and `ℹ pass 4` (`# fail 1` and `# pass 4` in TAP), so a
+  piped `npm test` on it counts as failed or passed when its output keeps those
+  lines, and a check that failed and later passed starts a capture. A failed run
+  prints its failures after the totals, so a `| tail` may cut them off; then it
+  counts as neither, as before.
+
 ## [1.0.0] - 2026-12-14
 
 Task Journal now keeps the journal by itself. Inside Claude Code the mod reads the

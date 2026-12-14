@@ -311,6 +311,16 @@ describe('hasCheckFailed', () => {
     expect(hasCheckFailed('cargo clippy 2>&1 | tail -2', false, '    Finished `dev` profile [unoptimized] target(s) in 3.1s')).toBe(false)
   })
 
+  test("a piped run of Node's own test runner fails by its totals, the count after the word", () => {
+    const totals = (pass: number, fail: number, mark: string) =>
+      [`tests ${pass + fail}`, 'suites 0', `pass ${pass}`, `fail ${fail}`, 'cancelled 0', 'skipped 0', 'todo 0', 'duration_ms 52.69'].map((line) => `${mark} ${line}`).join('\n')
+
+    expect(hasCheckFailed('npm test 2>&1 | tail -20', false, `✖ range (0.61ms)\n${totals(4, 1, 'ℹ')}`)).toBe(true)
+    expect(hasCheckFailed('npm test 2>&1 | tail -20', false, `✔ range (0.15ms)\n${totals(5, 0, 'ℹ')}`)).toBe(false)
+    expect(hasCheckFailed('npm test -- --test-reporter=tap 2>&1 | tail -9', false, totals(4, 1, '#'))).toBe(true)
+    expect(hasCheckFailed('npm test -- --test-reporter=tap 2>&1 | tail -9', false, totals(5, 0, '#'))).toBe(false)
+  })
+
   test('a piped check whose output shows neither a failure nor a pass is not known', () => {
     expect(hasCheckFailed('cargo test 2>&1 | head -40', false, '   Compiling a v0.1.0\n     Running unittests')).toBe(null)
     expect(hasCheckFailed('npx tsc -p . | tail -3', false, '')).toBe(null)
