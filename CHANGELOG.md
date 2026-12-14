@@ -46,10 +46,10 @@ classifier and everything that only served them are gone.
   compaction. The answer goes through the new `task-journal capture`, which drops
   entries without a passport and ones already recorded. A session can move between
   tasks, and each entry goes to its own task; new tasks of one capture that name
-  the same new line share it. Every task whose work moved in the segment (an
-  entry, a change, a commit) gets a checkpoint, with entries or without; a
-  decision's text is the call itself, and what was done for it goes in the
-  checkpoint. The model also gets the facts of the segment: the files read or
+  the same new line share it. The model is asked for a checkpoint on every task
+  whose work moved in the segment (an entry, a change, a commit), with entries or
+  without, and to write a decision as the call itself, with what was done for it
+  in the checkpoint. The model also gets the facts of the segment: the files read or
   changed, the commits made (from `git commit` output) and the pull requests opened
   (from `gh` output); it links each entry to the ones it is about, and gives each
   decision and rejection, and each new task in a line, a topic in the user's
@@ -68,21 +68,22 @@ classifier and everything that only served them are gone.
   the next start in the same project after a session end. A tail older than 7
   days is dropped.
 - **Attaching a session to its task.** On a session's first prompt (typed, sent
-  from a phone, or handed over by `claude -p`, an IDE extension or the desktop
-  app), `task-journal candidates` lists up to 8 open tasks and lines by branch name,
+  from a phone, or handed over by `claude -p` or another Agent SDK host),
+  `task-journal candidates` lists up to 8 open tasks and lines by branch name,
   words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
   picks one or none. With none, the first capture opens a task.
 - **The brief.** `task-journal brief` (`pack` stays as an alias) and `task_pack`
   print where the work stopped and what is next, the rules of the line, the
   decisions and rejections of the line's other tasks, and the task's history with
-  the latest 15 entries in full. Its first line gives the task's title, id and
-  status. The line's rules about the task's topic or files
+  the latest 15 entries in full; of its checkpoints, the history keeps the
+  latest only (`full` keeps them all). Its first line gives the task's title, id
+  and status. The line's rules about the task's topic or files
   come in full with their why and their mark, as many as fit, and the rest of them
   by their first sentence with their mark; the rules with no mark come by their
   first sentence, and the rules of other topics are counted by topic on one line
   (`task_pack` on the line gives them all). A task with no topic yet gets every
-  rule, by its first sentence where it is not about the task's files. Marking a rule never pushes another out
-  of the brief. "From other tasks" lists the decisions and rejections of the
+  other rule by its first sentence, after those, in the room they leave. Marking
+  a rule never pushes another out of the brief. "From other tasks" lists the decisions and rejections of the
   line's other tasks, open or closed, of the same topic or about the same files,
   newest first. The brief of a line groups its tasks by topic. The brief is at most
   12,000 characters; `full` is at most 32 KiB. The mod puts it in the prompt's
@@ -105,7 +106,8 @@ classifier and everything that only served them are gone.
   `commits`.
 - **Marks and topics.** A decision or a rejection carries a mark: the files and
   folders it governs (from the project root; a folder ends with `/`; a full path
-  inside the project is kept from its root) and a topic of one or two lowercase
+  in the project, through a symbolic link too, is kept from the root of its
+  working copy, a git worktree's own root for a file in one) and a topic of one or two lowercase
   words. A task in a line has a topic too; the capture gives one to a task in a
   line that has none yet. The capture sets them; `event_add` takes `topic`, `task-journal event` takes `--topic`, and
   `task-journal mark <id> --files a,b/ --topic t` marks an entry already written
@@ -118,19 +120,21 @@ classifier and everything that only served them are gone.
   compaction; a subagent has its own count. The user does not see the note, and a
   rule never blocks a call. The mod reads the rules from the new `task-journal
   rules` once, and again after the journal is written: by a capture, a journal
-  tool or a `task-journal` command run in the terminal. A file reached through a
-  symbolic link the session's folder was opened by, or on Windows with its drive
-  letter in another case, gets its rules too.
+  tool or a `task-journal` command the agent runs with its Bash tool (a command
+  you run in your own terminal is not seen). A file reached through a symbolic
+  link to the project's root (or above it) that the session's folder was opened
+  by, or on Windows with its drive letter in another case, gets its rules too.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
   The brief says on which day the latest one was recorded, how many days ago, and
   how many entries the task got after it.
 - **`task-journal why <file, commit, PR or tracker id>`** lists the tasks about it,
   each with its goal and line, then the decisions and rejections about it, newest
   first, each with its why: the ones that have it in their refs or their mark (a
-  path from the project root, or a full path inside it; a file inside a folder
-  they name; a bare file name wherever it is; a commit by 7 digits or more; a PR by
-  number or URL) or name it in their text (a PR as `#71` or
-  `PR 71`, a commit by its hash, a file by its name or path as a whole word). The
+  path from the project root; a full path in the project, or a path from the
+  folder you are in, is asked from the root; a file inside a folder they name; a
+  bare file name wherever it is; a commit by 7 digits or more; a PR by number or
+  URL) or name it in their text (a PR as `#71` or `PR 71`, a commit by its hash,
+  a file by its name or path as a whole word, or by its end there). The
   agent gets the same from `task_search` with `about`, each task with its line.
 - **`task-journal decisions`** lists decisions and rejections, newest first;
   `--by agent` shows the calls the agent made without the user, to review them;
