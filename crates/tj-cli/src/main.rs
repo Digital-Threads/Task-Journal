@@ -1147,14 +1147,27 @@ fn real_main() -> Result<()> {
         }
         Commands::Rules => {
             let cwd = std::env::current_dir()?;
-            let mut roots = tj_core::project_hash::working_copy_spellings(&cwd);
-            let root = roots[0].clone();
+            let spellings = tj_core::project_hash::working_copy_spellings(&cwd);
+            let root = spellings[0].clone();
+            let mut roots = spellings.clone();
             // A file read in another worktree of the project is matched from
-            // that worktree's root.
+            // that worktree's root; one inside this copy, in each spelling of
+            // its root too.
             for copy in tj_core::project_hash::copies(&cwd) {
-                let copy = copy.display().to_string();
-                if !roots.contains(&copy) {
-                    roots.push(copy);
+                let inside = copy
+                    .strip_prefix(&root)
+                    .ok()
+                    .filter(|rest| !rest.as_os_str().is_empty());
+                let spelled = inside.into_iter().flat_map(|rest| {
+                    spellings[1..]
+                        .iter()
+                        .map(move |s| std::path::Path::new(s).join(rest))
+                });
+                for copy in std::iter::once(copy.clone()).chain(spelled) {
+                    let copy = copy.display().to_string();
+                    if !roots.contains(&copy) {
+                        roots.push(copy);
+                    }
                 }
             }
             let mut rules = match project_journal()? {

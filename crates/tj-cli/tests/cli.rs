@@ -4823,6 +4823,40 @@ fn rules_names_the_root_as_the_folder_was_opened_too() {
 
 #[cfg(unix)]
 #[test]
+fn rules_name_a_worktree_inside_the_project_as_the_folder_was_opened_too() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let (main, _beside) = repo_with_worktree(base.path());
+    let main = dunce::canonicalize(&main).unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["worktree", "add", "-q", ".claude/worktrees/x"])
+        .current_dir(&main)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git worktree add");
+    let link = base.path().join("link");
+    std::os::unix::fs::symlink(&main, &link).unwrap();
+
+    let out = Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .env("PWD", &link)
+        .current_dir(&link)
+        .arg("rules")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    let roots: Vec<String> = serde_json::from_value(v["roots"].clone()).unwrap();
+    let through = link.join(".claude/worktrees/x").display().to_string();
+    assert!(roots.contains(&through), "{roots:?}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_full_path_through_a_link_is_kept_from_the_root() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let base = assert_fs::TempDir::new().unwrap();
