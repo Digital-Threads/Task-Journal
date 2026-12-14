@@ -1823,6 +1823,14 @@ describe('line rules at the moment of work', () => {
     expect((await read($, '/work/templates/a.html')).context).toEqual([noteOf('tj-r1')])
   })
 
+  test('a file in a worktree inside the project gets the rule', async ($, on) => {
+    attach(on, { active: () => TASK, rules: [rule('tj-r1')], rulesRoots: ['/work', '/work/.claude/worktrees/x'] })
+    tools(on)
+    await $.session.start(START)
+
+    expect((await read($, '/work/.claude/worktrees/x/templates/a.html')).context).toEqual([noteOf('tj-r1')])
+  })
+
   test('the rules are read again after the journal is written from Bash', async ($, on) => {
     const rules = [rule('tj-r1')]
     const seen = attach(on, { active: () => TASK, rules })

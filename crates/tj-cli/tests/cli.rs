@@ -4894,3 +4894,58 @@ fn why_asks_a_path_from_a_subfolder_from_the_root() {
     let out = tj_out(xdg.path(), &root.join("crates"), &["why", "core/x.rs"]);
     assert!(out.contains("Core stays pure"), "{out}");
 }
+
+#[test]
+fn a_path_into_a_worktree_inside_the_project_is_kept_from_its_root() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let (main, _beside) = repo_with_worktree(base.path());
+    let main = dunce::canonicalize(&main).unwrap();
+    let nested = main.join(".claude/worktrees/x");
+    let ok = std::process::Command::new("git")
+        .args(["worktree", "add", "-q", nested.to_str().unwrap()])
+        .current_dir(&main)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git worktree add");
+    let (_line, task) = line_and_task(xdg.path(), &main);
+    let decision = tj_out(
+        xdg.path(),
+        &main,
+        &[
+            "event",
+            &task,
+            "--type",
+            "decision",
+            "--text",
+            "Templates are en, ru, hy only",
+            "--why",
+            "the owner said so",
+            "--decided-by",
+            "user",
+        ],
+    );
+
+    tj_out(
+        xdg.path(),
+        &main,
+        &[
+            "mark",
+            &decision,
+            "--files",
+            ".claude/worktrees/x/templates/",
+        ],
+    );
+    assert_eq!(
+        marks_of(xdg.path(), &decision)[0]["meta"]["files"],
+        serde_json::json!(["templates/"])
+    );
+
+    // The mod matches a file read in the worktree from the worktree's root.
+    let rules: serde_json::Value =
+        serde_json::from_str(&tj_out(xdg.path(), &main, &["rules"])).unwrap();
+    let roots: Vec<String> = serde_json::from_value(rules["roots"].clone()).unwrap();
+    assert!(roots.contains(&nested.display().to_string()), "{roots:?}");
+}

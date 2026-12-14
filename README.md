@@ -210,7 +210,9 @@ works. When you ask why something is the way it is, it reads the journal
 decisions about a file, commit, PR or tracker id). It writes only if you ask it to.
 
 **Worktrees.** A linked git worktree uses the journal of its main checkout, so one
-task is not split in two.
+task is not split in two. A path in the journal never points inside a worktree's
+folder, since a worktree can be deleted: a file in a worktree is kept from the
+worktree's own root, as it is in the main checkout.
 
 **Without the mod.** Codex and other MCP clients get the six tools and no mod. Their
 agent keeps the journal by hand: open a task, record as it goes, close it with an

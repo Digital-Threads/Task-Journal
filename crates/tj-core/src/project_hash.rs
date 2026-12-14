@@ -75,62 +75,120 @@ fn spellings_with(start: &Path, pwd: Option<&Path>) -> Vec<String> {
     roots
 }
 
-/// `file` as a path from the root of its working copy, when it is a full
-/// path in this project, as seen from `cwd`. Links in it are followed, so
-/// every spelling of the project gives the same path, and a file of another
-/// worktree of the project starts from that worktree's root. As given
-/// otherwise: a path from the root already, a file outside the project, the
-/// root itself, a `..` past what exists.
-pub fn from_copy(cwd: &Path, file: &str) -> String {
-    let given = file.trim();
-    if !crate::decisions::is_full(given) {
-        return file.to_string();
-    }
-    let Some((real, dir)) = resolve(Path::new(given)) else {
-        return file.to_string();
-    };
-    let mut real = real.display().to_string();
-    if given.ends_with(['/', '\\']) && !real.ends_with('/') {
-        real.push('/');
+/// The working copies of the project `start` is in, that exist: its main
+/// checkout, then each linked worktree of it by path; outside git, just the
+/// working copy of `start`.
+pub fn copies(start: &Path) -> Vec<PathBuf> {
+    let here = working_copy(start);
+    let main = project_root(&here);
+    let mut all = vec![main.clone()];
+
+    // Git lists each linked worktree in `.git/worktrees/<name>/gitdir`, the
+    // path of the worktree's own `.git` file.
+    let mut linked: Vec<PathBuf> = std::fs::read_dir(main.join(".git").join("worktrees"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let gitdir = std::fs::read_to_string(entry.path().join("gitdir")).ok()?;
+            let dot_git = dunce::canonicalize(entry.path().join(gitdir.trim())).ok()?;
+            dot_git.parent().map(Path::to_path_buf)
+        })
+        .filter(|wt| main_checkout(wt).as_deref() == Some(main.as_path()))
+        .collect();
+    linked.sort();
+    all.extend(linked);
+    if !all.contains(&here) {
+        all.push(here);
     }
 
-    let here = working_copy(cwd);
-    let own = working_copy(&dir);
-    let mut copies = vec![here.clone()];
-    if own != here && project_root(&own) == project_root(&here) {
-        copies.insert(0, own);
+    all
+}
+
+/// Paths as the journal keeps them, seen from one folder: from the root of
+/// the working copy the file is in, never inside a worktree's folder (a
+/// worktree can be deleted).
+pub struct Paths {
+    here: PathBuf,
+    /// The worktrees of the project inside `here`, as paths from it ending in
+    /// `/`, the longest first.
+    nested: Vec<String>,
+}
+
+impl Paths {
+    pub fn of(cwd: &Path) -> Self {
+        let here = working_copy(cwd);
+        let mut nested: Vec<String> = copies(&here)
+            .iter()
+            .filter(|copy| **copy != here)
+            .filter_map(|copy| copy.strip_prefix(&here).ok())
+            .map(|rest| format!("{}/", rest.display().to_string().replace('\\', "/")))
+            .collect();
+        nested.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+
+        Self { here, nested }
     }
-    for copy in copies {
-        let rel = crate::scope::from_root(&copy.display().to_string(), &real);
+
+    /// `file` from the root of its working copy, when it is in this project:
+    /// a full path in any spelling (links are followed) or in any worktree,
+    /// and a path from the root that leads into a worktree inside the
+    /// project. As given otherwise: a path from the root already, a file
+    /// outside the project, a copy's root itself, a `..` past what exists.
+    pub fn keep(&self, file: &str) -> String {
+        let given = file.trim();
+        if !crate::decisions::is_full(given) {
+            let path = given.replace('\\', "/");
+            return self
+                .nested
+                .iter()
+                .find_map(|prefix| path.strip_prefix(prefix.as_str()))
+                .filter(|rest| !rest.is_empty())
+                .map_or_else(|| file.to_string(), str::to_string);
+        }
+
+        let Some((real, dir)) = resolve(Path::new(given)) else {
+            return file.to_string();
+        };
+        let mut real = real.display().to_string();
+        if given.ends_with(['/', '\\']) && !real.ends_with('/') {
+            real.push('/');
+        }
+        let own = working_copy(&dir);
+        let mut roots = vec![self.here.clone()];
+        if own != self.here && project_root(&own) == project_root(&self.here) {
+            roots.insert(0, own);
+        }
+        for root in roots {
+            let rel = crate::scope::from_root(&root.display().to_string(), &real);
+            if !crate::decisions::is_full(&rel) {
+                return rel;
+            }
+        }
+
+        file.to_string()
+    }
+}
+
+/// A path someone asks about, as the journal keeps it (`Paths::keep`); a
+/// path relative to `cwd` below the root, when it names something there,
+/// from the root. Anything else (a commit, a PR) as given.
+pub fn asked_from(cwd: &Path, what: &str) -> String {
+    let given = what.trim();
+    let paths = Paths::of(cwd);
+    let here = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let below = here.join(given);
+    if !crate::decisions::is_full(given)
+        && !given.is_empty()
+        && here != paths.here
+        && below.exists()
+    {
+        let rel = paths.keep(&below.display().to_string());
         if !crate::decisions::is_full(&rel) {
             return rel;
         }
     }
 
-    file.to_string()
-}
-
-/// A path someone asks about, as the journal keeps it: a full path through
-/// `from_copy`; a path relative to `cwd` below the root, when it names
-/// something there, from the root; anything else (a path from the root, a
-/// commit, a PR) as given.
-pub fn asked_from(cwd: &Path, what: &str) -> String {
-    let given = what.trim();
-    if crate::decisions::is_full(given) {
-        return from_copy(cwd, what);
-    }
-    let here = dunce::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let below = here.join(given);
-    if here == working_copy(&here) || given.is_empty() || !below.exists() {
-        return what.to_string();
-    }
-    let rel = from_copy(&here, &below.display().to_string());
-
-    if crate::decisions::is_full(&rel) {
-        what.to_string()
-    } else {
-        rel
-    }
+    paths.keep(what)
 }
 
 /// `p` with the links of its longest existing part followed, and the folder
@@ -408,6 +466,10 @@ mod tests {
         (main, wt)
     }
 
+    fn from_copy(cwd: &Path, file: &str) -> String {
+        Paths::of(cwd).keep(file)
+    }
+
     /// A git repository at `base/repo` with the folder `crates/core`.
     fn repo_in(base: &Path) -> PathBuf {
         let main = base.join("repo");
@@ -475,6 +537,47 @@ mod tests {
         let in_main = format!("{}/crates/core/b.rs", main.display());
         assert_eq!(from_copy(&main, &in_nested), "src/a.rs");
         assert_eq!(from_copy(&nested, &in_main), "crates/core/b.rs");
+    }
+
+    #[test]
+    fn copies_are_the_main_checkout_and_every_worktree() {
+        let d = TempDir::new().unwrap();
+        let base = dunce::canonicalize(d.path()).unwrap();
+        let main = repo_in(&base);
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let nested = main.join(".worktrees/x");
+        let beside = base.join("beside");
+        for wt in [&nested, &beside] {
+            git_in(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+        }
+
+        for from in [&main, &nested, &beside.join("crates")] {
+            std::fs::create_dir_all(from).unwrap();
+            assert_eq!(copies(from), [main.clone(), beside.clone(), nested.clone()]);
+        }
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(copies(&plain), [plain]);
+    }
+
+    #[test]
+    fn a_path_into_a_worktree_inside_the_project_starts_from_its_root() {
+        let d = TempDir::new().unwrap();
+        let main = repo_in(&dunce::canonicalize(d.path()).unwrap());
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let nested = main.join(".claude/worktrees/x");
+        git_in(&main, &["worktree", "add", "-q", nested.to_str().unwrap()]);
+        let paths = Paths::of(&main);
+
+        assert_eq!(paths.keep(".claude/worktrees/x/src/a.rs"), "src/a.rs");
+        assert_eq!(paths.keep(".claude/worktrees/x/templates/"), "templates/");
+        for given in [
+            "src/a.rs",
+            ".claude/worktrees/x/",
+            ".claude/worktrees/xy/a.rs",
+        ] {
+            assert_eq!(paths.keep(given), given);
+        }
     }
 
     #[test]

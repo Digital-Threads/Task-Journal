@@ -421,14 +421,19 @@ export function relativeTo(root: string, file: string): string | null {
   return rest === '' || rest.split('/').includes('..') ? null : rest
 }
 
-/** `file` from the first of `roots` it is under, or null. */
+/**
+ * `file` from the deepest of `roots` it is under, or null: a file in a
+ * worktree inside the project is from the worktree's root, never from inside
+ * its folder (a worktree can be deleted).
+ */
 export function fromRoots(roots: string[], file: string): string | null {
+  let best: string | null = null
   for (const root of roots) {
     const rel = relativeTo(root, file)
-    if (rel !== null) return rel
+    if (rel !== null && (best === null || rel.length < best.length)) best = rel
   }
 
-  return null
+  return best
 }
 
 function withDrive(path: string): string {
@@ -631,7 +636,7 @@ export function capturePrompt(input: {
     '- commits, prs: the ones the entry is about. for_line: true for a decision that holds for the whole line.',
     '- topic: one or two lowercase words in the user\'s language for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. The session\'s task in a line with no topic yet gets one in its group\'s ref: {"id": "tj-…", "topic": "…"}. A decision with for_line true always gets files and a topic.',
     "- When the conversation changes, reverses or replaces an earlier decision or rejection — one in the recorded list below or in a brief above — write the new one with supersedes set to that entry's id; the old one then stops counting.",
-    "- Write the meaning, not the words: short, in the user's language. Each text reads on its own, without this conversation: full file paths, ids, numbers; never \"this\", \"as above\" or \"that option\".",
+    "- Write the meaning, not the words: short, in the user's language. Each text reads on its own, without this conversation: file paths from the project root (a worktree's from its own root: it can be deleted), ids, numbers; never \"this\", \"as above\" or \"that option\".",
     '- checkpoint: on the group of every task whose work moved in this segment — an entry, a change, a commit, a step done — where its work stopped and the next step; null only on a group whose work did not move. close: only when the user says in words that the task is finished or dropped. A commit, a push or passing tests finish a step, not the task — write a checkpoint instead.',
     '- Nothing moved and nothing worth keeping: {"tasks": []}.',
     '',

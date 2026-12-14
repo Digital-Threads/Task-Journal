@@ -107,7 +107,9 @@ classifier and everything that only served them are gone.
 - **Marks and topics.** A decision or a rejection carries a mark: the files and
   folders it governs (from the project root; a folder ends with `/`; a full path
   in the project, through a symbolic link too, is kept from the root of its
-  working copy, a git worktree's own root for a file in one) and a topic of one or two lowercase
+  working copy, a git worktree's own root for a file in one; a path never points
+  inside a worktree's folder, since a worktree can be deleted: a path into a
+  worktree inside the project is kept from that worktree's root) and a topic of one or two lowercase
   words. A task in a line has a topic too; the capture gives one to a task in a
   line that has none yet. The capture sets them; `event_add` takes `topic`, `task-journal event` takes `--topic`, and
   `task-journal mark <id> --files a,b/ --topic t` marks an entry already written
@@ -123,7 +125,9 @@ classifier and everything that only served them are gone.
   tool or a `task-journal` command the agent runs with its Bash tool (a command
   you run in your own terminal is not seen). A file reached through a symbolic
   link to the project's root (or above it) that the session's folder was opened
-  by, or on Windows with its drive letter in another case, gets its rules too.
+  by, or on Windows with its drive letter in another case, gets its rules too, and
+  so does a file in another worktree of the project: `rules` lists the root of
+  every working copy, and the mod reads a file from the deepest root it is under.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
   The brief says on which day the latest one was recorded, how many days ago, and
   how many entries the task got after it.

@@ -371,6 +371,9 @@ describe('relativeTo', () => {
     expect(fromRoots(['/real/proj', '/link/proj'], '/real/proj/src/a.rs')).toBe('src/a.rs')
     expect(fromRoots(['/real/proj'], '/elsewhere/a.rs')).toBe(null)
     expect(fromRoots([], '/real/proj/a.rs')).toBe(null)
+    // A worktree inside the project: its own root, whatever the order.
+    expect(fromRoots(['/w', '/w/.claude/worktrees/x'], '/w/.claude/worktrees/x/src/a.rs')).toBe('src/a.rs')
+    expect(fromRoots(['/w/.claude/worktrees/x', '/w'], '/w/src/a.rs')).toBe('src/a.rs')
   })
 
   test('a file outside the root, or one that climbs out of it, is null', () => {
@@ -538,6 +541,15 @@ describe('capturePrompt', () => {
 
     expect(text).toContain(
       '- The text of a decision or a rejection is the call itself, as it holds from now on; what was done to carry it out (a file written, a commit, a push) goes in the checkpoint, not in that text.',
+    )
+  })
+
+  test('paths in texts are from the project root, never full ones', () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).not.toContain('full file paths')
+    expect(text).toContain(
+      "Each text reads on its own, without this conversation: file paths from the project root (a worktree's from its own root: it can be deleted), ids, numbers;",
     )
   })
 

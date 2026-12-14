@@ -34,7 +34,9 @@ struct RulesReport {
     /// The working copy the rules' paths start from.
     root: String,
     /// Every spelling of `root`: itself, then the one through the symbolic
-    /// link the session's folder was opened by, if any.
+    /// link the session's folder was opened by, if any; then the root of
+    /// every other working copy of the project (its main checkout and its
+    /// worktrees).
     roots: Vec<String>,
     rules: Vec<tj_core::scope::Rule>,
 }
@@ -1121,13 +1123,10 @@ fn real_main() -> Result<()> {
             }
             let conn = tj_core::db::open(&state_path)?;
             tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-            // A full path in this project is kept from its copy's root.
-            let files = files.map(|files| {
-                files
-                    .iter()
-                    .map(|f| tj_core::project_hash::from_copy(&cwd, f))
-                    .collect()
-            });
+            // A path in this project is kept from its copy's root, never
+            // inside a worktree's folder.
+            let paths = tj_core::project_hash::Paths::of(&cwd);
+            let files = files.map(|files| files.iter().map(|f| paths.keep(f)).collect());
             let event = tj_core::scope::mark_event(
                 &conn,
                 &id,
@@ -1144,17 +1143,26 @@ fn real_main() -> Result<()> {
         }
         Commands::Rules => {
             let cwd = std::env::current_dir()?;
-            let roots = tj_core::project_hash::working_copy_spellings(&cwd);
+            let mut roots = tj_core::project_hash::working_copy_spellings(&cwd);
             let root = roots[0].clone();
+            // A file read in another worktree of the project is matched from
+            // that worktree's root.
+            for copy in tj_core::project_hash::copies(&cwd) {
+                let copy = copy.display().to_string();
+                if !roots.contains(&copy) {
+                    roots.push(copy);
+                }
+            }
             let mut rules = match project_journal()? {
                 Some(conn) => tj_core::scope::rules(&conn)?,
                 None => Vec::new(),
             };
             // A rule marked with a full path in this project, in any
-            // spelling, compares like one marked from its root.
+            // spelling or worktree, compares like one marked from its root.
+            let paths = tj_core::project_hash::Paths::of(&cwd);
             for rule in &mut rules {
                 for file in &mut rule.files {
-                    *file = tj_core::project_hash::from_copy(&cwd, file);
+                    *file = paths.keep(file);
                 }
             }
 
@@ -2172,10 +2180,12 @@ fn capture(
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
     let mut input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
         .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
-    // A full path in this project is kept from its copy's root.
+    // A path in this project is kept from its copy's root, never inside a
+    // worktree's folder.
+    let paths = tj_core::project_hash::Paths::of(cwd);
     for entry in input.tasks.iter_mut().flat_map(|g| g.entries.iter_mut()) {
         for file in &mut entry.files {
-            *file = tj_core::project_hash::from_copy(cwd, file);
+            *file = paths.keep(file);
         }
     }
 

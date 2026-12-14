@@ -836,14 +836,10 @@ impl TaskJournalServer {
                 );
                 event.corrects = p.corrects.clone();
                 event.supersedes = p.supersedes.clone();
-                // A full path in the project is kept from its copy's root.
-                let dir = project_dir()?;
-                event.refs.files = p
-                    .files
-                    .iter()
-                    .flatten()
-                    .map(|f| tj_core::project_hash::from_copy(&dir, f))
-                    .collect();
+                // A path in the project is kept from its copy's root, never
+                // inside a worktree's folder.
+                let paths = tj_core::project_hash::Paths::of(&project_dir()?);
+                event.refs.files = p.files.iter().flatten().map(|f| paths.keep(f)).collect();
                 event.refs.commits = p.commits.clone().unwrap_or_default();
                 event.refs.prs = p.prs.clone().unwrap_or_default();
                 tj_core::passport::write(&mut event.meta, &passport);
