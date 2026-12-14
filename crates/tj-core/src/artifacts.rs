@@ -131,13 +131,14 @@ pub fn extract(text: &str) -> Artifacts {
     static_re(&TICKET, |m| a.linked_issues.push(m.to_string()), text);
 
     // File paths — heuristic: path-like tokens with at least one slash
-    // (and an extension) OR a leading ./ . Path segments allow a
+    // (and an extension) OR a leading ./ ; an absolute path keeps its
+    // leading slash. Path segments allow a
     // leading dot so `.docs/specs/auth.md`, `.github/workflows/ci.yml`
     // etc are captured as artifacts. Tight enough to skip prose, loose
     // enough to catch the common cases (src/foo.rs, ./bar.ts,
     // crates/tj-core/src/db.rs).
     static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:\./|\.?[A-Za-z0-9_\-]+/)+[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}\b").unwrap()
+        Regex::new(r"/?(?:\./|\.?[A-Za-z0-9_\-]+/)+[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}\b").unwrap()
     });
     static_re(
         &FILE_PATH,
@@ -227,6 +228,12 @@ mod tests {
         let a = extract("edited crates/tj-core/src/db.rs and ./README.md");
         assert!(a.files.contains(&"crates/tj-core/src/db.rs".to_string()));
         assert!(a.files.contains(&"./README.md".to_string()));
+    }
+
+    #[test]
+    fn an_absolute_path_keeps_its_leading_slash() {
+        let a = extract("read /home/me/www/app/README.md and src/a.rs");
+        assert_eq!(a.files, ["/home/me/www/app/README.md", "src/a.rs"]);
     }
 
     #[test]
