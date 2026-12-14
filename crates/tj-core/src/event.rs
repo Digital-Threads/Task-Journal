@@ -110,10 +110,12 @@ pub struct Event {
 fn next_id() -> ulid::Ulid {
     static IDS: std::sync::Mutex<ulid::Generator> = std::sync::Mutex::new(ulid::Generator::new());
 
-    IDS.lock()
-        .ok()
-        .and_then(|mut ids| ids.generate().ok())
-        .unwrap_or_else(ulid::Ulid::new)
+    match IDS.lock().ok().and_then(|mut ids| ids.generate().ok()) {
+        Some(id) => id,
+        // A poisoned lock, or a millisecond's ids used up: a plain new id
+        // (not `Ulid::default()`, which is the nil id).
+        None => ulid::Ulid::new(),
+    }
 }
 
 impl Event {
