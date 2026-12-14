@@ -3,11 +3,10 @@
 //! entry into a real ledger of what shipped: commit hashes, PR URLs,
 //! ticket IDs, branch names, file paths.
 //!
-//! Intentionally regex-only and side-effect free: the classifier may
-//! still emit a richer JSON payload in the future, but those will be
-//! merged into the same shape via `Artifacts::merge`. Keeping the
-//! extractor pure means `reclassify` can run it offline over historic
-//! events without spawning the model.
+//! Intentionally regex-only and side-effect free: the structured
+//! artifacts an event carries in its meta (harvested at close) are
+//! merged into the same shape via `Artifacts::merge`, and a replay can
+//! run the extractor over historic events again.
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -30,9 +29,9 @@ pub struct Artifacts {
     pub branch_names: Vec<String>,
     /// Clickable, typed links for rendering a task card. Additive to the flat
     /// token vectors above (which still power artifact search / relatedness):
-    /// `links` carries a ready-to-click `{kind,url,label}` so a host like the
-    /// Loom board doesn't reconstruct URLs. Harvested at close (PR/commit/
-    /// branch) or attached by the agent via `artifact_add` (doc/deploy/…).
+    /// `links` carries a ready-to-click `{kind,url,label}` so a consumer
+    /// doesn't reconstruct URLs. Harvested at close (PR/commit/
+    /// branch); a journal kept before 1.0 may hold links of other kinds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<ArtifactLink>,
 }
@@ -81,17 +80,6 @@ impl Artifacts {
             }
         }
     }
-}
-
-/// Build the `event.meta` payload that attaches one [`ArtifactLink`] to an
-/// event. `db::index_event` merges `meta["artifacts"]` into the event's
-/// artifacts, so a `Finding` (or any) event carrying this meta surfaces the
-/// link in the task's pack. Shared by the CLI `artifact-add` command and the
-/// MCP `artifact_add` tool so they store identical shapes.
-pub fn link_event_meta(kind: &str, url: &str, label: &str) -> serde_json::Value {
-    serde_json::json!({
-        "artifacts": { "links": [ { "kind": kind, "url": url, "label": label } ] }
-    })
 }
 
 /// Extract artifacts from a single piece of text (event body, prompt,
@@ -143,13 +131,14 @@ pub fn extract(text: &str) -> Artifacts {
     static_re(&TICKET, |m| a.linked_issues.push(m.to_string()), text);
 
     // File paths — heuristic: path-like tokens with at least one slash
-    // (and an extension) OR a leading ./ . Path segments allow a
+    // (and an extension) OR a leading ./ ; an absolute path keeps its
+    // leading slash. Path segments allow a
     // leading dot so `.docs/specs/auth.md`, `.github/workflows/ci.yml`
     // etc are captured as artifacts. Tight enough to skip prose, loose
     // enough to catch the common cases (src/foo.rs, ./bar.ts,
     // crates/tj-core/src/db.rs).
     static FILE_PATH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:\./|\.?[A-Za-z0-9_\-]+/)+[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}\b").unwrap()
+        Regex::new(r"/?(?:\./|\.?[A-Za-z0-9_\-]+/)+[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8}\b").unwrap()
     });
     static_re(
         &FILE_PATH,
@@ -239,6 +228,12 @@ mod tests {
         let a = extract("edited crates/tj-core/src/db.rs and ./README.md");
         assert!(a.files.contains(&"crates/tj-core/src/db.rs".to_string()));
         assert!(a.files.contains(&"./README.md".to_string()));
+    }
+
+    #[test]
+    fn an_absolute_path_keeps_its_leading_slash() {
+        let a = extract("read /home/me/www/app/README.md and src/a.rs");
+        assert_eq!(a.files, ["/home/me/www/app/README.md", "src/a.rs"]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 {
   "name": "task-journal",
-  "version": "0.32.0",
-  "description": "Append-only journal of AI-coding task reasoning chains. Captures hypotheses, decisions, rejections, evidence — renders compact resume packs so an agent can pick up a 2-week-old task with full context.",
+  "version": "1.0.0",
+  "description": "Records a project's decisions and their reasons by itself, so any agent can continue the work and anyone can find where a decision came from.",
   "author": {
     "name": "Mher Shahinyan",
     "email": "shahinyanm@gmail.com"
@@ -30,16 +30,18 @@
   ],
   "mcpServers": {
     "task-journal": {
-      "command": "task-journal-mcp"
+      "command": "task-journal-mcp",
+      "env": {
+        "TASK_JOURNAL_MOD": "1"
+      }
     }
   },
   "files": [
     ".claude-plugin/",
-    "agents/",
-    "commands/",
     "hooks/",
     "skills/",
-    "scripts/"
+    "scripts/",
+    "types/"
   ],
   "scripts": {
     "postinstall": "node scripts/postinstall.mjs"

@@ -88,3 +88,31 @@ fn the_mcp_server_is_declared_exactly_once() {
         "plugin/.mcp.json duplicates the plugin.json declaration"
     );
 }
+
+/// The server the plugin starts is told that the mod rides with it: only
+/// then does it tell the agent not to write. A server added by hand gets no
+/// such variable, and the agent keeps the journal itself.
+#[test]
+fn the_plugin_server_says_the_mod_is_on() {
+    for rel in ["plugin/.claude-plugin/plugin.json", "plugin/package.json"] {
+        let server = &json_at(rel)["mcpServers"]["task-journal"];
+
+        assert_eq!(server["command"], "task-journal-mcp", "{rel}");
+        assert_eq!(
+            server["env"],
+            serde_json::json!({"TASK_JOURNAL_MOD": "1"}),
+            "{rel}"
+        );
+    }
+}
+
+/// Hooks are gone: the mod does the work. `hooks.json` only registers it, so
+/// an install never runs `task-journal` from a classic hook entry.
+#[test]
+fn plugin_hooks_register_only_the_mod() {
+    let hooks = json_at("plugin/hooks/hooks.json");
+    let object = hooks.as_object().expect("hooks.json is an object");
+
+    assert_eq!(object.len(), 1, "hooks.json has keys besides `modules`");
+    assert_eq!(hooks["modules"], serde_json::json!(["./register.tsx"]));
+}

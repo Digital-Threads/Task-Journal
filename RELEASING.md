@@ -1,41 +1,41 @@
 # Releasing
 
-Чеклист для каждого релиза `task-journal` v0.X.Y.
+A checklist for every release of `task-journal` v0.X.Y.
 
-## Pre-release (один раз для проекта)
+## Pre-release (once per project)
 
-1. **GitHub repo создан**, origin подключён.
-2. **crates.io аккаунт** заведён → Settings → API Tokens → создать токен `task-journal-publish` со scopes `publish-new` и `publish-update` (без `publish-update` новые версии уже существующих crate'ов не опубликуются).
+1. **The GitHub repo exists**, with origin set.
+2. **A crates.io account** exists → Settings → API Tokens → create a token `task-journal-publish` with the scopes `publish-new` and `publish-update` (without `publish-update`, new versions of crates that already exist are not published).
 3. **GitHub Secrets** (Settings → Secrets and variables → Actions → New repository secret):
-   - `CRATES_IO_TOKEN` = токен из шага 2. `publish.yml` читает именно этот secret и передаёт его cargo как env `CARGO_REGISTRY_TOKEN` — поэтому ошибка «`CARGO_REGISTRY_TOKEN is empty`» значит, что не задан `CRATES_IO_TOKEN`.
-4. **Crate names проверены** — `cargo search task-journal-core task-journal-cli task-journal-mcp` показывает что свободны. Если заняты — поменять в Cargo.toml каждого crate (`name = "..."`).
+   - `CRATES_IO_TOKEN` = the token from step 2. `publish.yml` reads exactly this secret and passes it to cargo as the env `CARGO_REGISTRY_TOKEN`, so the error "`CARGO_REGISTRY_TOKEN is empty`" means `CRATES_IO_TOKEN` is not set.
+4. **Crate names are checked**: `cargo search task-journal-core task-journal-cli task-journal-mcp` shows they are free. If one is taken, change it in that crate's Cargo.toml (`name = "..."`).
 
 ## Per-release flow
 
-### 1. Подготовка
+### 1. Preparation
 
 ```bash
-# Убедись что main green
+# Make sure main is green
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 
-# Bump version в Cargo.toml workspace (раз — все crates наследуют через version.workspace = true)
-# Edit Cargo.toml: version = "0.1.1" (или 0.2.0, 1.0.0, etc.)
+# Bump the version in the workspace Cargo.toml (once: every crate inherits it through version.workspace = true)
+# Edit Cargo.toml: version = "0.1.1" (or 0.2.0, 1.0.0, etc.)
 #
-# ВАЖНО: версия плагина НЕ наследуется из Cargo.toml — синхронь вручную, иначе
-# `/plugin update` будет показывать старую версию (см. историю: 0.10.3 vs 0.12.0).
-# Обнови до той же версии:
+# IMPORTANT: the plugin's version is NOT inherited from Cargo.toml. Sync it by hand,
+# or `/plugin update` keeps showing the old version (see the history: 0.10.3 vs 0.12.0).
+# Update to the same version:
 #   - Cargo.toml [workspace.dependencies]      → tj-core version (cargo publish
-#                                                 заливает её как требование на core)
+#                                                 uploads it as the requirement on core)
 #   - plugin/.claude-plugin/plugin.json        → "version"
 #   - plugin/package.json                      → "version"
-#   - .claude-plugin/marketplace.json          → metadata.version И plugins[0].version
+#   - .claude-plugin/marketplace.json          → metadata.version AND plugins[0].version
 #
-# Проверка (падает, если хоть один манифест или пин отстал):
+# Check (fails if any manifest or pin is behind):
 cargo test -p task-journal-cli --test plugin_metadata
 
-# Плагин целиком — манифест, MCP-объявления, frontmatter скиллов и команд:
+# The whole plugin: manifest, MCP declarations, frontmatter of skills and commands:
 claude plugin validate plugin --json
 
 git add Cargo.toml Cargo.lock plugin/.claude-plugin/plugin.json plugin/package.json .claude-plugin/marketplace.json
@@ -43,9 +43,10 @@ git commit -m "chore: bump version to v0.1.1"
 git push
 ```
 
-> **Не забудь тег.** Версия в `Cargo.toml` сама по себе НЕ публикует. crates.io и
-> GitHub Release триггерит только push тега `vX.Y.Z` (шаг 2). Если бампнул версию
-> в feature-PR и смёржил без тега — релиз НЕ вышел, crates.io отстанет.
+> **Do not forget the tag.** The version in `Cargo.toml` publishes nothing by itself.
+> crates.io and the GitHub Release are triggered only by pushing the tag `vX.Y.Z`
+> (step 2). If you bumped the version in a feature PR and merged it without a tag,
+> the release did NOT go out, and crates.io falls behind.
 
 ### 2. Tag + push
 
@@ -54,31 +55,31 @@ git tag v0.1.1
 git push origin v0.1.1
 ```
 
-Это автоматически триггерит:
-- **`.github/workflows/release.yml`** — собирает pre-built бинарники под Linux/macOS-x86_64/macOS-arm64/Windows и публикует GitHub Release с прикреплёнными `tar.gz`/`.zip` + `checksums.txt`.
-- **`.github/workflows/publish.yml`** — публикует все 3 crate'а на crates.io (нужен `CRATES_IO_TOKEN` secret).
+This triggers:
+- **`.github/workflows/release.yml`**: builds pre-built binaries for Linux/macOS-x86_64/macOS-arm64/Windows and publishes a GitHub Release with the `tar.gz`/`.zip` files and `checksums.txt` attached.
+- **`.github/workflows/publish.yml`**: publishes all 3 crates to crates.io (needs the `CRATES_IO_TOKEN` secret).
 
-Оба workflow сначала гоняют свой job `test` (fmt, clippy `-D warnings`, `cargo test --workspace --all-targets`); если он красный — ни бинарники, ни crate'ы не публикуются.
+Both workflows first run their own `test` job (fmt, clippy `-D warnings`, `cargo test --workspace --all-targets`); if it is red, neither the binaries nor the crates are published.
 
-### 3. Если автопубликация не нужна — руками
+### 3. Without the automatic publishing: by hand
 
 ```bash
 cargo login   # paste crates.io token
 cargo publish -p task-journal-core
-sleep 60   # как в publish.yml: crates.io должен проиндексировать core
+sleep 60   # as in publish.yml: crates.io must index core first
 cargo publish -p task-journal-cli
 sleep 30
 cargo publish -p task-journal-mcp
 ```
 
-### 4. Проверь что вышло
+### 4. Check what went out
 
-- GitHub Releases страница: https://github.com/Digital-Threads/Task-Journal/releases — должен быть `v0.1.1` с 4 артефактами.
-- crates.io: https://crates.io/crates/task-journal-core (и cli, mcp) — должна появиться версия v0.1.1.
+- The GitHub Releases page: https://github.com/Digital-Threads/Task-Journal/releases should have `v0.1.1` with 4 artifacts.
+- crates.io: https://crates.io/crates/task-journal-core (and cli, mcp) should show version v0.1.1.
 
-### 5. Обновить README
+### 5. Update the README
 
-Если первая публикация — добавить badge'и:
+On the first publication, add the badges:
 
 ```markdown
 [![CI](https://github.com/Digital-Threads/Task-Journal/workflows/CI/badge.svg)](https://github.com/Digital-Threads/Task-Journal/actions/workflows/ci.yml)
@@ -88,16 +89,16 @@ cargo publish -p task-journal-mcp
 
 ## Post-release
 
-Для каждой следующей версии:
-- Пройди шаг 1 целиком: `Cargo.toml` (workspace `version` и пин `tj-core`) **и** три манифеста плагина, `plugin_metadata` зелёный
+For each next version:
+- Go through step 1 in full: `Cargo.toml` (the workspace `version` and the `tj-core` pin) **and** the three plugin manifests, with `plugin_metadata` green
 - `git tag vX.Y.Z && git push origin vX.Y.Z`
-- CI делает остальное
+- CI does the rest
 
 ## Troubleshooting
 
-| Симптом | Что проверить |
+| Symptom | What to check |
 |---------|---------------|
-| `cargo publish` падает с "name already taken" | Имя crate занято на crates.io. Поменяй `name = "..."` в Cargo.toml на другое. |
-| Release workflow не запустился | Тэг должен начинаться с `v` (например `v0.1.0`, не `0.1.0` или `release-0.1.0`). |
-| `cargo publish -p task-journal-cli` падает с "task-journal-core not found" | Не подождал `sleep 60` после публикации `task-journal-core` — повтори через минуту. |
-| Pre-built binary не работает на macOS — "killed" | Apple Silicon vs Intel — скачай правильный target (`aarch64-apple-darwin` для M1/M2/M3, `x86_64-apple-darwin` для Intel). |
+| `cargo publish` fails with "name already taken" | The crate name is taken on crates.io. Change `name = "..."` in Cargo.toml to another one. |
+| The release workflow did not start | The tag must start with `v` (for example `v0.1.0`, not `0.1.0` or `release-0.1.0`). |
+| `cargo publish -p task-journal-cli` fails with "task-journal-core not found" | You did not wait `sleep 60` after publishing `task-journal-core`: retry in a minute. |
+| A pre-built binary does not run on macOS ("killed") | Apple Silicon vs Intel: download the right target (`aarch64-apple-darwin` for M1/M2/M3, `x86_64-apple-darwin` for Intel). |

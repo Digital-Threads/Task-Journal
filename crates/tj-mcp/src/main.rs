@@ -5,13 +5,18 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use rmcp::{
-    handler::server::tool::Parameters, handler::server::wrapper::Json, tool, tool_router,
-    transport::io::stdio, ErrorData as McpError, ServerHandler, ServiceExt,
+    handler::server::wrapper::{Json, Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, Implementation, InitializeRequestParams,
+        InitializeResult, ServerCapabilities, ServerConfig,
+    },
+    tool, tool_handler, tool_router,
+    transport::io::stdio,
+    ErrorData as McpError, ServerHandler, ServiceExt,
 };
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -122,16 +127,61 @@ fn cached_open(state_path: &Path) -> anyhow::Result<Arc<Mutex<Connection>>> {
     Ok(arc)
 }
 
-/// MCP instructions delivered to every Claude Code session where this plugin is installed.
-/// This is the primary mechanism for self-contained plugin behavior — no manual CLAUDE.md edits needed.
-const MCP_INSTRUCTIONS: &str = r#"Task Journal keeps why the work went the way it did; the code only shows what changed.
-When real work starts, resume an open task (task_search status="open", then task_pack) or open one with task_create and a one-sentence goal.
-Record as it happens with event_add: decision (pass the alternatives you weighed), rejection (an approach ruled out, and why), finding (a fact checked in code or logs), evidence (what a test or run proved), constraint (an outside limit).
+/// Instructions for Claude Code with the plugin's mod: the mod records the
+/// journal by itself, so the agent only reads it.
+const INSTRUCTIONS_WITH_MOD: &str = r#"Task Journal records this project's decisions by itself: do not write to it while you work.
+When the user asks why something is the way it is, where a decision came from, or what happened before, read it: task_pack(task_id) for a task, task_search(query) to find one (archive=true for the old journal).
+Write only when the user asks you to: event_add, with why and decided_by for a decision.
+"#;
+
+/// Instructions for every other client (Codex and the rest have no mod), where
+/// the agent keeps the journal by hand.
+const INSTRUCTIONS_MANUAL: &str = r#"Task Journal keeps why the work went the way it did; the code only shows what changed.
+When real work starts, resume an open task (task_search status="open", then task_pack) or open one with task_create and a one-sentence goal (line=<id> joins an open line of work; task_move puts an existing task in one).
+Record as it happens with event_add: decision (pass the alternatives you weighed), rejection (an approach ruled out, and why), finding (a fact checked in code or logs), evidence (what a test or run proved), constraint (an outside limit). A decision or rejection also needs why and decided_by (user, agent or together).
 Write in the user's language, short and specific: files, lines, ids, numbers.
 One task per objective. The journal is append-only: fix an entry with a correction event (corrects=<event_id>).
-If the project has a module map (module_list), read the module's module_page first, pass modules= to task_create and module_notes= to task_close.
 When the work is done, close the task with task_close(reason, outcome).
 "#;
+
+/// The first Claude Code version that loads the plugin's mod (the mod's
+/// `engines["claude-code"]` floor). An older one loads this server but not
+/// the mod, so nothing would record the journal.
+const MOD_MIN_VERSION: (u64, u64, u64) = (2, 1, 346);
+
+/// Whether a `MAJOR.MINOR.PATCH` version is at least `MOD_MIN_VERSION`. A
+/// trailing `-pre-release` or `+build` suffix is ignored; anything that does
+/// not parse counts as too old.
+fn claude_code_has_mod(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<Option<u64>> = core.split('.').map(|p| p.parse().ok()).collect();
+
+    match parts.as_slice() {
+        [Some(major), Some(minor), Some(patch)] => (*major, *minor, *patch) >= MOD_MIN_VERSION,
+        _ => false,
+    }
+}
+
+/// Set to `1` by the plugin on the server it starts (`mcpServers` in
+/// `plugin.json`): the mod rides with this server. A server added by hand
+/// (`claude mcp add`) has no mod, so its agent keeps the journal itself.
+const MOD_ENV: &str = "TASK_JOURNAL_MOD";
+
+/// Whether the plugin started this server, see [`MOD_ENV`].
+fn started_by_the_plugin() -> bool {
+    std::env::var_os(MOD_ENV).is_some_and(|v| v == "1")
+}
+
+/// The instructions for the client that sent `initialize`. Only Claude Code
+/// (client name `claude-code`) new enough for the mod, with the server
+/// started by the plugin (`plugin`), gets the read-only text.
+fn instructions_for(client: &Implementation, plugin: bool) -> &'static str {
+    if plugin && client.name == "claude-code" && claude_code_has_mod(&client.version) {
+        INSTRUCTIONS_WITH_MOD
+    } else {
+        INSTRUCTIONS_MANUAL
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct TaskJournalServer;
@@ -161,7 +211,7 @@ pub struct TaskPackMetadata {
     pub truncated: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct TaskSearchParams {
     /// Full-text query. Empty or absent lists the project's tasks instead.
     #[serde(default)]
@@ -174,8 +224,16 @@ pub struct TaskSearchParams {
     /// (`decision`, `evidence`, `finding`, `rejection`, ...).
     /// Accepts any value in [`tj_core::event::EventType::ALL`].
     pub event_type: Option<String>,
-    /// Only tasks linked to this module.
-    pub module: Option<String>,
+    /// Search the journal kept by versions before 1.0 (read-only): the old
+    /// logs of the project and of its git worktrees; with no hit there, every
+    /// old log (a worktree removed before 1.0 kept one too), each such hit
+    /// with a `source` saying it may be another project's.
+    pub archive: Option<bool>,
+    /// A file path, a commit, a PR or a tracker id: lists the decisions and
+    /// rejections about it, newest first, each hit's `kind` the entry's type
+    /// and `text` the entry with its why; then the tasks where it appears,
+    /// `kind` `task`. `query` is ignored.
+    pub about: Option<String>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct TaskSearchResult {
@@ -193,6 +251,19 @@ pub struct TaskSearchHit {
     pub status: String,
     pub last_event_at: String,
     pub goal: Option<String>,
+    /// Archive hits only: the old entry's type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Archive hits only: the old entry's full text (`title` is its start).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `about` task hits only: the id of the line the task is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// Archive hits from outside the project's own old logs only: where the
+    /// hit may come from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
@@ -202,8 +273,74 @@ fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
         status: r.get(2)?,
         last_event_at: r.get(3)?,
         goal: r.get(4)?,
+        kind: None,
+        text: None,
+        line: None,
+        source: None,
     })
 }
+
+/// One line of the old journal in the shape of a search hit: `title` is the
+/// task's title (the start of the text when the old logs lack its open line),
+/// `status` is `archive`, `last_event_at` the entry's time.
+/// An old entry as a search hit. `is_own`: found in the project's own old
+/// logs; a hit from every old log says it may be another project's.
+fn archive_search_hit(hit: tj_core::legacy::LegacyHit, is_own: bool) -> TaskSearchHit {
+    let one_line = |text: &str| -> String {
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        words.chars().take(ARCHIVE_TITLE_CHARS).collect()
+    };
+
+    TaskSearchHit {
+        task_id: hit.task_id,
+        title: one_line(hit.title.as_deref().unwrap_or(&hit.text)),
+        status: "archive".into(),
+        last_event_at: hit.timestamp,
+        goal: None,
+        kind: Some(hit.kind),
+        text: Some(hit.text),
+        line: None,
+        source: (!is_own).then(|| ARCHIVE_ELSEWHERE.to_string()),
+    }
+}
+
+/// What a hit from outside the project's own old logs says.
+const ARCHIVE_ELSEWHERE: &str = "an old log no checkout of this project names: a worktree removed before 1.0, or another project";
+
+/// A decision found by `about`, in the shape of a search hit: its task,
+/// its time as `last_event_at`, its type as `kind`, and as `text` the entry
+/// with its passport, as `task-journal why` prints it.
+fn about_search_hit(found: &tj_core::decisions::Found) -> TaskSearchHit {
+    TaskSearchHit {
+        task_id: found.task_id.clone(),
+        title: found.task_title.clone(),
+        status: found.task_status.clone(),
+        last_event_at: found.timestamp.clone(),
+        goal: None,
+        kind: Some(found.kind.clone()),
+        text: Some(tj_core::decisions::render(found)),
+        line: None,
+        source: None,
+    }
+}
+
+/// A task where `about` appears, after the decision hits: `kind` is `task`.
+fn task_about_hit(hit: &tj_core::decisions::TaskHit) -> TaskSearchHit {
+    TaskSearchHit {
+        task_id: hit.task_id.clone(),
+        title: hit.title.clone(),
+        status: hit.status.clone(),
+        last_event_at: hit.last_at.clone(),
+        goal: hit.goal.clone(),
+        kind: Some("task".into()),
+        text: None,
+        line: hit.line.as_ref().map(|(id, _)| id.clone()),
+        source: None,
+    }
+}
+
+/// Characters of an archive entry's text shown as the hit's `title`.
+const ARCHIVE_TITLE_CHARS: usize = 80;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskCreateParams {
@@ -214,49 +351,58 @@ pub struct TaskCreateParams {
     /// "why was this done?" answers weeks later. Optional only for
     /// backwards compat; agents should always pass it.
     pub goal: Option<String>,
-    /// Parent task id — makes this a subtask of the given id. Validated: the
-    /// parent must exist and the link must not introduce a cycle.
-    pub parent: Option<String>,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// Id of an open line to join. A line is a task that groups the tasks of
+    /// one ongoing piece of work (a feature, a migration). Pass it when the
+    /// task belongs to one; it must exist, be a line, and be open.
+    pub line: Option<String>,
+    /// `"task"` (default) opens an ordinary task. `"line"` opens a line, which
+    /// groups tasks and cannot itself join a line.
+    pub kind: Option<String>,
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
-    /// Modules this task belongs to (ids from module_list). An unknown id is
-    /// an error; a merged module links to the one that took it over.
-    pub modules: Option<Vec<String>>,
 }
-#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct TaskCreateResult {
     pub task_id: String,
     pub title: String,
-    /// The task's modules with their current state: read module_page before changing them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub modules: Vec<ModuleBrief>,
-    /// Modules that look like a fit when none were given: link with module_link.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub suggested_modules: Vec<tj_core::modules::Suggestion>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ModuleBrief {
-    pub module_id: String,
-    pub name: String,
-    pub state: Option<String>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct EventAddParams {
     pub task_id: String,
     pub event_type: String,
     pub text: String,
     pub corrects: Option<String>,
+    /// Id of the earlier decision this one replaces.
     pub supersedes: Option<String>,
-    /// v0.12.0: structured alternatives for a `decision` event — a JSON
-    /// array of `{option, chosen, rationale}` objects making the considered
-    /// options and the final choice explicit. Stamped onto
-    /// `meta.alternatives`. Rejected with an error on any non-decision type.
+    /// The options weighed, as a JSON array of `{option, chosen, rationale}`
+    /// objects; only for a `decision`. Stamped onto `meta.alternatives`.
     pub alternatives: Option<serde_json::Value>,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// Why this was decided or rejected; required for decision and rejection.
+    pub why: Option<String>,
+    /// Who made the call: `user`, `agent` or `together`; required for
+    /// decision and rejection.
+    pub decided_by: Option<tj_core::passport::DecidedBy>,
+    /// The request or problem this grew out of.
+    pub grew_from: Option<String>,
+    /// The user's own words that made the call, verbatim; only on a decision
+    /// or rejection with `decided_by` user. Longer than 300 characters is cut.
+    pub quote: Option<String>,
+    /// Files and folders the entry is about, from the project root; a folder
+    /// ends with `/`. On a decision or rejection: what it governs.
+    pub files: Option<Vec<String>>,
+    /// What a decision or rejection is about, in one or two lowercase words.
+    pub topic: Option<String>,
+    /// Commits the entry is about.
+    pub commits: Option<Vec<String>>,
+    /// Pull requests the entry is about.
+    pub prs: Option<Vec<String>>,
+    /// The next step after where the work stopped; only for a `checkpoint`,
+    /// whose `text` says where it stopped.
+    pub next: Option<String>,
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
 }
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -267,24 +413,6 @@ pub struct EventAddResult {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ArtifactAddParams {
-    pub task_id: String,
-    /// Short tag: `doc`, `deploy`, `dashboard`, `design`, `pr`, …
-    pub kind: String,
-    /// The link target (URL or path).
-    pub url: String,
-    /// Human label shown on the card.
-    pub label: String,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
-    pub session_id: Option<String>,
-}
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ArtifactAddResult {
-    pub event_id: String,
-    pub task_id: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TaskCloseParams {
     pub task_id: String,
     pub reason: String,
@@ -292,17 +420,11 @@ pub struct TaskCloseParams {
     /// v0.4.0+: structured outcome tag — `done`, `abandoned`, or
     /// `superseded`. Filterable; the free-form text lives in `outcome`.
     pub outcome_tag: Option<String>,
-    /// Filled in by the client or the Task Journal Claude Code mod; leave it out.
+    /// The session this call belongs to: pass it when your prompt names one.
+    /// Left out, the server takes it from the client or its environment.
     pub session_id: Option<String>,
-    /// One line per module on what this task changed there: the module's history.
-    pub module_notes: Option<Vec<ModuleNote>>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ModuleNote {
-    pub module: String,
-    pub text: String,
-}
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct TaskCloseResult {
     pub task_id: String,
@@ -312,118 +434,36 @@ pub struct TaskCloseResult {
     /// to flag.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Completeness gaps surfaced at close time (from `completeness::assess`).
-    /// Non-blocking advisory — the close always succeeds. Empty when the task
-    /// has no detected gaps; omitted from the wire shape in that case.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub completeness_gaps: Vec<String>,
-    /// What the task's modules still need from you now that it is closed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub module_reminder: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct MemoryNoteParams {
-    /// The durable user preference or standing fact to remember across all
-    /// projects and sessions — e.g. "respond in Russian, terse", "this team
-    /// always squash-merges". Keep it one short sentence.
-    pub text: String,
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct MemoryNoteResult {
-    pub remembered: bool,
-    pub text: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ModuleSaveParams {
-    /// Short slug: lowercase latin letters, digits, dashes (`stars`, `auth-refresh`).
-    pub module_id: String,
-    /// Human name. Required for a new module.
-    pub name: Option<String>,
-    /// One to three sentences: what this part of the system is.
-    pub description: Option<String>,
-    /// Code path prefixes and terms that mark the module; they drive suggestions.
-    pub hints: Option<tj_core::modules::Hints>,
-    /// How the module works now: a short living text you rewrite when it changes.
-    pub state: Option<String>,
-    /// `active`, `retired` or `merged` (with `merged_into`).
-    pub status: Option<String>,
-    pub merged_into: Option<String>,
-}
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ModuleSaveResult {
-    pub module_id: String,
-    pub created: bool,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ModuleLink {
+pub struct TaskMoveParams {
     pub task_id: String,
-    #[serde(default)]
-    pub add: Vec<String>,
-    #[serde(default)]
-    pub remove: Vec<String>,
-}
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ModuleLinkParams {
-    pub links: Vec<ModuleLink>,
-}
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ModuleLinkResult {
-    /// Tasks whose links changed.
-    pub linked: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    /// Id of the open line to move the task into.
+    pub line: Option<String>,
+    /// `true` takes the task out of its line. Pass this or `line`, not both.
+    pub no_line: Option<bool>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ModuleListResult {
-    pub modules: Vec<tj_core::modules::Module>,
-    /// What the chronicle is missing, most important first.
-    pub gaps: Vec<tj_core::archive::Gap>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chronicle: Option<String>,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct ModulePageParams {
-    pub module_id: String,
-}
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct ModulePageResult {
-    pub module_id: String,
-    pub text: String,
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct BackfillParams {
-    /// Tasks per page, newest first (default 20, at most 100).
-    pub limit: Option<usize>,
-    /// Tasks to skip: the ones you left unlinked on earlier pages. Linked
-    /// tasks drop out of the list, so do not count them.
-    pub offset: Option<usize>,
-}
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct BackfillResult {
-    pub total_unlinked: i64,
-    pub candidates: Vec<tj_core::modules::Candidate>,
+pub struct TaskMoveResult {
+    pub task_id: String,
+    /// The task's line now; `None` when it was taken out of its line.
+    pub line: Option<String>,
+    pub event_id: String,
 }
 
 fn parse_event_type(s: &str) -> anyhow::Result<tj_core::event::EventType> {
     use tj_core::event::EventType::*;
     Ok(match s {
         "open" => Open,
-        "hypothesis" => Hypothesis,
         "finding" => Finding,
         "evidence" => Evidence,
         "decision" => Decision,
         "rejection" => Rejection,
         "constraint" => Constraint,
         "correction" => Correction,
+        "checkpoint" => Checkpoint,
         "reopen" => Reopen,
         "supersede" => Supersede,
         "close" => Close,
@@ -484,157 +524,11 @@ fn require_task(
     Ok(())
 }
 
-/// Run `f` on this project's state with the journal tail ingested first.
-fn with_state<T>(f: impl FnOnce(&Connection, &str) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let (project_hash, events_path, state_path) = project_paths()?;
-    let conn_arc = cached_open(&state_path)?;
-    let conn = conn_arc
-        .lock()
-        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
-    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-
-    f(&conn, &project_hash)
-}
-
-/// Append `events` to this project's journal, durably.
-fn append_events(events: &[tj_core::event::Event]) -> anyhow::Result<()> {
-    let (_, events_path, _) = project_paths()?;
-    let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
-    for event in events {
-        writer.append(event)?;
-    }
-    writer.flush_durable()?;
-
-    Ok(())
-}
-
-/// Append `events` to the journal at `path`, durably.
-fn append_to(path: &Path, events: &[tj_core::event::Event]) -> anyhow::Result<()> {
-    let mut writer = tj_core::storage::JsonlWriter::open(path)?;
-    for event in events {
-        writer.append(event)?;
-    }
-    writer.flush_durable()?;
-
-    Ok(())
-}
-
-/// The project's chronicle: the module map of its repository (a worktree
-/// shares the main checkout's) and every journal that links tasks to it.
-fn chronicle() -> anyhow::Result<tj_core::chronicle::Chronicle> {
-    tj_core::chronicle::Chronicle::open(&project_dir()?)
-}
-
-/// Run `f` on the chronicle and on this project's own state.
-fn with_chronicle<T>(
-    f: impl FnOnce(&tj_core::chronicle::Chronicle, &Connection, &str) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    let chr = chronicle()?;
-
-    with_state(|conn, project_hash| f(&chr, conn, project_hash))
-}
-
-/// Whether this project, or the main checkout whose module map it shares, has
-/// a journal yet; read-only tools create nothing without one.
-fn has_journal() -> anyhow::Result<bool> {
-    if project_paths()?.1.exists() {
-        return Ok(true);
-    }
-
-    Ok(
-        match tj_core::project_hash::chronicle_home(&project_dir()?) {
-            Some(home) => resolve_project_paths(&home)?.1.exists(),
-            None => false,
-        },
-    )
-}
-
-/// What a new task's reply says about the chronicle: its modules with their
-/// state, or modules that look like a fit. The archive's gaps are on request
-/// (module_list): a gap line on every task_create was noise about other work.
-fn new_task_chronicle(
-    text: &str,
-    linked: &[String],
-) -> anyhow::Result<(Vec<ModuleBrief>, Vec<tj_core::modules::Suggestion>)> {
-    let chr = chronicle()?;
-    let mut modules = Vec::new();
-    for id in linked {
-        if let Some(m) = tj_core::modules::get(&chr.home, &chr.home_hash, id)? {
-            modules.push(ModuleBrief {
-                module_id: m.module_id,
-                name: m.name,
-                state: m.state,
-            });
-        }
-    }
-    let suggested = if linked.is_empty() {
-        tj_core::modules::suggest(&chr.home, &chr.home_hash, text, &[])?
-    } else {
-        Vec::new()
-    };
-
-    Ok((modules, suggested))
-}
-
-/// What a closed task's modules still need: a link, or a fresh state.
-fn module_reminder(
-    chr: &tj_core::chronicle::Chronicle,
-    conn: &Connection,
-    task_id: &str,
-    has_notes: bool,
-) -> anyhow::Result<Option<String>> {
-    // No map yet: the session start and module_list already say so.
-    if tj_core::modules::list(&chr.home, &chr.home_hash)?.is_empty() {
-        return Ok(None);
-    }
-
-    let linked = tj_core::modules::modules_of_task(conn, task_id)?;
-    let ids = linked
-        .iter()
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    Ok(Some(match (linked.is_empty(), has_notes) {
-        (true, _) => "This task belongs to no module — link it with module_link so its history \
-                      is kept (module_list shows the map)."
-            .to_string(),
-        (false, false) => format!(
-            "Closed without module_notes, so the history of {ids} has no line on it — check \
-             each module's state and, if this task changed how it works, rewrite it with \
-             module_save(state=...)."
-        ),
-        (false, true) => format!(
-            "Check the state of {ids}: if this task changed how it works, rewrite it with \
-             module_save(state=...)."
-        ),
-    }))
-}
-
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct TaskCheckParams {
-    pub task_id: String,
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct TaskCheckGap {
-    pub kind: String,
-    pub severity: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Serialize, schemars::JsonSchema)]
-pub struct TaskCheckResult {
-    pub task_id: String,
-    pub score: u8,
-    pub gaps: Vec<TaskCheckGap>,
-}
-
 #[tool_router]
 impl TaskJournalServer {
     #[tool(
         name = "task_pack",
-        description = "Return a compact resume pack for a task. Pass mode=compact|full."
+        description = "Return the brief for a task: where it stands, its line's decisions and its history. Pass mode=brief (default) or full."
     )]
     async fn task_pack(
         &self,
@@ -650,15 +544,26 @@ impl TaskJournalServer {
                 if events_path.exists() {
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
                 }
-                let pmode = match p.mode.as_deref() {
-                    Some("full") => tj_core::pack::PackMode::Full,
-                    _ => tj_core::pack::PackMode::Compact,
+                let pmode: tj_core::pack::PackMode = p
+                    .mode
+                    .as_deref()
+                    .map_or(Ok(tj_core::pack::PackMode::Brief), str::parse)
+                    .map_err(anyhow::Error::msg)?;
+                // An id from before 1.0 is not in the new journal: read its
+                // lines from the old log (or the archive) instead.
+                let old_history = if tj_core::db::task_exists(&conn, &p.task_id)? {
+                    None
+                } else {
+                    tj_core::legacy::task_history(&project_hash, &p.task_id)?
                 };
-                let pack = tj_core::pack::assemble(&conn, &p.task_id, pmode)?;
+                let pack = match old_history {
+                    Some(hits) => tj_core::legacy::history_pack(&p.task_id, &hits),
+                    None => tj_core::pack::assemble(&conn, &p.task_id, pmode)?,
+                };
                 Ok(TaskPackResult {
                     task_id: pack.task_id,
                     mode: match pack.mode {
-                        tj_core::pack::PackMode::Compact => "compact".into(),
+                        tj_core::pack::PackMode::Brief => "brief".into(),
                         tj_core::pack::PackMode::Full => "full".into(),
                     },
                     schema_version: pack.schema_version,
@@ -678,62 +583,8 @@ impl TaskJournalServer {
     }
 
     #[tool(
-        name = "task_check",
-        description = "Deterministic honesty check for a task: 0–100 score plus completeness and artifact-drift gaps. Zero-LLM. Use to self-assess a task's pack (e.g. before closing)."
-    )]
-    async fn task_check(
-        &self,
-        Parameters(p): Parameters<TaskCheckParams>,
-    ) -> Result<Json<TaskCheckResult>, McpError> {
-        traced_tool("task_check", async move {
-            run_blocking(move || {
-                let (project_hash, events_path, state_path) = project_paths()?;
-                let conn_arc = cached_open(&state_path)?;
-                let conn = conn_arc
-                    .lock()
-                    .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
-                if events_path.exists() {
-                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                }
-                let mut report = tj_core::completeness::assess(
-                    &conn,
-                    &p.task_id,
-                    tj_core::completeness::pending_count(),
-                )?;
-                let dir = project_dir()?;
-                let arts = tj_core::db::task_artifacts(&conn, &p.task_id)?;
-                report
-                    .gaps
-                    .extend(tj_core::completeness::artifact_gaps_in(&arts, &dir));
-                let gaps = report
-                    .gaps
-                    .iter()
-                    .map(|g| TaskCheckGap {
-                        kind: format!("{:?}", g.kind),
-                        severity: match g.kind.weight() {
-                            10 => "error",
-                            3 => "warn",
-                            _ => "info",
-                        }
-                        .to_string(),
-                        detail: g.detail.clone(),
-                    })
-                    .collect();
-                Ok(TaskCheckResult {
-                    task_id: p.task_id.clone(),
-                    score: report.score(),
-                    gaps,
-                })
-            })
-            .await
-            .map(Json)
-        })
-        .await
-    }
-
-    #[tool(
         name = "task_search",
-        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `module`: only tasks of that module. `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit."
+        description = "Search tasks. `query` is full-text over event text; empty or absent lists the project's tasks, newest first. `status`: open | closed | any (default). `project`: absolute dir of another project. `tasks` gives id, title, status, last_event_at, goal per hit. `about`: a file path, commit, PR or tracker id — lists the decisions and rejections about it instead, each with its why in `text`, then the tasks where it appears (`kind` task, with its `line` when it is in one)."
     )]
     async fn task_search(
         &self,
@@ -743,7 +594,6 @@ impl TaskJournalServer {
             let query = p.query.clone();
             let raw_query = p.query.clone();
             let event_type = p.event_type.clone();
-            let module = p.module.clone();
             let tasks = run_blocking(move || {
                 let status = match p.status.as_deref() {
                     None | Some("any") => None,
@@ -752,13 +602,51 @@ impl TaskJournalServer {
                         anyhow::bail!("invalid status `{other}` (expected: open | closed | any)")
                     }
                 };
-                let (project_hash, events_path, state_path) = match p.project.as_deref() {
+                let dir = match p.project.as_deref() {
                     Some(dir) if !Path::new(dir).is_absolute() => {
                         anyhow::bail!("project must be an absolute path, got `{dir}`")
                     }
-                    Some(dir) => resolve_project_paths(Path::new(dir))?,
-                    None => project_paths()?,
+                    Some(dir) => PathBuf::from(dir),
+                    None => project_dir()?,
                 };
+                let (project_hash, events_path, state_path) = resolve_project_paths(&dir)?;
+                if let Some(what) = p.about.as_deref() {
+                    if p.status.is_some() || p.event_type.is_some() || p.archive == Some(true) {
+                        anyhow::bail!(
+                            "`status`, `event_type` and `archive` do not apply to `about`"
+                        );
+                    }
+                    if !events_path.exists() {
+                        return Ok(Vec::new());
+                    }
+                    let conn_arc = cached_open(&state_path)?;
+                    let conn = conn_arc
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
+                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+                    // A full path, or one from a subfolder, is asked from
+                    // the root.
+                    let what = &tj_core::project_hash::asked_from(&dir, what);
+                    let found = tj_core::decisions::about(&conn, what, 50, Some(&dir))?;
+                    let tasks = tj_core::decisions::tasks_about(&conn, what, 50, Some(&dir))?;
+
+                    let mut hits = found.iter().map(about_search_hit).collect::<Vec<_>>();
+                    hits.extend(tasks.iter().map(task_about_hit));
+                    return Ok(hits);
+                }
+                if p.archive == Some(true) {
+                    if p.status.is_some() || p.event_type.is_some() {
+                        anyhow::bail!("`status` and `event_type` do not apply to `archive`");
+                    }
+                    // Before 1.0 each worktree of a repository had a log of its own.
+                    let hashes = tj_core::project_hash::legacy_hashes(&dir)?;
+                    let (hits, is_own) = tj_core::legacy::search_own_first(hashes, &raw_query, 50)?;
+
+                    return Ok(hits
+                        .into_iter()
+                        .map(|hit| archive_search_hit(hit, is_own))
+                        .collect());
+                }
                 // No journal, no tasks — and no empty state DB left behind to
                 // show up in project lists later.
                 if !events_path.exists() {
@@ -779,15 +667,10 @@ impl TaskJournalServer {
                          WHERE (?1 IS NULL OR status = ?1) \
                            AND (?2 IS NULL OR task_id IN \
                                 (SELECT task_id FROM events_index WHERE type = ?2)) \
-                           AND (?3 IS NULL OR task_id IN \
-                                (SELECT task_id FROM task_modules WHERE module_id = ?3)) \
                          ORDER BY last_event_at DESC, rowid DESC LIMIT 50",
                     )?;
                     let hits = stmt
-                        .query_map(
-                            rusqlite::params![status, event_type, module],
-                            task_search_hit,
-                        )?
+                        .query_map(rusqlite::params![status, event_type], task_search_hit)?
                         .collect::<Result<_, _>>()?;
 
                     return Ok(hits);
@@ -804,13 +687,11 @@ impl TaskJournalServer {
                      FROM search_fts JOIN tasks t ON t.task_id = search_fts.task_id \
                      WHERE search_fts MATCH ?1 \
                        AND (?2 IS NULL OR search_fts.type = ?2) \
-                       AND (?3 IS NULL OR t.status = ?3) \
-                       AND (?4 IS NULL OR t.task_id IN \
-                            (SELECT task_id FROM task_modules WHERE module_id = ?4)) LIMIT 50",
+                       AND (?3 IS NULL OR t.status = ?3) LIMIT 50",
                 )?;
                 let mut hits: Vec<TaskSearchHit> = stmt
                     .query_map(
-                        rusqlite::params![fts_query, event_type, status, module],
+                        rusqlite::params![fts_query, event_type, status],
                         task_search_hit,
                     )?
                     .collect::<Result<_, _>>()?;
@@ -827,15 +708,10 @@ impl TaskJournalServer {
                          FROM search_fts JOIN tasks t ON t.task_id = search_fts.task_id \
                          WHERE search_fts.text LIKE ?1 \
                            AND (?2 IS NULL OR search_fts.type = ?2) \
-                           AND (?3 IS NULL OR t.status = ?3) \
-                           AND (?4 IS NULL OR t.task_id IN \
-                                (SELECT task_id FROM task_modules WHERE module_id = ?4)) LIMIT 50",
+                           AND (?3 IS NULL OR t.status = ?3) LIMIT 50",
                     )?;
                     hits = stmt_like
-                        .query_map(
-                            rusqlite::params![like, event_type, status, module],
-                            task_search_hit,
-                        )?
+                        .query_map(rusqlite::params![like, event_type, status], task_search_hit)?
                         .collect::<Result<_, _>>()?;
                 }
 
@@ -843,7 +719,13 @@ impl TaskJournalServer {
             })
             .await?;
 
-            let results = tasks.iter().map(|t| t.task_id.clone()).collect();
+            // `about` gives one hit per decision; `results` names each task once.
+            let mut results: Vec<String> = Vec::new();
+            for t in &tasks {
+                if !results.contains(&t.task_id) {
+                    results.push(t.task_id.clone());
+                }
+            }
             Ok(Json(TaskSearchResult {
                 query,
                 results,
@@ -855,7 +737,7 @@ impl TaskJournalServer {
 
     #[tool(
         name = "task_create",
-        description = "Open a new task. Always pass `goal` (one sentence: what the user is trying to accomplish) — it is the first line of every resume pack and the anchor for \"why was this done?\" weeks later. `title` is a short label; `initial_context` is optional. `modules`: the modules it belongs to (module_list); without them the reply suggests some."
+        description = "Open a new task. Always pass `goal` (one sentence: what the user is trying to accomplish) — it is the first line of every resume pack and the anchor for \"why was this done?\" weeks later. `title` is a short label; `initial_context` is optional. A line groups the tasks of one ongoing piece of work: pass `line` (an open line's id) to put the task in one, or `kind: \"line\"` to open a line itself."
     )]
     async fn task_create(
         &self,
@@ -868,57 +750,26 @@ impl TaskJournalServer {
 
                 let task_id = tj_core::new_task_id();
 
-                // Loom spine: when running inside a Loom task session
-                // (LOOM_TASK_ID set), the journal is keyed by that id via an
-                // `loom:<id>` external reference. Resolve it first so repeated
-                // task_create calls (and the whole pipeline) share ONE journal
-                // per board task. Without LOOM_TASK_ID this is a no-op.
-                let loom_ref = std::env::var("LOOM_TASK_ID")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|t| format!("loom:{t}"));
-                if let Some(ref r) = loom_ref {
+                // Validate before writing the open event: the kind must be
+                // known, and a task joins only an open line (a line joins none).
+                let kind = p.kind.as_deref().unwrap_or("task");
+                if !matches!(kind, "task" | "line") {
+                    anyhow::bail!("unknown kind {kind:?}: expected \"task\" or \"line\"");
+                }
+                if let Some(ref line_id) = p.line {
+                    if kind == "line" {
+                        anyhow::bail!(
+                            "a line has no parent: kind \"line\" cannot be combined with `line`"
+                        );
+                    }
+                    // Needs the derived SQLite state, so ingest the JSONL tail first.
                     let conn_arc = cached_open(&state_path)?;
                     let conn = conn_arc
                         .lock()
                         .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
                     tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                    if let Some(existing) = tj_core::db::task_id_by_external(&conn, r)? {
-                        return Ok(TaskCreateResult {
-                            task_id: existing,
-                            title: p.title.clone(),
-                            ..Default::default()
-                        });
-                    }
+                    tj_core::lines::check_line(&conn, line_id, &project_dir()?)?;
                 }
-
-                // Validate --parent before writing the open event: the parent
-                // must exist and the link must not introduce a cycle. Needs the
-                // derived SQLite state, so ingest the JSONL tail first.
-                if let Some(ref parent_id) = p.parent {
-                    let conn_arc = cached_open(&state_path)?;
-                    let conn = conn_arc
-                        .lock()
-                        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
-                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
-                    if !tj_core::db::task_exists(&conn, parent_id)? {
-                        anyhow::bail!("parent task {parent_id} does not exist");
-                    }
-                    if tj_core::db::would_create_cycle(&conn, &task_id, parent_id)? {
-                        anyhow::bail!("setting parent {parent_id} would create a cycle");
-                    }
-                }
-
-                // Modules are checked before the open event is written: an
-                // unknown id fails the call and leaves no task behind.
-                let resolved = match p.modules.as_deref() {
-                    Some(ids) if !ids.is_empty() => {
-                        let chr = chronicle()?;
-                        let r = tj_core::modules::resolve(&chr.home, &chr.home_hash, ids)?;
-                        Some((r, chr))
-                    }
-                    _ => None,
-                };
 
                 let mut event = tj_core::event::Event::new(
                     task_id.clone(),
@@ -928,21 +779,16 @@ impl TaskJournalServer {
                     p.initial_context.clone().unwrap_or_else(|| p.title.clone()),
                 );
                 event.meta = serde_json::json!({"title": p.title.clone()});
-                if let Some(ref parent_id) = p.parent {
-                    event.meta["parent_id"] = serde_json::Value::String(parent_id.clone());
+                if let Some(ref line_id) = p.line {
+                    event.meta["parent_id"] = serde_json::Value::String(line_id.clone());
                 }
-                // Goal and the Loom tag ride in the open event, so ingest (and
-                // a rebuild from the JSONL) restores them; later resolves and
-                // the board → journal link find the journal by `loom:<id>`.
+                if kind == "line" {
+                    event.meta["kind"] = serde_json::Value::String(kind.to_string());
+                }
+                // The goal rides in the open event, so ingest (and a rebuild
+                // from the JSONL) restores it.
                 if let Some(ref goal) = p.goal {
                     event.meta["goal"] = serde_json::Value::String(goal.clone());
-                }
-                if let Some(ref r) = loom_ref {
-                    event.meta["external"] = serde_json::json!([r]);
-                }
-                if let Some((r, chr)) = &resolved {
-                    event.meta["modules"] = serde_json::json!(r.ids);
-                    chr.stamp(&mut event.meta);
                 }
                 tj_core::session_id::stamp_session_id(
                     &mut event.meta,
@@ -953,26 +799,9 @@ impl TaskJournalServer {
                 writer.append(&event)?;
                 writer.flush_durable()?;
 
-                // The task is written; what follows only advises, so it never fails the call.
-                let linked = resolved
-                    .as_ref()
-                    .map(|(r, _)| r.ids.clone())
-                    .unwrap_or_default();
-                let text = format!(
-                    "{} {} {}",
-                    p.title,
-                    p.goal.as_deref().unwrap_or(""),
-                    p.initial_context.as_deref().unwrap_or("")
-                );
-                let (modules, suggested_modules) =
-                    new_task_chronicle(&text, &linked).unwrap_or_default();
-
                 Ok(TaskCreateResult {
                     task_id,
                     title: p.title.clone(),
-                    modules,
-                    suggested_modules,
-                    warnings: resolved.map(|(r, _)| r.warnings).unwrap_or_default(),
                 })
             })
             .await
@@ -995,15 +824,28 @@ impl TaskJournalServer {
                 std::fs::create_dir_all(events_path.parent().unwrap())?;
 
                 let event_type = parse_event_type(&p.event_type)?;
-                // v0.12.0: structured alternatives are decision-only. Reject
-                // them on any other type with a clear error rather than
-                // silently dropping the payload.
-                if p.alternatives.is_some() && event_type != tj_core::event::EventType::Decision {
+                if p.next.is_some() && event_type != tj_core::event::EventType::Checkpoint {
                     anyhow::bail!(
-                        "`alternatives` is only valid on a `decision` event (got `{}`)",
+                        "`next` is only valid on a `checkpoint` event (got `{}`)",
                         p.event_type
                     );
                 }
+
+                let passport = tj_core::passport::Passport {
+                    why: p.why.clone(),
+                    decided_by: p.decided_by,
+                    alternatives: match &p.alternatives {
+                        Some(v) => tj_core::passport::parse_alternatives(v)
+                            .map_err(|e| anyhow::anyhow!(e))?,
+                        None => Vec::new(),
+                    },
+                    grew_from: p.grew_from.clone(),
+                    source: None,
+                    quote: p.quote.clone().filter(|q| !q.trim().is_empty()),
+                    topic: p.topic.clone(),
+                };
+                tj_core::passport::check(event_type, &passport, false)
+                    .map_err(|e| anyhow::anyhow!(e))?;
                 require_task(&project_hash, &events_path, &state_path, &p.task_id)?;
 
                 let mut event = tj_core::event::Event::new(
@@ -1015,10 +857,15 @@ impl TaskJournalServer {
                 );
                 event.corrects = p.corrects.clone();
                 event.supersedes = p.supersedes.clone();
-                if let Some(alts) = &p.alternatives {
-                    if let Some(obj) = event.meta.as_object_mut() {
-                        obj.insert("alternatives".into(), alts.clone());
-                    }
+                // A path in the project is kept from its copy's root, never
+                // inside a worktree's folder.
+                let paths = tj_core::project_hash::Paths::of(&project_dir()?);
+                event.refs.files = p.files.iter().flatten().map(|f| paths.keep(f)).collect();
+                event.refs.commits = p.commits.clone().unwrap_or_default();
+                event.refs.prs = p.prs.clone().unwrap_or_default();
+                tj_core::passport::write(&mut event.meta, &passport);
+                if let (Some(next), Some(obj)) = (&p.next, event.meta.as_object_mut()) {
+                    obj.insert("next".into(), serde_json::json!(next));
                 }
                 tj_core::session_id::stamp_session_id(
                     &mut event.meta,
@@ -1042,50 +889,8 @@ impl TaskJournalServer {
     }
 
     #[tool(
-        name = "artifact_add",
-        description = "Attach a clickable, typed link to a task — a doc, deploy, dashboard, design, spec, etc. Renders on the task card / resume pack under Artifacts as [label](url). Use it when the work produces a reference a human would want to click later. Writes a `finding` event carrying the link; PR/commit/branch are harvested automatically at close, so use this for the things git can't give you."
-    )]
-    async fn artifact_add(
-        &self,
-        Parameters(p): Parameters<ArtifactAddParams>,
-    ) -> Result<Json<ArtifactAddResult>, McpError> {
-        traced_tool("artifact_add", async move {
-            run_blocking(move || {
-                let (project_hash, events_path, state_path) = project_paths()?;
-                std::fs::create_dir_all(events_path.parent().unwrap())?;
-                require_task(&project_hash, &events_path, &state_path, &p.task_id)?;
-
-                let mut event = tj_core::event::Event::new(
-                    &p.task_id,
-                    tj_core::event::EventType::Finding,
-                    tj_core::event::Author::Agent,
-                    tj_core::event::Source::Chat,
-                    format!("📎 {}: {} — {}", p.kind, p.label, p.url),
-                );
-                event.meta = tj_core::artifacts::link_event_meta(&p.kind, &p.url, &p.label);
-                tj_core::session_id::stamp_session_id(
-                    &mut event.meta,
-                    session_id_or_env(p.session_id.as_deref()).as_deref(),
-                );
-
-                let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
-                writer.append(&event)?;
-                writer.flush_durable()?;
-
-                Ok(ArtifactAddResult {
-                    event_id: event.event_id,
-                    task_id: p.task_id.clone(),
-                })
-            })
-            .await
-            .map(Json)
-        })
-        .await
-    }
-
-    #[tool(
         name = "task_close",
-        description = "Close a task with reason and outcome. `module_notes`: one line per module on what this task changed there — it becomes the module's history."
+        description = "Close a task with reason and outcome."
     )]
     async fn task_close(
         &self,
@@ -1093,18 +898,11 @@ impl TaskJournalServer {
     ) -> Result<Json<TaskCloseResult>, McpError> {
         traced_tool("task_close", async move {
             let task_id = p.task_id.clone();
-            let (open_kids, gaps, module_reminder, warnings) = run_blocking(move || {
+            let open_kids = run_blocking(move || {
                 let (project_hash, events_path, state_path) = project_paths()?;
 
                 let conn_arc = cached_open(&state_path)?;
                 let open_kids;
-                let mut notes = Vec::new();
-                let mut warnings = Vec::new();
-                // Notes go to modules of the repository's shared map.
-                let chr = match &p.module_notes {
-                    Some(n) if !n.is_empty() => Some(chronicle()?),
-                    _ => None,
-                };
                 {
                     let conn = conn_arc
                         .lock()
@@ -1130,17 +928,6 @@ impl TaskJournalServer {
                     }
                     open_kids = tj_core::db::count_open_children(&conn, &p.task_id)?;
 
-                    // A note to an unknown module fails the close before it is written.
-                    for note in p.module_notes.iter().flatten() {
-                        let chr = chr.as_ref().expect("opened when notes are given");
-                        let r = tj_core::modules::resolve(
-                            &chr.home,
-                            &chr.home_hash,
-                            std::slice::from_ref(&note.module),
-                        )?;
-                        warnings.extend(r.warnings);
-                        notes.push((r.ids[0].clone(), note.text.clone()));
-                    }
                 } // release the connection lock before doing the JSONL append
 
                 let mut event = tj_core::event::Event::new(
@@ -1158,27 +945,13 @@ impl TaskJournalServer {
                 if let Some(t) = &p.outcome_tag {
                     meta.insert("outcome_tag".into(), serde_json::Value::String(t.clone()));
                 }
-                if !notes.is_empty() {
-                    meta.insert(
-                        "module_notes".into(),
-                        tj_core::modules::notes_meta(&notes),
-                    );
-                }
-                // Layer-2 close harvest: stamp deterministic git/gh refs
-                // (commit, branch, PR) into the close event so the resume pack
-                // reads as a clickable ledger of what shipped. Best-effort and
-                // structured (merged in db::index_event) — never fails close.
-                if let Ok(dir) = project_dir() {
-                    let arts = tj_core::harvest::harvest(&dir);
-                    if !arts.is_empty() {
-                        if let Ok(v) = serde_json::to_value(&arts) {
-                            meta.insert("artifacts".into(), v);
-                        }
-                    }
-                }
                 event.meta = serde_json::Value::Object(meta);
-                if let Some(chr) = &chr {
-                    chr.stamp(&mut event.meta);
+                // Layer-2 close harvest: stamp deterministic git/gh refs
+                // (commit, branch, PR) into the close event so the brief shows
+                // what shipped. Best-effort and structured (merged in
+                // db::index_event) — never fails close.
+                if let Ok(dir) = project_dir() {
+                    tj_core::harvest::stamp(&mut event, &tj_core::harvest::harvest(&dir));
                 }
                 tj_core::session_id::stamp_session_id(
                     &mut event.meta,
@@ -1189,29 +962,7 @@ impl TaskJournalServer {
                 writer.append(&event)?;
                 writer.flush_durable()?;
 
-                // Non-blocking completeness check. The close above already
-                // succeeded; re-open, apply the close event to the index, then
-                // assess. Any error here must NOT fail the close — handle
-                // locally, never `?`-propagate.
-                let mut gaps: Vec<String> = Vec::new();
-                let mut module_reminder = None;
-                if let Ok(conn) = tj_core::db::open(&state_path) {
-                    let _ = tj_core::db::ingest_new_events(&conn, &events_path, &project_hash);
-                    if let Ok(report) = tj_core::completeness::assess(
-                        &conn,
-                        &p.task_id,
-                        tj_core::completeness::pending_count(),
-                    ) {
-                        gaps = report.gaps.into_iter().map(|g| g.detail).collect();
-                    }
-                    module_reminder = chronicle()
-                        .and_then(|chr| {
-                            crate::module_reminder(&chr, &conn, &p.task_id, !notes.is_empty())
-                        })
-                        .ok()
-                        .flatten();
-                }
-                Ok((open_kids, gaps, module_reminder, warnings))
+                Ok(open_kids)
             })
             .await?;
             let note = if open_kids > 0 {
@@ -1223,280 +974,122 @@ impl TaskJournalServer {
                 task_id,
                 closed: true,
                 note,
-                completeness_gaps: gaps,
-                module_reminder,
-                warnings,
             }))
         })
         .await
     }
 
     #[tool(
-        name = "module_list",
-        description = "The project's module map — parts of the system by meaning, each with its task count and last activity — and what the chronicle is missing (`gaps`, most important first)."
+        name = "task_move",
+        description = "Move a task into an open line (`line`), or out of its line (`no_line: true`); pass exactly one. The task keeps its entries; only its line changes. The task and the line must be in this project's journal."
     )]
-    async fn module_list(&self) -> Result<Json<ModuleListResult>, McpError> {
-        traced_tool("module_list", async move {
-            run_blocking(move || {
-                if !has_journal()? {
-                    return Ok(Json(ModuleListResult {
-                        modules: Vec::new(),
-                        gaps: Vec::new(),
-                        chronicle: None,
-                    }));
-                }
-
-                with_chronicle(|chr, conn, project_hash| {
-                    let gaps = tj_core::archive::gaps(chr, conn, project_hash, None)?;
-
-                    Ok(Json(ModuleListResult {
-                        modules: tj_core::modules::map(chr)?,
-                        chronicle: tj_core::archive::headline(&gaps),
-                        gaps,
-                    }))
-                })
-            })
-            .await
-        })
-        .await
-    }
-
-    #[tool(
-        name = "module_page",
-        description = "A module's page: what it is, how it works now, the active decisions, rejections and constraints of all its tasks, and its history. Read it before you change the module."
-    )]
-    async fn module_page(
+    async fn task_move(
         &self,
-        Parameters(p): Parameters<ModulePageParams>,
-    ) -> Result<Json<ModulePageResult>, McpError> {
-        traced_tool("module_page", async move {
-            run_blocking(move || {
-                if !has_journal()? {
+        Parameters(p): Parameters<TaskMoveParams>,
+    ) -> Result<Json<TaskMoveResult>, McpError> {
+        traced_tool("task_move", async move {
+            let task_id = p.task_id.clone();
+            let line = p.line.clone();
+            let event_id = run_blocking(move || {
+                if p.line.is_some() == p.no_line.unwrap_or(false) {
                     anyhow::bail!(
-                        "module {:?} does not exist — module_list shows the map",
-                        p.module_id
+                        "pass exactly one of `line` (the line to move the task into) and \
+                         `no_line: true` (to take it out of its line)"
                     );
                 }
-
-                let text = tj_core::modules::page(&chronicle()?, &p.module_id)?;
-
-                Ok(Json(ModulePageResult {
-                    module_id: p.module_id,
-                    text,
-                }))
-            })
-            .await
-        })
-        .await
-    }
-
-    #[tool(
-        name = "module_save",
-        description = "Create or update a module: a part of the system by meaning (not a folder, not a ticket). Pass only the fields that change; a new module needs `name`. `state` is the short living text of how the module works now — rewrite it when a task changes the module. `hints` (paths, terms) drive module suggestions."
-    )]
-    async fn module_save(
-        &self,
-        Parameters(p): Parameters<ModuleSaveParams>,
-    ) -> Result<Json<ModuleSaveResult>, McpError> {
-        traced_tool("module_save", async move {
-            run_blocking(move || {
-                let fields = tj_core::modules::ModuleFields {
-                    name: p.name,
-                    description: p.description,
-                    hints: p.hints,
-                    state: p.state,
-                    status: p.status,
-                    merged_into: p.merged_into,
-                };
-                let event = tj_core::modules::module_event(&p.module_id, &fields)?;
-
-                // Modules live in the repository's home journal, also when
-                // saved from a worktree.
-                let chr = chronicle()?;
-                let (conn, project_hash) = (&chr.home, chr.home_hash.as_str());
-                let created = {
-                    let exists = tj_core::modules::get(conn, project_hash, &p.module_id)?.is_some();
-                    if !exists && fields.name.is_none() {
-                        anyhow::bail!("module {} is new: pass `name` too", p.module_id);
-                    }
-                    if let Some(into) = &fields.merged_into {
-                        if into == &p.module_id {
-                            anyhow::bail!("a module cannot be merged into itself");
-                        }
-                        if tj_core::modules::get(conn, project_hash, into)?.is_none() {
-                            anyhow::bail!("merged_into: module {into:?} does not exist");
-                        }
-                    }
-
-                    !exists
-                };
-                append_to(&chr.home_events(), &[event])?;
-
-                Ok(Json(ModuleSaveResult {
-                    module_id: p.module_id,
-                    created,
-                }))
-            })
-            .await
-        })
-        .await
-    }
-
-    #[tool(
-        name = "module_link",
-        description = "Link tasks to modules or unlink them, many at once: `links` = [{task_id, add: [module ids], remove: [module ids]}]. Unknown tasks or modules fail the whole call before anything is written; a merged module links to the one that took it over."
-    )]
-    async fn module_link(
-        &self,
-        Parameters(p): Parameters<ModuleLinkParams>,
-    ) -> Result<Json<ModuleLinkResult>, McpError> {
-        traced_tool("module_link", async move {
-            run_blocking(move || {
-                let mut warnings = Vec::new();
-                let events = with_chronicle(|chr, conn, _| {
-                    let mut events = Vec::new();
-                    for link in &p.links {
-                        if !tj_core::db::task_exists(conn, &link.task_id)? {
-                            anyhow::bail!("task not found: {}", link.task_id);
-                        }
-                        for id in &link.remove {
-                            tj_core::modules::validate_id(id)?;
-                        }
-                        let add = tj_core::modules::resolve(&chr.home, &chr.home_hash, &link.add)?;
-                        warnings.extend(add.warnings);
-                        if add.ids.is_empty() && link.remove.is_empty() {
-                            continue;
-                        }
-                        let mut event =
-                            tj_core::modules::link_event(&link.task_id, &add.ids, &link.remove);
-                        chr.stamp(&mut event.meta);
-                        events.push(event);
-                    }
-
-                    Ok(events)
-                })?;
-                append_events(&events)?;
-
-                Ok(Json(ModuleLinkResult {
-                    linked: events.len(),
-                    warnings,
-                }))
-            })
-            .await
-        })
-        .await
-    }
-
-    #[tool(
-        name = "module_backfill_candidates",
-        description = "Tasks that belong to no module, newest first: id, title, status, goal, outcome, files, and the modules the journal suggests for each. Sort them, confirm with the user, then module_link. `total_unlinked` counts them all; page with `limit`, and `offset` = the tasks you left unlinked so far."
-    )]
-    async fn module_backfill_candidates(
-        &self,
-        Parameters(p): Parameters<BackfillParams>,
-    ) -> Result<Json<BackfillResult>, McpError> {
-        traced_tool("module_backfill_candidates", async move {
-            run_blocking(move || {
-                if !has_journal()? {
-                    return Ok(Json(BackfillResult {
-                        total_unlinked: 0,
-                        candidates: Vec::new(),
-                    }));
+                let (project_hash, events_path, state_path) = project_paths()?;
+                if !events_path.exists() {
+                    anyhow::bail!("task not found: {}", p.task_id);
                 }
 
-                let limit = p.limit.unwrap_or(20).min(100);
-                let (total_unlinked, candidates) = with_chronicle(|chr, conn, project_hash| {
-                    tj_core::modules::backfill_candidates(
-                        chr,
-                        conn,
-                        project_hash,
-                        limit,
-                        p.offset.unwrap_or(0),
-                    )
-                })?;
+                // Checked before writing, so a typo leaves no orphan amend.
+                let event = {
+                    let conn_arc = cached_open(&state_path)?;
+                    let conn = conn_arc
+                        .lock()
+                        .map_err(|e| anyhow::anyhow!("connection mutex poisoned: {e}"))?;
+                    tj_core::db::ingest_new_events(&conn, &events_path, &project_hash)?;
+                    tj_core::lines::move_event(
+                        &conn,
+                        &p.task_id,
+                        p.line.as_deref(),
+                        &project_dir()?,
+                        tj_core::event::Author::Agent,
+                        tj_core::event::Source::Chat,
+                    )?
+                };
 
-                Ok(Json(BackfillResult {
-                    total_unlinked,
-                    candidates,
-                }))
-            })
-            .await
-        })
-        .await
-    }
+                let mut writer = tj_core::storage::JsonlWriter::open(&events_path)?;
+                writer.append(&event)?;
+                writer.flush_durable()?;
 
-    #[tool(
-        name = "memory_note",
-        description = "Remember a durable user preference or standing fact across ALL projects and sessions — how the user wants to be worked with (\"respond in Russian, terse\"), or a stable team/project rule. Injected into every future session's context. Use it when you learn something about the user or their workflow that should outlive this task. De-duplicated."
-    )]
-    async fn memory_note(
-        &self,
-        Parameters(p): Parameters<MemoryNoteParams>,
-    ) -> Result<Json<MemoryNoteResult>, McpError> {
-        traced_tool("memory_note", async move {
-            run_blocking(move || {
-                let global = tj_core::memory::open(tj_core::paths::memory_db()?)?;
-                let now = chrono::Utc::now().to_rfc3339();
-                let remembered = tj_core::memory::add_preference(&global, &p.text, &now)?;
-                Ok(Json(MemoryNoteResult {
-                    remembered,
-                    text: p.text.trim().to_string(),
-                }))
+                Ok(event.event_id)
             })
-            .await
+            .await?;
+
+            Ok(Json(TaskMoveResult {
+                task_id,
+                line,
+                event_id,
+            }))
         })
         .await
     }
 }
 
-// Written out instead of `#[tool_handler]`, which generates the same two
-// methods, so `call_tool` can read the request's `_meta` first.
+// `#[tool_handler]` generates `list_tools` and `get_tool` from the router;
+// `call_tool` is written out so it can read the request's `_meta` first.
+#[tool_handler]
 impl ServerHandler for TaskJournalServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo {
-            server_info: rmcp::model::Implementation {
-                name: "task-journal".into(),
-                version: env!("CARGO_PKG_VERSION").into(),
-            },
-            capabilities: rmcp::model::ServerCapabilities::builder()
-                .enable_tools()
-                .build(),
-            instructions: Some(MCP_INSTRUCTIONS.into()),
-            ..Default::default()
-        }
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "task-journal",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions(INSTRUCTIONS_MANUAL)
+    }
+
+    /// The default `initialize`, except that the instructions depend on the
+    /// client: `get_info` has no client, so it carries the manual text.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+
+        let mut result = self.negotiate_initialize(&request)?;
+        let text = instructions_for(&request.client_info, started_by_the_plugin());
+        result.instructions = Some(text.to_string());
+
+        Ok(result)
     }
 
     async fn call_tool(
         &self,
-        mut request: rmcp::model::CallToolRequestParam,
+        mut request: CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         stamp_client_session(&mut request, &context.meta);
 
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         Self::tool_router().call(tcc).await
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParam>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListToolsResult, McpError> {
-        Ok(rmcp::model::ListToolsResult::with_all_items(
-            Self::tool_router().list_all(),
-        ))
     }
 }
 
 /// Codex names the session in each call's `_meta`, never in the MCP
 /// server's environment. Carry it into the `session_id` argument of the
 /// tools that stamp one, unless the caller passed its own.
-fn stamp_client_session(request: &mut rmcp::model::CallToolRequestParam, meta: &rmcp::model::Meta) {
-    const STAMPING: [&str; 4] = ["task_create", "event_add", "artifact_add", "task_close"];
+fn stamp_client_session(
+    request: &mut CallToolRequestParams,
+    meta: &rmcp::model::RequestMetaObject,
+) {
+    const STAMPING: [&str; 3] = ["task_create", "event_add", "task_close"];
     if !STAMPING.contains(&request.name.as_ref()) {
         return;
     }
-    let Some(session) = tj_core::session_id::session_id_from_mcp_meta(&meta.0) else {
+    let Some(session) = tj_core::session_id::session_id_from_mcp_meta(meta) else {
         return;
     };
 
@@ -1539,8 +1132,25 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long a shutdown waits for work still running, such as a journal
+/// write, before the process exits without it. Claude Code kills the server
+/// soon after it signals it, so this stays well under that.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+// The runtime is built here and not by `#[tokio::main]` so that a shutdown
+// can stop waiting: the stdin reader blocks in a read nothing can cancel, and
+// dropping the runtime would wait for it until the client closes stdin.
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+
+    result
+}
+
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
@@ -1580,16 +1190,15 @@ mod tests {
 
     use super::*;
 
-    fn call(name: &'static str, args: serde_json::Value) -> rmcp::model::CallToolRequestParam {
-        rmcp::model::CallToolRequestParam {
-            name: name.into(),
-            arguments: args.as_object().cloned(),
-        }
+    fn call(name: &'static str, args: serde_json::Value) -> CallToolRequestParams {
+        let mut request = CallToolRequestParams::new(name);
+        request.arguments = args.as_object().cloned();
+        request
     }
 
-    fn codex_meta(session: &str) -> rmcp::model::Meta {
+    fn codex_meta(session: &str) -> rmcp::model::RequestMetaObject {
         let meta = serde_json::json!({ "x-codex-turn-metadata": { "session_id": session } });
-        rmcp::model::Meta(meta.as_object().unwrap().clone())
+        rmcp::model::RequestMetaObject(rmcp::model::MetaObject(meta.as_object().unwrap().clone()))
     }
 
     #[test]
@@ -1614,7 +1223,7 @@ mod tests {
         assert!(search.arguments.unwrap().get("session_id").is_none());
 
         let mut claude = call("event_add", serde_json::json!({ "task_id": "tj-1" }));
-        stamp_client_session(&mut claude, &rmcp::model::Meta::default());
+        stamp_client_session(&mut claude, &rmcp::model::RequestMetaObject::default());
         assert!(claude.arguments.unwrap().get("session_id").is_none());
     }
 
@@ -1638,10 +1247,37 @@ mod tests {
         guard
     }
 
+    /// The keys of a JSON object, sorted: tests check which keys a reply
+    /// carries, not the order they were serialized in.
     fn keys_of(v: &serde_json::Value) -> Vec<String> {
-        v.as_object()
+        let mut keys: Vec<String> = v
+            .as_object()
             .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn the_server_exposes_exactly_the_six_journal_tools() {
+        let mut names: Vec<String> = TaskJournalServer::tool_router()
+            .list_all()
+            .iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        names.sort();
+
+        assert_eq!(
+            names,
+            [
+                "event_add",
+                "task_close",
+                "task_create",
+                "task_move",
+                "task_pack",
+                "task_search"
+            ]
+        );
     }
 
     /// Claude Code truncates MCP server instructions and tool descriptions at
@@ -1649,13 +1285,16 @@ mod tests {
     /// The ritual only works if the agent reads all of it, so the instructions
     /// must stay under the cap — with room to breathe before the next edit.
     #[test]
-    fn mcp_instructions_fit_the_client_cap() {
+    fn both_instruction_texts_fit_the_client_cap() {
         const CAP: usize = 2048;
-        let len = MCP_INSTRUCTIONS.chars().count();
-        assert!(
-            len <= CAP,
-            "MCP instructions are {len} chars, over the {CAP}-char cap — clients would truncate them"
-        );
+
+        for text in [INSTRUCTIONS_WITH_MOD, INSTRUCTIONS_MANUAL] {
+            let len = text.chars().count();
+            assert!(
+                len <= CAP,
+                "instructions are {len} chars, over the {CAP}-char cap — clients would truncate them"
+            );
+        }
     }
 
     #[test]
@@ -1664,7 +1303,7 @@ mod tests {
         // five MCP result types. Guard against re-introduction.
         let pack = TaskPackResult {
             task_id: "tj-x".into(),
-            mode: "compact".into(),
+            mode: "brief".into(),
             schema_version: tj_core::SCHEMA_VERSION.into(),
             text: String::new(),
             metadata: TaskPackMetadata {
@@ -1688,9 +1327,8 @@ mod tests {
         let create = TaskCreateResult {
             task_id: "tj-x".into(),
             title: "t".into(),
-            ..Default::default()
         };
-        // Empty chronicle fields stay off the wire: the reply keeps its old shape.
+        // The reply carries only the id and the title.
         assert_eq!(
             keys_of(&serde_json::to_value(&create).unwrap()),
             vec!["task_id".to_string(), "title".to_string()]
@@ -1707,9 +1345,6 @@ mod tests {
             task_id: "tj-x".into(),
             closed: true,
             note: None,
-            completeness_gaps: Vec::new(),
-            module_reminder: None,
-            warnings: Vec::new(),
         };
         assert_eq!(
             keys_of(&serde_json::to_value(&close).unwrap()),
@@ -1865,9 +1500,9 @@ mod tests {
                 title: "Alt task".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
@@ -1887,6 +1522,9 @@ mod tests {
                 supersedes: None,
                 alternatives: Some(alts.clone()),
                 session_id: None,
+                why: Some("embedded, no server to run".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::Together),
+                ..Default::default()
             }))
             .await
             .unwrap()
@@ -1903,6 +1541,270 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn event_add_stores_the_passport() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Passport task").await;
+
+        let res = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "decision".into(),
+                text: "Store events as JSONL".into(),
+                supersedes: Some("01OLDDECISION".into()),
+                why: Some("append-only files survive a crash".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::User),
+                grew_from: Some("the user asked for a crash-safe log".into()),
+                files: Some(vec!["crates/tj-core/src/storage.rs".into()]),
+                commits: Some(vec!["abc1234".into()]),
+                prs: Some(vec!["42".into()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        let ev = journal_event(&res.event_id);
+        assert_eq!(ev["meta"]["why"], "append-only files survive a crash");
+        assert_eq!(ev["meta"]["decided_by"], "user");
+        assert_eq!(
+            ev["meta"]["grew_from"],
+            "the user asked for a crash-safe log"
+        );
+        assert_eq!(ev["refs"]["prs"], serde_json::json!(["42"]));
+        assert_eq!(ev["refs"]["commits"], serde_json::json!(["abc1234"]));
+        assert_eq!(
+            ev["refs"]["files"],
+            serde_json::json!(["crates/tj-core/src/storage.rs"])
+        );
+        assert_eq!(ev["supersedes"], "01OLDDECISION");
+    }
+
+    #[tokio::test]
+    async fn event_add_keeps_the_users_quote_on_a_call_the_user_made() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Quote task").await;
+        let params = |by| EventAddParams {
+            task_id: task.clone(),
+            event_type: "decision".into(),
+            text: "Ship everything as 1.0".into(),
+            why: Some("the core changed".into()),
+            decided_by: Some(by),
+            quote: Some("all in one version".into()),
+            ..Default::default()
+        };
+
+        let res = server
+            .event_add(Parameters(params(tj_core::passport::DecidedBy::User)))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            journal_event(&res.event_id)["meta"]["quote"],
+            "all in one version"
+        );
+
+        let res = server
+            .event_add(Parameters(params(tj_core::passport::DecidedBy::Agent)))
+            .await;
+        let Err(err) = res else {
+            panic!("a quote on the agent's call must be refused")
+        };
+        assert!(format!("{err}").contains("quote"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn event_add_keeps_a_topic_on_a_decision() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Topic task").await;
+        let params = |kind: &str| EventAddParams {
+            task_id: task.clone(),
+            event_type: kind.into(),
+            text: "One font for the templates".into(),
+            why: Some("size".into()),
+            decided_by: Some(tj_core::passport::DecidedBy::Agent),
+            topic: Some(" Templates ".into()),
+            ..Default::default()
+        };
+
+        let res = server
+            .event_add(Parameters(params("decision")))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(journal_event(&res.event_id)["meta"]["topic"], "templates");
+
+        let Err(err) = server.event_add(Parameters(params("finding"))).await else {
+            panic!("a topic on a finding must be refused")
+        };
+        assert!(format!("{err}").contains("topic"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn event_add_a_decision_that_supersedes_a_line_decision_retires_it() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let line = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Retire line".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: Some("line".into()),
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let task = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Retire task".into(),
+                initial_context: None,
+                goal: None,
+                line: Some(line.clone()),
+                kind: None,
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let decide = |text: &str, supersedes: Option<String>| {
+            server.event_add(Parameters(EventAddParams {
+                task_id: line.clone(),
+                event_type: "decision".into(),
+                text: text.into(),
+                supersedes,
+                why: Some("w".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::User),
+                ..Default::default()
+            }))
+        };
+
+        let old = decide("Cache briefs per line", None)
+            .await
+            .unwrap()
+            .0
+            .event_id;
+        decide("Cache briefs per task", Some(old)).await.unwrap();
+        let pack = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: task,
+                mode: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        let start = pack.text.find("## Line decisions").expect(&pack.text);
+        let section = &pack.text[start..];
+        let section = &section[..section[1..].find("\n## ").map_or(section.len(), |i| i + 1)];
+        assert!(section.contains("Cache briefs per task"), "{}", pack.text);
+        assert!(!section.contains("Cache briefs per line"), "{}", pack.text);
+    }
+
+    #[tokio::test]
+    async fn event_add_refuses_a_decision_without_a_passport_and_writes_nothing() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "No passport").await;
+        let (_, events_path, _) = project_paths().unwrap();
+        let before = std::fs::read_to_string(&events_path).unwrap();
+
+        let bare = |event_type: &str, why: Option<&str>, decided_by| EventAddParams {
+            task_id: task.clone(),
+            event_type: event_type.into(),
+            text: "x".into(),
+            why: why.map(Into::into),
+            decided_by,
+            ..Default::default()
+        };
+        let by = Some(tj_core::passport::DecidedBy::User);
+        for (p, missing) in [
+            (bare("decision", None, by), "why"),
+            (bare("rejection", Some("y"), None), "decided_by"),
+        ] {
+            let err = server.event_add(Parameters(p)).await.err().unwrap();
+            assert!(err.message.contains(missing), "{}", err.message);
+        }
+
+        assert_eq!(std::fs::read_to_string(&events_path).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unknown_decided_by_is_a_parameter_error() {
+        let parsed = serde_json::from_value::<EventAddParams>(serde_json::json!({
+            "task_id": "tj-x", "event_type": "decision", "text": "t",
+            "why": "w", "decided_by": "robot"
+        }));
+        assert!(parsed.is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_stores_next() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Checkpoint task").await;
+
+        let res = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task.clone(),
+                event_type: "checkpoint".into(),
+                text: "Parser done, tests pass".into(),
+                next: Some("wire the parser into capture".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let ev = journal_event(&res.event_id);
+        assert_eq!(ev["type"], "checkpoint");
+        assert_eq!(ev["meta"]["next"], "wire the parser into capture");
+
+        let err = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "finding".into(),
+                text: "a fact".into(),
+                next: Some("something".into()),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            err.message.contains("next") && err.message.contains("checkpoint"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn event_add_refuses_alternatives_without_a_rationale() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Alternatives task").await;
+
+        let err = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "decision".into(),
+                text: "Use SQLite".into(),
+                why: Some("embedded".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::Agent),
+                alternatives: Some(serde_json::json!([{"option": "SQLite"}])),
+                ..Default::default()
+            }))
+            .await
+            .err()
+            .unwrap();
+        assert!(err.message.contains("alternatives"), "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn event_add_rejects_alternatives_on_non_decision() {
         let _env = handler_env();
         let server = TaskJournalServer;
@@ -1912,9 +1814,9 @@ mod tests {
                 title: "Reject task".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
@@ -1928,8 +1830,11 @@ mod tests {
                 text: "some finding".into(),
                 corrects: None,
                 supersedes: None,
-                alternatives: Some(serde_json::json!([{"option": "x", "chosen": true}])),
+                alternatives: Some(serde_json::json!([
+                    {"option": "x", "chosen": true, "rationale": "r"}
+                ])),
                 session_id: None,
+                ..Default::default()
             }))
             .await;
         let err = match res {
@@ -1944,11 +1849,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_create_with_parent_stamps_meta() {
+    async fn task_create_with_a_line_stamps_meta() {
         // Isolate state under a temp XDG home and a unique project dir
-        // (set once via PROJECT_DIR_OVERRIDE). Create a parent, then a child
-        // with parent = Some(parent_id); assert the child's open event in the
-        // JSONL carries meta.parent_id.
+        // (set once via PROJECT_DIR_OVERRIDE). Create a line, then a task
+        // with line = Some(line_id); assert the task's open event in the
+        // JSONL carries meta.parent_id and the line's carries meta.kind.
         let _env = handler_env();
         let server = TaskJournalServer;
 
@@ -1957,9 +1862,9 @@ mod tests {
                 title: "Parent".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: Some("line".into()),
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
@@ -1971,9 +1876,9 @@ mod tests {
                 title: "Child".into(),
                 initial_context: None,
                 goal: None,
-                parent: Some(parent.clone()),
+                line: Some(parent.clone()),
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
@@ -1991,6 +1896,119 @@ mod tests {
             child_open["meta"]["parent_id"].as_str(),
             Some(parent.as_str())
         );
+        let line_open = jsonl
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v.get("task_id").and_then(|x| x.as_str()) == Some(parent.as_str()))
+            .expect("line open event");
+        assert_eq!(line_open["meta"]["kind"].as_str(), Some("line"));
+    }
+
+    #[tokio::test]
+    async fn task_move_puts_a_task_into_a_line_and_takes_it_out() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let line = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Auth".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: Some("line".into()),
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let task = create_task(&server, "Refresh").await;
+        let brief = |task: String| async {
+            server
+                .task_pack(Parameters(TaskPackParams {
+                    task_id: task,
+                    mode: None,
+                }))
+                .await
+                .unwrap()
+                .0
+                .text
+        };
+
+        let moved = server
+            .task_move(Parameters(TaskMoveParams {
+                task_id: task.clone(),
+                line: Some(line.clone()),
+                no_line: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(moved.line.as_deref(), Some(line.as_str()));
+        let text = brief(task.clone()).await;
+        assert!(text.contains(&format!("**Line**: {line}")), "{text}");
+
+        server
+            .task_move(Parameters(TaskMoveParams {
+                task_id: task.clone(),
+                line: None,
+                no_line: Some(true),
+            }))
+            .await
+            .unwrap();
+        let text = brief(task.clone()).await;
+        assert!(!text.contains("**Line**"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn task_move_needs_exactly_one_of_line_and_no_line_and_writes_nothing() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Loose").await;
+        let (_, events_path, _) = project_paths().unwrap();
+        let before = std::fs::read_to_string(&events_path).unwrap();
+
+        for (line, no_line) in [(None, None), (Some("tj-x".to_string()), Some(true))] {
+            let err = server
+                .task_move(Parameters(TaskMoveParams {
+                    task_id: task.clone(),
+                    line,
+                    no_line,
+                }))
+                .await
+                .err()
+                .expect("task_move must refuse it");
+            assert!(err.message.contains("exactly one"), "{}", err.message);
+        }
+        assert_eq!(std::fs::read_to_string(&events_path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn task_create_rejects_a_plain_task_as_line_and_an_unknown_kind() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let create = |line: Option<String>, kind: Option<&str>| {
+            server.task_create(Parameters(TaskCreateParams {
+                title: "T".into(),
+                initial_context: None,
+                goal: None,
+                line,
+                kind: kind.map(String::from),
+                session_id: None,
+            }))
+        };
+
+        let plain = create(None, None).await.unwrap().0.task_id;
+        assert!(
+            create(Some(plain), None).await.is_err(),
+            "a task is not a line"
+        );
+        assert!(create(None, Some("epic")).await.is_err(), "unknown kind");
+
+        let line = create(None, Some("line")).await.unwrap().0.task_id;
+        assert!(
+            create(Some(line), Some("line")).await.is_err(),
+            "a line has no parent"
+        );
     }
 
     #[tokio::test]
@@ -2003,9 +2021,9 @@ mod tests {
                 title: "Parent".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: Some("line".into()),
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
@@ -2018,9 +2036,9 @@ mod tests {
                 title: "Child".into(),
                 initial_context: None,
                 goal: None,
-                parent: Some(parent.clone()),
+                line: Some(parent.clone()),
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap();
@@ -2032,7 +2050,6 @@ mod tests {
                 outcome: None,
                 outcome_tag: None,
                 session_id: None,
-                module_notes: None,
             }))
             .await
             .unwrap()
@@ -2049,9 +2066,9 @@ mod tests {
                 title: "Pack metadata".into(),
                 initial_context: None,
                 goal: Some("g".into()),
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
@@ -2077,98 +2094,277 @@ mod tests {
         assert!(meta["source_event_count"].is_number(), "{meta}");
     }
 
+    /// Put an old-format journal for the handler tests' project where
+    /// versions before 1.0 kept it: `<data_dir>/events/<hash>.jsonl`.
+    fn write_old_journal(lines: &[serde_json::Value]) {
+        let (hash, _, _) = project_paths().unwrap();
+        let events = tj_core::paths::legacy_dir().unwrap().join("events");
+        std::fs::create_dir_all(&events).unwrap();
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        std::fs::write(events.join(format!("{hash}.jsonl")), text.join("\n")).unwrap();
+    }
+
+    fn old_line(task: &str, ts: &str, kind: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"task_id": task, "timestamp": ts, "type": kind, "text": text})
+    }
+
     #[tokio::test]
-    async fn task_close_reports_completeness_gaps() {
+    async fn task_pack_of_an_old_id_returns_its_archive_history() {
         let _env = handler_env();
+        write_old_journal(&[
+            old_line(
+                "tj-old1",
+                "2026-01-01T10:00:00Z",
+                "open",
+                "Фабрика шаблонов",
+            ),
+            old_line(
+                "tj-old1",
+                "2026-01-02T10:00:00Z",
+                "decision",
+                "Use the Factory",
+            ),
+            old_line("tj-old2", "2026-01-03T10:00:00Z", "finding", "Other task"),
+        ]);
         let server = TaskJournalServer;
 
-        // Create a task WITH a goal so NoGoal won't fire.
+        let pack = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: "tj-old1".into(),
+                mode: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+
+        assert_eq!(pack.task_id, "tj-old1");
+        assert!(
+            pack.text.starts_with("# tj-old1 (archive, read-only)"),
+            "{}",
+            pack.text
+        );
+        let open_at = pack
+            .text
+            .find("- 2026-01-01T10:00:00Z open: Фабрика шаблонов");
+        let decision_at = pack
+            .text
+            .find("- 2026-01-02T10:00:00Z decision: Use the Factory");
+        assert!(open_at.is_some() && decision_at.is_some(), "{}", pack.text);
+        assert!(open_at < decision_at, "oldest first");
+        assert!(!pack.text.contains("Other task"));
+        assert_eq!(pack.metadata.source_event_count, Some(2));
+        assert_eq!(pack.metadata.truncated, Some(false));
+
+        let err = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: "tj-never-existed".into(),
+                mode: None,
+            }))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            err.message.contains("task not found: tj-never-existed"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn task_search_with_archive_searches_only_the_old_journal() {
+        let _env = handler_env();
+        write_old_journal(&[
+            old_line(
+                "tj-old1",
+                "2026-01-01T10:00:00Z",
+                "open",
+                "Фабрика\n  шаблонов",
+            ),
+            old_line(
+                "tj-old1",
+                "2026-01-02T10:00:00Z",
+                "decision",
+                "Use the Factory",
+            ),
+        ]);
+        let server = TaskJournalServer;
+        let search = |query: &str, archive: Option<bool>| {
+            server.task_search(Parameters(TaskSearchParams {
+                query: query.into(),
+                status: None,
+                project: None,
+                event_type: None,
+                archive,
+                about: None,
+            }))
+        };
+
+        let res = search("ФАБРИКА", Some(true)).await.unwrap().0;
+
+        assert_eq!(res.results, ["tj-old1"]);
+        let hit = serde_json::to_value(&res.tasks[0]).unwrap();
+        assert_eq!(hit["status"], "archive");
+        assert!(hit.get("source").is_none(), "{hit}");
+        assert_eq!(hit["kind"], "open");
+        assert_eq!(hit["text"], "Фабрика\n  шаблонов");
+        assert_eq!(hit["last_event_at"], "2026-01-01T10:00:00Z");
+
+        // Without `archive` the old journal is not searched, and an ordinary
+        // hit carries no archive-only fields.
+        let plain = search("ФАБРИКА", None).await.unwrap().0;
+        assert!(plain.results.is_empty());
+
+        assert!(search("", Some(true)).await.is_err());
+
+        // A hit's title is its task's, from the task's open line.
+        let decision = search("factory", Some(true)).await.unwrap().0;
+        let hit = serde_json::to_value(&decision.tasks[0]).unwrap();
+        assert_eq!(hit["kind"], "decision");
+        assert_eq!(hit["title"], "Фабрика шаблонов");
+
+        // The log of a worktree removed before 1.0 has a hash no checkout
+        // names now: with no hit in the project's own logs, every old log is read.
+        let events = tj_core::paths::legacy_dir().unwrap().join("events");
+        let gone = [old_line(
+            "tj-gone",
+            "2026-01-03T10:00:00Z",
+            "decision",
+            "Cache the renders",
+        )];
+        let gone: Vec<String> = gone.iter().map(|l| l.to_string()).collect();
+        std::fs::write(events.join("0123456789abcdef.jsonl"), gone.join("\n")).unwrap();
+        let removed = search("cache the renders", Some(true)).await.unwrap().0;
+        assert_eq!(removed.results, ["tj-gone"]);
+        // Such a hit may be another project's, and says so.
+        let hit = serde_json::to_value(&removed.tasks[0]).unwrap();
+        assert!(
+            hit["source"].as_str().unwrap().contains("another project"),
+            "{hit}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_worktree_journal_is_read_by_id_and_by_archive_search() {
+        let _env = handler_env();
+        let base = tempfile::TempDir::new().unwrap();
+        let main = base.path().join("repo");
+        let wt = base.path().join("wt");
+        std::fs::create_dir_all(&main).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["commit", "-q", "--allow-empty", "-m", "x"],
+            &["worktree", "add", "-q", wt.to_str().unwrap()],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&main)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        // Before 1.0 a worktree had a journal of its own, named by its own path.
+        // Hashed as 0.32 did: `dunce` drops the `\\?\` prefix on Windows.
+        let wt_hash = tj_core::project_hash::hash_of(&dunce::canonicalize(&wt).unwrap());
+        let events = tj_core::paths::legacy_dir().unwrap().join("events");
+        std::fs::create_dir_all(&events).unwrap();
+        let line = old_line("tj-oldlace", "2026-01-01T10:00:00Z", "open", "Shoe lace");
+        std::fs::write(events.join(format!("{wt_hash}.jsonl")), line.to_string()).unwrap();
+        let server = TaskJournalServer;
+
+        let found = server
+            .task_search(Parameters(TaskSearchParams {
+                query: "lace".into(),
+                status: None,
+                project: Some(main.to_string_lossy().into_owned()),
+                event_type: None,
+                archive: Some(true),
+                about: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(found.results, ["tj-oldlace"]);
+
+        // The handler's own project is another one: the id is found anyway.
+        let pack = server
+            .task_pack(Parameters(TaskPackParams {
+                task_id: "tj-oldlace".into(),
+                mode: None,
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert!(pack.text.contains("open: Shoe lace"), "{}", pack.text);
+    }
+
+    #[tokio::test]
+    async fn task_pack_modes_are_brief_by_default_full_and_the_old_compact() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
         let task = server
             .task_create(Parameters(TaskCreateParams {
-                title: "Gap me".into(),
+                title: "Pack modes".into(),
                 initial_context: None,
-                goal: Some("ship it".into()),
-                parent: None,
+                goal: None,
+                line: None,
+                kind: None,
                 session_id: None,
-                modules: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let pack = |mode: Option<&str>| {
+            server.task_pack(Parameters(TaskPackParams {
+                task_id: task.clone(),
+                mode: mode.map(str::to_string),
+            }))
+        };
+
+        assert_eq!(pack(None).await.unwrap().0.mode, "brief");
+        assert_eq!(pack(Some("brief")).await.unwrap().0.mode, "brief");
+        assert_eq!(pack(Some("compact")).await.unwrap().0.mode, "brief");
+        assert_eq!(pack(Some("full")).await.unwrap().0.mode, "full");
+        assert!(pack(Some("bogus")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn task_close_reply_carries_no_completeness_report() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Close bare".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: None,
+                session_id: None,
             }))
             .await
             .unwrap()
             .0
             .task_id;
 
-        // Close WITHOUT an outcome → ClosedNoOutcome gap.
+        // No goal, no outcome: the old reply listed completeness gaps here.
         let res = server
             .task_close(Parameters(TaskCloseParams {
-                task_id: task.clone(),
+                task_id: task,
                 reason: "done".into(),
                 outcome: None,
                 outcome_tag: None,
                 session_id: None,
-                module_notes: None,
             }))
             .await
             .unwrap()
             .0;
 
         assert!(res.closed);
-        assert!(
-            res.completeness_gaps
-                .iter()
-                .any(|g| g.contains("closed without a recorded outcome")),
-            "gaps: {:?}",
-            res.completeness_gaps
-        );
-    }
-
-    #[tokio::test]
-    async fn task_check_returns_score_and_gaps() {
-        let _env = handler_env();
-        let server = TaskJournalServer;
-
-        let task = server
-            .task_create(Parameters(TaskCreateParams {
-                title: "Check me".into(),
-                initial_context: None,
-                goal: Some("ship it".into()),
-                parent: None,
-                session_id: None,
-                modules: None,
-            }))
-            .await
-            .unwrap()
-            .0
-            .task_id;
-
-        // A decision with no evidence → DecisionNoEvidence (warn, −3) → 97.
-        server
-            .event_add(Parameters(EventAddParams {
-                task_id: task.clone(),
-                event_type: "decision".into(),
-                text: "Adopt X".into(),
-                corrects: None,
-                supersedes: None,
-                alternatives: None,
-                session_id: None,
-            }))
-            .await
-            .unwrap();
-
-        let res = server
-            .task_check(Parameters(TaskCheckParams {
-                task_id: task.clone(),
-            }))
-            .await
-            .unwrap()
-            .0;
-
-        assert_eq!(res.score, 97);
-        assert!(
-            res.gaps
-                .iter()
-                .any(|g| g.severity == "warn" && g.detail.contains("decisions unverified")),
-            "gaps: {:?}",
-            res.gaps
+        assert_eq!(
+            keys_of(&serde_json::to_value(&res).unwrap()),
+            vec!["closed".to_string(), "task_id".to_string()]
         );
     }
 
@@ -2178,14 +2374,25 @@ mod tests {
                 title: title.into(),
                 initial_context: None,
                 goal: Some(format!("goal of {title}")),
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await
             .unwrap()
             .0
             .task_id
+    }
+
+    /// The journal line of one event, as written to the JSONL.
+    fn journal_event(event_id: &str) -> serde_json::Value {
+        let (_, events_path, _) = project_paths().unwrap();
+        std::fs::read_to_string(events_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["event_id"] == event_id)
+            .expect("event in the journal")
     }
 
     async fn search(
@@ -2201,10 +2408,215 @@ mod tests {
                 status: status.map(Into::into),
                 project: project.map(Into::into),
                 event_type: event_type.map(Into::into),
-                module: None,
+                archive: None,
+                about: None,
             }))
             .await
             .map(|j| j.0)
+    }
+
+    #[tokio::test]
+    async fn task_search_about_lists_the_decisions_that_name_it() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "About task").await;
+        let decide = |text: &str, prs: Vec<String>| EventAddParams {
+            task_id: task.clone(),
+            event_type: "decision".into(),
+            text: text.into(),
+            why: Some("it fits".into()),
+            decided_by: Some(tj_core::passport::DecidedBy::Agent),
+            prs: Some(prs),
+            ..Default::default()
+        };
+        for (text, prs) in [
+            ("Send the brief once", vec!["71".into()]),
+            ("Keep the brief short", vec!["#71".into()]),
+            ("Unrelated", vec![]),
+        ] {
+            server
+                .event_add(Parameters(decide(text, prs)))
+                .await
+                .unwrap();
+        }
+
+        let res = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("#71".into()),
+                archive: Some(false),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let decisions = res
+            .tasks
+            .iter()
+            .filter(|t| t.kind.as_deref() == Some("decision"));
+        assert_eq!(decisions.count(), 2, "one hit per decision");
+        assert_eq!(res.results, std::slice::from_ref(&task), "each task once");
+        // Two writes in one millisecond have no set order: find the hit.
+        let hit = res
+            .tasks
+            .iter()
+            .find(|t| {
+                t.text
+                    .as_deref()
+                    .is_some_and(|x| x.contains("Send the brief once"))
+            })
+            .unwrap();
+        assert_eq!(hit.title, "About task");
+        assert_eq!(hit.kind.as_deref(), Some("decision"));
+        let text = hit.text.as_deref().unwrap();
+        assert!(
+            text.contains("Send the brief once\nWhy: it fits\n"),
+            "{text}"
+        );
+
+        let both = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("#71".into()),
+                archive: Some(true),
+                ..Default::default()
+            }))
+            .await;
+        assert!(both.is_err(), "`about` reads the new journal only");
+    }
+
+    #[tokio::test]
+    async fn task_search_about_lists_tasks_too() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let task = create_task(&server, "Review PR").await;
+        server
+            .event_add(Parameters(EventAddParams {
+                task_id: task.clone(),
+                event_type: "finding".into(),
+                text: "PR #72 needs a test".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let res = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("72".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let hits: Vec<_> = res
+            .tasks
+            .iter()
+            .filter(|t| t.kind.as_deref() == Some("task"))
+            .collect();
+        assert_eq!(hits.len(), 1, "{:?}", res.tasks);
+        assert_eq!(hits[0].task_id, task);
+        assert_eq!(hits[0].title, "Review PR");
+        assert_eq!(hits[0].status, "open");
+        assert_eq!(res.results, [task]);
+    }
+
+    #[tokio::test]
+    async fn task_search_about_names_the_line_of_a_task() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let line = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Release line".into(),
+                initial_context: None,
+                goal: None,
+                line: None,
+                kind: Some("line".into()),
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        let task = server
+            .task_create(Parameters(TaskCreateParams {
+                title: "Release notes".into(),
+                initial_context: None,
+                goal: None,
+                line: Some(line.clone()),
+                kind: None,
+                session_id: None,
+            }))
+            .await
+            .unwrap()
+            .0
+            .task_id;
+        server
+            .event_add(Parameters(EventAddParams {
+                task_id: task.clone(),
+                event_type: "finding".into(),
+                text: "PR #7301 needs release notes".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+
+        let res = server
+            .task_search(Parameters(TaskSearchParams {
+                about: Some("7301".into()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        let hit = res
+            .tasks
+            .iter()
+            .find(|t| t.kind.as_deref() == Some("task") && t.task_id == task)
+            .expect("the task hit");
+        assert_eq!(hit.line.as_deref(), Some(line.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_full_path_is_kept_and_asked_from_the_root() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+        let root = dunce::canonicalize(project_dir().unwrap()).unwrap();
+        let task = create_task(&server, "Paths from the root").await;
+
+        let res = server
+            .event_add(Parameters(EventAddParams {
+                task_id: task,
+                event_type: "decision".into(),
+                text: "Vendor code stays untouched".into(),
+                why: Some("updates replace it".into()),
+                decided_by: Some(tj_core::passport::DecidedBy::User),
+                files: Some(vec![format!("{}/", root.join("vendor0").display())]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(
+            journal_event(&res.event_id)["refs"]["files"],
+            serde_json::json!(["vendor0/"])
+        );
+
+        let about = |what: std::path::PathBuf| {
+            let server = TaskJournalServer;
+            async move {
+                server
+                    .task_search(Parameters(TaskSearchParams {
+                        about: Some(what.display().to_string()),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .0
+                    .results
+            }
+        };
+        assert_eq!(about(root.join("vendor0").join("a.rs")).await.len(), 1);
+        assert!(about(root.join("x").join("vendor0").join("a.rs"))
+            .await
+            .is_empty());
     }
 
     #[test]
@@ -2228,7 +2640,6 @@ mod tests {
                 outcome: None,
                 outcome_tag: None,
                 session_id: None,
-                module_notes: None,
             }))
             .await
             .unwrap();
@@ -2279,7 +2690,6 @@ mod tests {
                 outcome: None,
                 outcome_tag: None,
                 session_id: None,
-                module_notes: None,
             }))
             .await
             .unwrap();
@@ -2370,7 +2780,6 @@ mod tests {
                 outcome: None,
                 outcome_tag: None,
                 session_id: None,
-                module_notes: None,
             }))
             .await
             .unwrap();
@@ -2401,7 +2810,6 @@ mod tests {
             outcome: Some(outcome.into()),
             outcome_tag: Some("done".into()),
             session_id: None,
-            module_notes: None,
         };
 
         // Make the close append fail: the journal is read-only.
@@ -2428,13 +2836,16 @@ mod tests {
             .await
             .unwrap();
         let conn = conn_arc.lock().unwrap();
+        // The outcome reaches the row when the close event is ingested.
+        let (project_hash, events_path, _) = project_paths().unwrap();
+        tj_core::db::ingest_new_events(&conn, &events_path, &project_hash).unwrap();
         let meta = tj_core::db::task_metadata(&conn, &task).unwrap().unwrap();
         assert_eq!(meta.outcome.as_deref(), Some("shipped"));
         assert_eq!(meta.outcome_tag.as_deref(), Some("done"));
     }
 
     #[tokio::test]
-    async fn event_add_and_artifact_add_reject_an_unknown_task() {
+    async fn event_add_rejects_an_unknown_task() {
         let _env = handler_env();
         let server = TaskJournalServer;
 
@@ -2451,29 +2862,11 @@ mod tests {
                 supersedes: None,
                 alternatives: None,
                 session_id: None,
+                ..Default::default()
             }))
             .await;
         let err = match res {
             Ok(_) => panic!("event_add on an unknown task must fail"),
-            Err(e) => e,
-        };
-        assert!(
-            err.message.contains("task not found: tj-typo000000"),
-            "{}",
-            err.message
-        );
-
-        let res = server
-            .artifact_add(Parameters(ArtifactAddParams {
-                task_id: "tj-typo000000".into(),
-                kind: "doc".into(),
-                url: "https://example.com/spec".into(),
-                label: "Spec".into(),
-                session_id: None,
-            }))
-            .await;
-        let err = match res {
-            Ok(_) => panic!("artifact_add on an unknown task must fail"),
             Err(e) => e,
         };
         assert!(
@@ -2498,9 +2891,9 @@ mod tests {
                 title: "Session task".into(),
                 initial_context: None,
                 goal: None,
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: Some("s-create".into()),
-                modules: None,
             }))
             .await
             .unwrap()
@@ -2514,18 +2907,10 @@ mod tests {
             supersedes: None,
             alternatives: None,
             session_id: session_id.map(Into::into),
+            ..Default::default()
         };
         let explicit = server.event_add(Parameters(event(Some("s-event")))).await;
         let from_env = server.event_add(Parameters(event(None))).await;
-        let artifact = server
-            .artifact_add(Parameters(ArtifactAddParams {
-                task_id: task.clone(),
-                kind: "doc".into(),
-                url: "https://example.com/doc".into(),
-                label: "Doc".into(),
-                session_id: Some("s-artifact".into()),
-            }))
-            .await;
         let closed = server
             .task_close(Parameters(TaskCloseParams {
                 task_id: task.clone(),
@@ -2533,18 +2918,13 @@ mod tests {
                 outcome: None,
                 outcome_tag: None,
                 session_id: Some("s-close".into()),
-                module_notes: None,
             }))
             .await;
         match prev {
             Some(v) => std::env::set_var("CLAUDE_CODE_SESSION_ID", v),
             None => std::env::remove_var("CLAUDE_CODE_SESSION_ID"),
         }
-        let (explicit, from_env, artifact) = (
-            explicit.unwrap().0.event_id,
-            from_env.unwrap().0.event_id,
-            artifact.unwrap().0.event_id,
-        );
+        let (explicit, from_env) = (explicit.unwrap().0.event_id, from_env.unwrap().0.event_id);
         closed.unwrap();
 
         let (_, events_path, _) = project_paths().unwrap();
@@ -2561,7 +2941,6 @@ mod tests {
         assert_eq!(by_type("open").as_deref(), Some("s-create"));
         assert_eq!(by_id(&explicit).as_deref(), Some("s-event"));
         assert_eq!(by_id(&from_env).as_deref(), Some("from-env"));
-        assert_eq!(by_id(&artifact).as_deref(), Some("s-artifact"));
         assert_eq!(by_type("close").as_deref(), Some("s-close"));
     }
 
@@ -2574,319 +2953,157 @@ mod tests {
         assert_eq!(p.session_id, None);
     }
 
-    fn create_params(title: &str, modules: Option<&[&str]>) -> TaskCreateParams {
-        TaskCreateParams {
-            title: title.into(),
-            initial_context: None,
-            goal: None,
-            parent: None,
-            session_id: None,
-            modules: modules.map(|m| m.iter().map(|s| s.to_string()).collect()),
-        }
-    }
-
-    fn close_params(task_id: &str, notes: Option<Vec<(&str, &str)>>) -> TaskCloseParams {
-        TaskCloseParams {
-            task_id: task_id.into(),
-            reason: "done".into(),
-            outcome: Some("shipped".into()),
-            outcome_tag: None,
-            session_id: None,
-            module_notes: notes.map(|n| {
-                n.into_iter()
-                    .map(|(module, text)| ModuleNote {
-                        module: module.into(),
-                        text: text.into(),
-                    })
-                    .collect()
-            }),
-        }
-    }
-
-    fn save_params(id: &str, name: Option<&str>, terms: &[&str]) -> ModuleSaveParams {
-        ModuleSaveParams {
-            module_id: id.into(),
-            name: name.map(str::to_string),
-            description: None,
-            hints: Some(tj_core::modules::Hints {
-                paths: vec![],
-                terms: terms.iter().map(|t| t.to_string()).collect(),
-            }),
-            state: None,
-            status: None,
-            merged_into: None,
-        }
-    }
-
-    fn journal_lines() -> usize {
-        let (_, events_path, _) = project_paths().unwrap();
-        std::fs::read_to_string(events_path)
-            .map(|s| s.lines().count())
-            .unwrap_or(0)
-    }
-
-    #[test]
-    fn chronicle_params_are_optional() {
-        let p: TaskCreateParams =
-            serde_json::from_value(serde_json::json!({"title": "t"})).unwrap();
-        assert!(p.modules.is_none());
-        let c: TaskCloseParams =
-            serde_json::from_value(serde_json::json!({"task_id": "tj-a", "reason": "r"})).unwrap();
-        assert!(c.module_notes.is_none());
-        let s: TaskSearchParams = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(s.module.is_none());
-
-        let l: ModuleLinkParams = serde_json::from_value(
-            serde_json::json!({"links": [{"task_id": "tj-a", "add": ["stars"]}]}),
-        )
-        .unwrap();
-        assert_eq!(l.links[0].add, vec!["stars".to_string()]);
-        assert!(l.links[0].remove.is_empty());
-    }
-
     /// Newer models follow plain instructions; shouting (capitals,
     /// "NON-NEGOTIABLE") and length only crowd the context.
     #[test]
-    fn instructions_are_short_plain_and_teach_the_modules() {
-        for needle in ["modules=", "module_page", "module_notes"] {
-            assert!(MCP_INSTRUCTIONS.contains(needle), "{needle}");
+    fn instructions_are_short_and_plain() {
+        for text in [INSTRUCTIONS_WITH_MOD, INSTRUCTIONS_MANUAL] {
+            assert!(text.lines().count() <= 7, "{text}");
+            assert!(!text.contains("NON-NEGOTIABLE"));
+            let shouted = text
+                .split(|c: char| !c.is_alphabetic())
+                .filter(|w| w.chars().count() > 3 && w.chars().all(|c| c.is_uppercase()))
+                .collect::<Vec<_>>();
+            assert!(shouted.is_empty(), "{shouted:?}");
+        }
+    }
+
+    #[test]
+    fn the_mod_floor_is_2_1_346_and_junk_counts_as_too_old() {
+        assert!(claude_code_has_mod("2.1.346"));
+        assert!(!claude_code_has_mod("2.1.345"));
+        assert!(claude_code_has_mod("2.2.0"));
+        assert!(claude_code_has_mod("3.0.0"));
+        assert!(claude_code_has_mod("2.1.346-beta"));
+        assert!(claude_code_has_mod("2.1.346+build.7"));
+        assert!(!claude_code_has_mod("2.1.345-beta"));
+        assert!(!claude_code_has_mod("garbage"));
+        assert!(!claude_code_has_mod(""));
+        assert!(!claude_code_has_mod("2.1"));
+        assert!(!claude_code_has_mod("2.1.346.1"));
+        assert!(!claude_code_has_mod("2.1.x"));
+    }
+
+    /// A client that only introduces itself, as `initialize` carries it.
+    struct NamedClient {
+        name: &'static str,
+        version: &'static str,
+    }
+
+    impl rmcp::ClientHandler for NamedClient {
+        fn get_info(&self) -> rmcp::model::ClientConfig {
+            rmcp::model::ClientConfig::new(
+                rmcp::model::ClientCapabilities::default(),
+                Implementation::new(self.name, self.version),
+            )
+        }
+    }
+
+    /// The instructions the server answers a real `initialize` with, over an
+    /// in-memory pipe, for a client that names itself `name` / `version`.
+    async fn instructions_sent_to(name: &'static str, version: &'static str) -> String {
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(running) = TaskJournalServer.serve(server_io).await {
+                let _ = running.waiting().await;
+            }
+        });
+
+        let client = NamedClient { name, version }
+            .serve(client_io)
+            .await
+            .unwrap();
+        let text = client
+            .peer_info()
+            .and_then(|info| info.instructions.clone())
+            .expect("the server sends instructions");
+        let _ = client.cancel().await;
+
+        text
+    }
+
+    /// The tests that set or clear `TASK_JOURNAL_MOD`, one at a time: the
+    /// variable is process-wide.
+    fn mod_env(value: Option<&str>) -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match value {
+            Some(v) => std::env::set_var(MOD_ENV, v),
+            None => std::env::remove_var(MOD_ENV),
         }
 
-        assert!(MCP_INSTRUCTIONS.lines().count() <= 7, "{MCP_INSTRUCTIONS}");
-        assert!(!MCP_INSTRUCTIONS.contains("NON-NEGOTIABLE"));
-        let shouted = MCP_INSTRUCTIONS
-            .split(|c: char| !c.is_alphabetic())
-            .filter(|w| w.chars().count() > 3 && w.chars().all(|c| c.is_uppercase()))
-            .collect::<Vec<_>>();
-        assert!(shouted.is_empty(), "{shouted:?}");
+        guard
     }
 
     #[tokio::test]
-    async fn a_task_lives_in_its_module_from_create_to_close() {
-        let _env = handler_env();
-        let server = TaskJournalServer;
+    async fn claude_code_with_the_plugin_gets_read_only_instructions() {
+        // Claude Code 2.1.346 names itself exactly this in `initialize`:
+        // clientInfo {"name":"claude-code","title":"Claude Code","version":"2.1.346"},
+        // protocolVersion "2025-11-25" (checked live on 2026-12-12).
+        let _env = mod_env(Some("1"));
+        let text = instructions_sent_to("claude-code", "2.1.346").await;
 
-        let saved = server
-            .module_save(Parameters(save_params("mcp-flow", Some("Flow"), &[])))
-            .await
-            .unwrap()
-            .0;
-        assert!(saved.created);
+        assert_eq!(text, INSTRUCTIONS_WITH_MOD);
+        assert!(!text.contains("Record as it happens"));
+        assert!(text.contains("do not write to it while you work"));
+    }
 
-        let created = server
-            .task_create(Parameters(create_params("Flow work", Some(&["mcp-flow"]))))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(created.modules[0].module_id, "mcp-flow");
+    #[tokio::test]
+    async fn claude_code_without_the_plugin_gets_manual_instructions() {
+        // A server added by hand (`claude mcp add`) has no mod beside it.
+        let _env = mod_env(None);
+        let text = instructions_sent_to("claude-code", "2.1.346").await;
 
-        let closed = server
-            .task_close(Parameters(close_params(
-                &created.task_id,
-                Some(vec![("mcp-flow", "Flow now retries")]),
-            )))
-            .await
-            .unwrap()
-            .0;
+        assert_eq!(text, INSTRUCTIONS_MANUAL);
+    }
+
+    #[test]
+    fn only_the_plugin_on_a_new_claude_code_gets_the_read_only_text() {
+        let claude = |version| Implementation::new("claude-code", version);
+
         assert_eq!(
-            closed.module_reminder.as_deref(),
-            Some(
-                "Check the state of mcp-flow: if this task changed how it works, rewrite it with \
-                 module_save(state=...)."
-            ),
+            instructions_for(&claude("2.1.346"), true),
+            INSTRUCTIONS_WITH_MOD
         );
-
-        let page = server
-            .module_page(Parameters(ModulePageParams {
-                module_id: "mcp-flow".into(),
-            }))
-            .await
-            .unwrap()
-            .0;
-        assert!(page.text.contains("Flow now retries"), "{}", page.text);
-        assert!(page.text.contains(&created.task_id), "{}", page.text);
-
-        let hits = server
-            .task_search(Parameters(TaskSearchParams {
-                query: String::new(),
-                status: None,
-                project: None,
-                event_type: None,
-                module: Some("mcp-flow".into()),
-            }))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(hits.results, vec![created.task_id.clone()]);
-
-        let map = server.module_list().await.unwrap().0;
-        assert!(map.modules.iter().any(|m| m.module_id == "mcp-flow"));
-    }
-
-    #[tokio::test]
-    async fn unknown_modules_and_new_modules_without_a_name_write_nothing() {
-        let _env = handler_env();
-        let server = TaskJournalServer;
-        let before = journal_lines();
-
-        let err = server
-            .task_create(Parameters(create_params("Orphan", Some(&["mcp-nope"]))))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.message.contains("module_save"), "{}", err.message);
-
-        let err = server
-            .module_save(Parameters(save_params("mcp-unnamed", None, &[])))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.message.contains("name"), "{}", err.message);
-
-        let err = server
-            .module_save(Parameters(save_params("Bad Slug", Some("x"), &[])))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.message.contains("auth-refresh"), "{}", err.message);
-
-        assert_eq!(journal_lines(), before);
-    }
-
-    #[tokio::test]
-    async fn a_new_task_gets_module_suggestions_and_links_later() {
-        let _env = handler_env();
-        let server = TaskJournalServer;
-        server
-            .module_save(Parameters(save_params(
-                "mcp-billing",
-                Some("Billing"),
-                &["invoice ledger"],
-            )))
-            .await
-            .unwrap();
-
-        let created = server
-            .task_create(Parameters(create_params(
-                "Fix the invoice ledger rounding",
-                None,
-            )))
-            .await
-            .unwrap()
-            .0;
-        assert!(
-            created
-                .suggested_modules
-                .iter()
-                .any(|s| s.module_id == "mcp-billing"),
-            "{:?}",
-            created.suggested_modules
+        assert_eq!(
+            instructions_for(&claude("2.1.346"), false),
+            INSTRUCTIONS_MANUAL
         );
-        // The archive's gaps are on request (module_list), not in every reply.
-        let reply = serde_json::to_value(&created).unwrap();
-        assert!(reply.get("chronicle").is_none(), "{reply}");
-
-        let candidates = server
-            .module_backfill_candidates(Parameters(BackfillParams {
-                limit: Some(100),
-                offset: None,
-            }))
-            .await
-            .unwrap()
-            .0;
-        assert!(candidates
-            .candidates
-            .iter()
-            .any(|c| c.task_id == created.task_id));
-
-        let linked = server
-            .module_link(Parameters(ModuleLinkParams {
-                links: vec![ModuleLink {
-                    task_id: created.task_id.clone(),
-                    add: vec!["mcp-billing".into()],
-                    remove: vec![],
-                }],
-            }))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(linked.linked, 1);
-
-        let closed = server
-            .task_close(Parameters(close_params(&created.task_id, None)))
-            .await
-            .unwrap()
-            .0;
-        assert!(
-            closed
-                .module_reminder
-                .as_deref()
-                .unwrap_or("")
-                .contains("mcp-billing"),
-            "{:?}",
-            closed.module_reminder
+        assert_eq!(
+            instructions_for(&claude("2.1.300"), true),
+            INSTRUCTIONS_MANUAL
+        );
+        assert_eq!(
+            instructions_for(&Implementation::new("codex", "2.1.346"), true),
+            INSTRUCTIONS_MANUAL
         );
     }
 
     #[tokio::test]
-    async fn linking_redirects_a_merged_module_and_refuses_an_unknown_task() {
-        let _env = handler_env();
-        let server = TaskJournalServer;
-        server
-            .module_save(Parameters(save_params("mcp-new", Some("New"), &[])))
-            .await
-            .unwrap();
-        server
-            .module_save(Parameters(save_params("mcp-old", Some("Old"), &[])))
-            .await
-            .unwrap();
-        let mut merge = save_params("mcp-old", None, &[]);
-        merge.hints = None;
-        merge.status = Some("merged".into());
-        merge.merged_into = Some("mcp-new".into());
-        server.module_save(Parameters(merge)).await.unwrap();
+    async fn other_clients_get_manual_instructions() {
+        let text = instructions_sent_to("codex", "0.1.0").await;
 
-        let task = server
-            .task_create(Parameters(create_params("Old area work", None)))
-            .await
-            .unwrap()
-            .0
-            .task_id;
-        let linked = server
-            .module_link(Parameters(ModuleLinkParams {
-                links: vec![ModuleLink {
-                    task_id: task.clone(),
-                    add: vec!["mcp-old".into()],
-                    remove: vec![],
-                }],
-            }))
-            .await
-            .unwrap()
-            .0;
-        assert!(
-            linked.warnings[0].contains("merged into mcp-new"),
-            "{:?}",
-            linked.warnings
-        );
+        assert_eq!(text, INSTRUCTIONS_MANUAL);
+        assert!(text.contains("event_add"));
+        assert!(text.contains("task_create"));
+        assert!(text.contains("decided_by"));
+        assert!(text.contains("line="));
+    }
 
-        let err = server
-            .module_link(Parameters(ModuleLinkParams {
-                links: vec![ModuleLink {
-                    task_id: "tj-missing".into(),
-                    add: vec!["mcp-new".into()],
-                    remove: vec![],
-                }],
-            }))
-            .await
-            .err()
-            .unwrap();
-        assert!(err.message.contains("tj-missing"), "{}", err.message);
+    #[tokio::test]
+    async fn old_claude_code_gets_manual_instructions() {
+        // An older Claude Code loads this server but not the mod, so nothing
+        // would record the journal unless the agent does.
+        let text = instructions_sent_to("claude-code", "2.1.300").await;
 
-        let mut into_self = save_params("mcp-new", None, &[]);
-        into_self.hints = None;
-        into_self.status = Some("merged".into());
-        into_self.merged_into = Some("mcp-new".into());
-        assert!(server.module_save(Parameters(into_self)).await.is_err());
+        assert_eq!(text, INSTRUCTIONS_MANUAL);
+    }
+
+    #[test]
+    fn get_info_without_a_client_carries_the_manual_instructions() {
+        let info = TaskJournalServer.get_info();
+
+        assert_eq!(info.instructions.as_deref(), Some(INSTRUCTIONS_MANUAL));
     }
 
     #[tokio::test]
@@ -2909,23 +3126,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_create_goal_and_loom_ref_survive_a_state_rebuild() {
+    async fn task_create_goal_survives_a_state_rebuild() {
         let _env = handler_env();
         let server = TaskJournalServer;
 
-        let loom_id = format!("t-rebuild-{}", ulid::Ulid::new());
-        std::env::set_var("LOOM_TASK_ID", &loom_id);
         let created = server
             .task_create(Parameters(TaskCreateParams {
-                title: "Loom task".into(),
+                title: "Goal task".into(),
                 initial_context: None,
                 goal: Some("Wire the board".into()),
-                parent: None,
+                line: None,
+                kind: None,
                 session_id: None,
-                modules: None,
             }))
             .await;
-        std::env::remove_var("LOOM_TASK_ID");
         let task = created.unwrap().0.task_id;
 
         // A fresh SQLite rebuilt from the journal alone.
@@ -2936,8 +3150,46 @@ mod tests {
 
         let meta = tj_core::db::task_metadata(&conn, &task).unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("Wire the board"));
-        let by_loom = tj_core::db::task_id_by_external(&conn, &format!("loom:{loom_id}")).unwrap();
-        assert_eq!(by_loom.as_deref(), Some(task.as_str()));
+    }
+
+    #[tokio::test]
+    async fn task_create_ignores_loom_task_id() {
+        let _env = handler_env();
+        let server = TaskJournalServer;
+
+        let loom_id = format!("t-ignored-{}", ulid::Ulid::new());
+        std::env::set_var("LOOM_TASK_ID", &loom_id);
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let created = server
+                .task_create(Parameters(TaskCreateParams {
+                    title: "Env task".into(),
+                    initial_context: None,
+                    goal: None,
+                    line: None,
+                    kind: None,
+                    session_id: None,
+                }))
+                .await;
+            ids.push(created.unwrap().0.task_id);
+        }
+        std::env::remove_var("LOOM_TASK_ID");
+
+        assert_ne!(ids[0], ids[1], "the second call must open a new task");
+
+        let (_, events_path, _) = project_paths().unwrap();
+        let journal = std::fs::read_to_string(&events_path).unwrap();
+        for id in &ids {
+            let open = journal
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .find(|v| v["task_id"] == id.as_str() && v["type"] == "open")
+                .expect("open event for the new task");
+            assert!(
+                open["meta"].get("external").is_none(),
+                "open event carries an external ref: {open}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2955,6 +3207,7 @@ mod tests {
                 supersedes: None,
                 alternatives: None,
                 session_id: None,
+                ..Default::default()
             }))
             .await;
         let err = match res {

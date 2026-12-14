@@ -5,7 +5,7 @@
 /// On-disk + on-wire schema version for events and packs. Bump when a
 /// breaking change is made to the JSONL event shape or the pack JSON
 /// envelope. Single source of truth across the workspace — never inline.
-pub const SCHEMA_VERSION: &str = "1.0";
+pub const SCHEMA_VERSION: &str = "2.0";
 
 /// Build a fresh task identifier of the form `tj-<10 lowercase base32>`.
 ///
@@ -57,34 +57,27 @@ mod task_id_tests {
     }
 }
 
-pub mod archive;
 pub mod artifacts;
-pub mod chronicle;
-pub mod classifier;
-pub mod completeness;
-pub mod consolidate;
+pub mod candidates;
+pub mod capture;
+pub mod capture_log;
 pub mod db;
-pub mod dream;
-pub mod embed;
+pub mod decisions;
 pub mod event;
-pub mod finalize;
-pub mod frontmatter;
 pub mod fts;
 pub mod harvest;
-pub mod llm;
-pub mod memory;
-pub mod modules;
-pub mod noise;
+pub mod legacy;
+pub mod lines;
 pub mod pack;
+pub mod passport;
 pub mod paths;
 pub mod project_hash;
-pub mod recall;
-pub mod reminder;
-pub mod session;
+pub mod redact;
+pub mod scope;
 pub mod session_id;
 pub mod session_state;
 pub mod storage;
-pub mod title;
+pub mod transcript;
 
 #[cfg(test)]
 mod schema_version_tests {

@@ -9,7 +9,7 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: ["minor", "patch"]
-    # Только minor/patch автоматически. Major bumps часто breaking — делаем руками.
+    # Minor and patch updates only. Major bumps are often breaking: done by hand.
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]

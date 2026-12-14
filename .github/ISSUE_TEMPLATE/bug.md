@@ -33,4 +33,4 @@ labels: bug
 
 ## Anything else
 
-<!-- Logs, related issues, screenshots if it's a TUI bug. -->
+<!-- Logs, related issues, screenshots. -->

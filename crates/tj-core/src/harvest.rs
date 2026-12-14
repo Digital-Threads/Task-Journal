@@ -126,9 +126,46 @@ pub fn harvest(dir: &Path) -> Artifacts {
     })
 }
 
+/// How long after a captured segment's end its close is still stamped with
+/// the checkout's commit, branch and PR. A live capture writes within
+/// minutes (its fork has five); a session's tail is captured later, when the
+/// checkout may have moved on, and is stamped with nothing rather than that.
+pub const FRESH_MINUTES: i64 = 15;
+
+/// Whether a segment that ended at `to` (RFC 3339) is fresh at `now`: see
+/// [`FRESH_MINUTES`]. A `to` that is no time is not.
+pub fn is_fresh(to: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(to)
+        .is_ok_and(|end| now.signed_duration_since(end) <= chrono::Duration::minutes(FRESH_MINUTES))
+}
+
+/// Put harvested `arts` on a close `event`: the whole set in `meta.artifacts`,
+/// and the commits and PRs in `refs`, where the brief reads them. Does nothing
+/// for an empty set.
+pub fn stamp(event: &mut crate::event::Event, arts: &Artifacts) {
+    if arts.is_empty() {
+        return;
+    }
+    let Ok(value) = serde_json::to_value(arts) else {
+        return;
+    };
+
+    if !event.meta.is_object() {
+        event.meta = serde_json::json!({});
+    }
+    if let Some(meta) = event.meta.as_object_mut() {
+        meta.insert("artifacts".into(), value);
+    }
+    event
+        .refs
+        .commits
+        .extend(arts.commit_hashes.iter().cloned());
+    event.refs.prs.extend(arts.pr_urls.iter().cloned());
+}
+
 /// Run `git -C <dir> <args>` and return trimmed stdout, or `None` on any
 /// failure (missing git, not a repo, non-zero exit).
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -213,6 +250,51 @@ fn gh_repo_url(dir: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_segment_is_fresh_for_fifteen_minutes_after_its_end() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        assert!(is_fresh("2026-12-14T12:00:00Z", now));
+        assert!(is_fresh("2026-12-14T11:45:00.000Z", now));
+        assert!(!is_fresh("2026-12-14T11:44:59Z", now));
+        assert!(!is_fresh("2026-12-13T12:00:00Z", now));
+        assert!(!is_fresh("not a time", now));
+    }
+
+    #[test]
+    fn stamp_puts_commits_and_prs_in_refs_and_keeps_meta_artifacts() {
+        let arts = build(Raw {
+            branch: Some("feat/x".into()),
+            commit_short: Some("75f65e2".into()),
+            commit_full: None,
+            pr_url: Some("https://github.com/o/r/pull/51".into()),
+            repo_url: None,
+        });
+        let mut e = crate::event::Event::new(
+            "tj-t",
+            crate::event::EventType::Close,
+            crate::event::Author::User,
+            crate::event::Source::Cli,
+            "done".into(),
+        );
+        e.meta = serde_json::json!({"reason": "done"});
+
+        stamp(&mut e, &arts);
+
+        assert_eq!(e.refs.commits, vec!["75f65e2"]);
+        assert_eq!(e.refs.prs, vec!["https://github.com/o/r/pull/51"]);
+        assert_eq!(e.meta["reason"], "done");
+        assert_eq!(e.meta["artifacts"]["branch_names"][0], "feat/x");
+
+        let mut untouched = e.clone();
+        untouched.meta = serde_json::Value::Null;
+        untouched.refs = Default::default();
+        stamp(&mut untouched, &Artifacts::default());
+        assert!(untouched.meta.is_null() && untouched.refs == Default::default());
+    }
 
     #[test]
     fn build_keeps_real_refs_and_emits_links() {

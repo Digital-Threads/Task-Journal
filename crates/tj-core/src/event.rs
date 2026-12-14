@@ -5,46 +5,41 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum EventType {
     Open,
-    Hypothesis,
     Finding,
     Evidence,
     Decision,
     Rejection,
     Constraint,
     Correction,
+    /// Where the work stopped and the next step (`meta.next`).
+    Checkpoint,
     Reopen,
     Supersede,
     Close,
     Redirect,
     Rename,
-    /// Changes task metadata after creation: `meta.goal` replaces the goal,
-    /// `meta.external_add` (array of strings) adds external references.
+    /// Changes task metadata after creation: `meta.goal` replaces the goal.
     /// Not reasoning — kept out of packs, search and recall. Written by the
-    /// `goal` / `external` commands, never accepted as a user event type.
+    /// `goal` command, never accepted as a user event type.
     Amend,
-    /// A module of the project chronicle (`task_id` = `mod:<id>`): a partial
-    /// update of the module's fields in `meta`. Not a task's reasoning — kept
-    /// out of tasks, packs, search and recall. Written by `module_save`.
-    Module,
 }
 
 impl EventType {
     pub const ALL: &'static [Self] = &[
         Self::Open,
-        Self::Hypothesis,
         Self::Finding,
         Self::Evidence,
         Self::Decision,
         Self::Rejection,
         Self::Constraint,
         Self::Correction,
+        Self::Checkpoint,
         Self::Reopen,
         Self::Supersede,
         Self::Close,
         Self::Redirect,
         Self::Rename,
         Self::Amend,
-        Self::Module,
     ];
 }
 
@@ -53,25 +48,15 @@ impl EventType {
 pub enum Author {
     User,
     Agent,
-    Classifier,
-    Hook,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Chat,
-    Hook,
-    Manual,
     Cli,
-    Dream,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum EventStatus {
-    Confirmed,
-    Suggested,
+    /// Written by the mod's capture of a conversation segment.
+    Capture,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -90,6 +75,8 @@ pub struct Refs {
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -113,17 +100,25 @@ pub struct Event {
     pub corrects: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes: Option<String>,
-    pub status: EventStatus,
     #[serde(default)]
     pub meta: serde_json::Value,
 }
 
-impl Event {
-    /// A module's own event (`mod:<id>`): project metadata, not a task's reasoning.
-    pub fn is_module(&self) -> bool {
-        self.event_type == EventType::Module
-    }
+/// A new event id: a ULID that sorts after every id this process made before,
+/// so the events of one capture, made in one millisecond, keep their order
+/// (the brief lists by time, then by id).
+fn next_id() -> ulid::Ulid {
+    static IDS: std::sync::Mutex<ulid::Generator> = std::sync::Mutex::new(ulid::Generator::new());
 
+    match IDS.lock().ok().and_then(|mut ids| ids.generate().ok()) {
+        Some(id) => id,
+        // A poisoned lock, or a millisecond's ids used up: a plain new id
+        // (not `Ulid::default()`, which is the nil id).
+        None => ulid::Ulid::new(),
+    }
+}
+
+impl Event {
     pub fn new(
         task_id: impl Into<String>,
         event_type: EventType,
@@ -132,7 +127,7 @@ impl Event {
         text: String,
     ) -> Self {
         Event {
-            event_id: ulid::Ulid::new().to_string(),
+            event_id: next_id().to_string(),
             schema_version: crate::SCHEMA_VERSION.to_string(),
             task_id: task_id.into(),
             event_type,
@@ -145,7 +140,6 @@ impl Event {
             refs: Refs::default(),
             corrects: None,
             supersedes: None,
-            status: EventStatus::Confirmed,
             meta: serde_json::json!({}),
         }
     }
@@ -154,6 +148,26 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_made_one_after_another_sort_in_that_order() {
+        let ids: Vec<String> = (0..50)
+            .map(|i| {
+                Event::new(
+                    "tj-t",
+                    EventType::Finding,
+                    Author::Agent,
+                    Source::Capture,
+                    format!("e{i}"),
+                )
+                .event_id
+            })
+            .collect();
+
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
+    }
 
     #[test]
     fn event_type_serializes_to_snake_case() {
@@ -172,34 +186,40 @@ mod tests {
     }
 
     #[test]
-    fn module_event_round_trips_and_is_recognised() {
+    fn event_round_trips_with_prs_and_checkpoint() {
         let mut e = Event::new(
-            "mod:stars",
-            EventType::Module,
+            "tj-1",
+            EventType::Checkpoint,
             Author::Agent,
-            Source::Chat,
-            "Stars".into(),
+            Source::Capture,
+            "Stopped after the schema; next: the CLI callers.".into(),
         );
-        e.meta = serde_json::json!({"module_id": "stars", "name": "Stars"});
+        e.refs.prs = vec!["https://github.com/o/r/pull/1".into()];
 
         let line = serde_json::to_string(&e).unwrap();
-        assert!(line.contains(r#""type":"module""#), "{line}");
+        assert!(line.contains(r#""type":"checkpoint""#), "{line}");
+        assert!(line.contains(r#""schema_version":"2.0""#), "{line}");
+        assert!(line.contains(r#""source":"capture""#), "{line}");
+        assert!(
+            line.contains(r#""prs":["https://github.com/o/r/pull/1"]"#),
+            "{line}"
+        );
+        assert!(!line.contains(r#""status""#), "{line}");
 
         let back: Event = serde_json::from_str(&line).unwrap();
-        assert!(back.is_module());
-        assert!(EventType::ALL.contains(&EventType::Module));
+        assert_eq!(back, e);
+
+        // Refs written before `prs` existed still read.
+        let refs: Refs = serde_json::from_str(r#"{"commits":["a3f2dd"]}"#).unwrap();
+        assert!(refs.prs.is_empty());
     }
 
     #[test]
-    fn author_source_status_strength_serialize_snake_case() {
+    fn author_source_strength_serialize_snake_case() {
+        assert_eq!(serde_json::to_string(&Author::Agent).unwrap(), "\"agent\"");
         assert_eq!(
-            serde_json::to_string(&Author::Classifier).unwrap(),
-            "\"classifier\""
-        );
-        assert_eq!(serde_json::to_string(&Source::Hook).unwrap(), "\"hook\"");
-        assert_eq!(
-            serde_json::to_string(&EventStatus::Suggested).unwrap(),
-            "\"suggested\""
+            serde_json::to_string(&Source::Capture).unwrap(),
+            "\"capture\""
         );
         assert_eq!(
             serde_json::to_string(&EvidenceStrength::Strong).unwrap(),
@@ -208,11 +228,10 @@ mod tests {
     }
 
     #[test]
-    fn source_dream_serializes_to_snake_case() {
-        let j = serde_json::to_string(&Source::Dream).unwrap();
-        assert_eq!(j, "\"dream\"");
-        let back: Source = serde_json::from_str("\"dream\"").unwrap();
-        assert_eq!(back, Source::Dream);
+    fn writers_dropped_from_the_2_0_model_do_not_parse() {
+        assert!(serde_json::from_str::<Author>("\"classifier\"").is_err());
+        assert!(serde_json::from_str::<Source>("\"hook\"").is_err());
+        assert!(serde_json::from_str::<EventType>("\"hypothesis\"").is_err());
     }
 
     #[test]
@@ -221,14 +240,14 @@ mod tests {
             "tj-1",
             EventType::Open,
             Author::User,
-            Source::Manual,
+            Source::Cli,
             "first".into(),
         );
         let b = Event::new(
             "tj-1",
             EventType::Open,
             Author::User,
-            Source::Manual,
+            Source::Cli,
             "second".into(),
         );
         assert_ne!(a.event_id, b.event_id);
@@ -239,8 +258,7 @@ mod tests {
             a.event_id[..10] <= b.event_id[..10],
             "ULID timestamp prefix must be monotonic"
         );
-        assert_eq!(a.schema_version, "1.0");
-        assert_eq!(a.status, EventStatus::Confirmed);
+        assert_eq!(a.schema_version, "2.0");
         chrono::DateTime::parse_from_rfc3339(&a.timestamp).expect("RFC3339");
     }
 
@@ -248,7 +266,7 @@ mod tests {
     fn event_round_trip_all_fields() {
         let e = Event {
             event_id: "01HZX5K8000000000000000000".to_string(),
-            schema_version: "1.0".to_string(),
+            schema_version: "2.0".to_string(),
             task_id: "tj-7f3a".to_string(),
             event_type: EventType::Decision,
             timestamp: "2026-05-14T12:00:00+04:00".to_string(),
@@ -261,10 +279,10 @@ mod tests {
                 commits: vec!["a3f2dd".into()],
                 files: vec!["Cargo.toml".into()],
                 events: vec![],
+                prs: vec![],
             },
             corrects: None,
             supersedes: None,
-            status: EventStatus::Confirmed,
             meta: serde_json::json!({}),
         };
         let s = serde_json::to_string(&e).unwrap();

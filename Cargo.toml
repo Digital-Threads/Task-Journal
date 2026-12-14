@@ -7,9 +7,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.32.0"
+version = "1.0.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 license = "MIT"
 authors = ["Mher Shahinyan"]
 repository = "https://github.com/Digital-Threads/Task-Journal"
@@ -20,33 +20,30 @@ categories = ["command-line-utilities", "development-tools"]
 [workspace.dependencies]
 # `version` must equal workspace.package.version: `cargo publish` uploads it as
 # the requirement on core. Cargo can't inherit it; plugin_metadata.rs checks it.
-tj-core = { package = "task-journal-core", version = "0.32.0", path = "crates/tj-core", default-features = false }
+tj-core = { package = "task-journal-core", version = "1.0.0", path = "crates/tj-core" }
 anyhow = "1"
-thiserror = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 schemars = "1.0"
-rmcp = { version = "0.3", features = ["server", "transport-io", "macros", "schemars"] }
+rmcp = { version = "3.13", features = ["server", "transport-io", "macros", "schemars"] }
 chrono = { version = "0.4", features = ["serde"] }
 ulid = { version = "1", features = ["serde"] }
 sha2 = "0.10"
 dunce = "1"
 directories = "5"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "signal"] }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-ureq = { version = "2", features = ["json"] }
-ratatui = "0.29"
-crossterm = "0.28"
 fd-lock = "4"
 regex = "1"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
 
 # Test deps
 assert_fs = "1"
 predicates = "3"
 tempfile = "3"
-mockito = "1"
 criterion = "0.5"

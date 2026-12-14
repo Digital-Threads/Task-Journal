@@ -4,7 +4,8 @@
 //!
 //! The active task is the open task this session last wrote to (by
 //! `meta.session_id`), never "the newest open task", so two sessions in one
-//! project don't share a task.
+//! project don't share a task. A line is never the active task; the active
+//! task names the line it belongs to.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 /// Bumped when a field changes meaning; readers refuse other schemas.
-pub const SCHEMA: &str = "tj-state/1";
+pub const SCHEMA: &str = "tj-state/2";
 
 /// How many of the task's latest entries ride along: enough for a model to
 /// tell what is already recorded, small enough to stay cheap.
@@ -21,11 +22,10 @@ const RECENT: i64 = 20;
 #[derive(Debug, Serialize)]
 pub struct SessionState {
     pub schema: &'static str,
+    pub project: String,
     pub session_id: Option<String>,
     pub open_tasks: i64,
     pub active: Option<ActiveTask>,
-    /// What the project chronicle is missing, most important first.
-    pub archive: Vec<crate::archive::Gap>,
 }
 
 #[derive(Debug, Serialize)]
@@ -33,12 +33,18 @@ pub struct ActiveTask {
     pub task_id: String,
     pub title: String,
     pub goal: Option<String>,
+    /// The line this task belongs to; `None` for a task outside any line.
+    pub line: Option<LineRef>,
     /// Entries per event type, e.g. `{"decision": 4, "evidence": 1}`.
     pub counts: BTreeMap<String, i64>,
     /// The latest entries, oldest first. No `open` / `amend` bookkeeping.
     pub recent: Vec<RecentEntry>,
-    /// Names of the modules the task belongs to.
-    pub modules: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineRef {
+    pub task_id: String,
+    pub title: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,59 +64,55 @@ pub fn session_state(
     project_hash: &str,
     session_id: Option<&str>,
     prefer: Option<&str>,
-    chr: Option<&crate::chronicle::Chronicle>,
 ) -> anyhow::Result<SessionState> {
     let open_tasks = conn.query_row(
-        "SELECT COUNT(*) FROM tasks WHERE project_hash = ?1 AND status = 'open'",
+        "SELECT COUNT(*) FROM tasks
+         WHERE project_hash = ?1 AND status = 'open' AND kind != 'line'",
         [project_hash],
         |r| r.get::<_, i64>(0),
     )?;
 
+    let active_id = current_task_id(conn, project_hash, session_id, prefer)?;
+    let active = active_id.map(|id| active_task(conn, &id)).transpose()?;
+
+    Ok(SessionState {
+        schema: SCHEMA,
+        project: project_hash.to_string(),
+        session_id: session_id.map(str::to_string),
+        open_tasks,
+        active,
+    })
+}
+
+/// The task a session works on, by the one rule every reader shares: the
+/// preferred task while it is open (a line is refused as preferred), else the
+/// open task this session wrote to last (`db::active_task_for_session`).
+pub fn current_task_id(
+    conn: &Connection,
+    project_hash: &str,
+    session_id: Option<&str>,
+    prefer: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     let preferred = match prefer {
         Some(id) => conn
             .query_row(
-                "SELECT task_id FROM tasks WHERE task_id = ?1 AND project_hash = ?2 AND status = 'open'",
+                "SELECT task_id FROM tasks
+                 WHERE task_id = ?1 AND project_hash = ?2 AND status = 'open' AND kind != 'line'",
                 [id, project_hash],
                 |r| r.get::<_, String>(0),
             )
             .optional()?,
         None => None,
     };
-    let active_id = match (preferred, session_id) {
-        (Some(id), _) => Some(id),
-        (None, Some(sid)) => crate::db::active_task_for_session(conn, project_hash, sid)?,
-        (None, None) => None,
-    };
-    let active = active_id
-        .map(|id| active_task(conn, &id, chr))
-        .transpose()?;
-    // The chronicle is advice: a map that cannot be read leaves it empty.
-    let archive = chr
-        .and_then(|chr| {
-            crate::archive::gaps(
-                chr,
-                conn,
-                project_hash,
-                active.as_ref().map(|a| a.task_id.as_str()),
-            )
-            .ok()
-        })
-        .unwrap_or_default();
 
-    Ok(SessionState {
-        schema: SCHEMA,
-        session_id: session_id.map(str::to_string),
-        open_tasks,
-        active,
-        archive,
-    })
+    match (preferred, session_id) {
+        (Some(id), _) => Ok(Some(id)),
+        (None, Some(sid)) => crate::db::active_task_for_session(conn, project_hash, sid),
+        (None, None) => Ok(None),
+    }
 }
 
-fn active_task(
-    conn: &Connection,
-    task_id: &str,
-    chr: Option<&crate::chronicle::Chronicle>,
-) -> anyhow::Result<ActiveTask> {
+fn active_task(conn: &Connection, task_id: &str) -> anyhow::Result<ActiveTask> {
     let (title, goal) = conn.query_row(
         "SELECT title, goal FROM tasks WHERE task_id = ?1",
         [task_id],
@@ -118,11 +120,10 @@ fn active_task(
     )?;
 
     let mut counts = BTreeMap::new();
-    // Corrected entries and bookkeeping (compaction markers, model switches)
-    // are not part of what the task holds.
+    // Corrected entries are not part of what the task holds.
     let mut stmt = conn.prepare(
         "SELECT type, COUNT(*) FROM events_index
-         WHERE task_id = ?1 AND corrected_by IS NULL AND bookkeeping = 0
+         WHERE task_id = ?1 AND corrected_by IS NULL
          GROUP BY type",
     )?;
     for row in stmt.query_map([task_id], |r| {
@@ -136,7 +137,7 @@ fn active_task(
         "SELECT e.type, f.text FROM events_index e
          JOIN search_fts f ON f.event_id = e.event_id
          WHERE e.task_id = ?1 AND e.type NOT IN ('open', 'amend')
-           AND e.corrected_by IS NULL AND e.bookkeeping = 0
+           AND e.corrected_by IS NULL
          ORDER BY e.timestamp DESC, e.event_id DESC LIMIT ?2",
     )?;
     let mut recent = stmt
@@ -149,24 +150,16 @@ fn active_task(
         .collect::<Result<Vec<_>, _>>()?;
     recent.reverse();
 
+    let line =
+        crate::lines::line_of(conn, task_id)?.map(|(task_id, title)| LineRef { task_id, title });
+
     Ok(ActiveTask {
         task_id: task_id.to_string(),
         title,
         goal: goal.filter(|g| !g.trim().is_empty()),
+        line,
         counts,
         recent,
-        modules: crate::modules::modules_of_task(conn, task_id)?
-            .into_iter()
-            .map(|(id, name)| {
-                // A worktree's own state has no modules: names live in the home.
-                chr.and_then(|chr| {
-                    crate::modules::get(&chr.home, &chr.home_hash, &id)
-                        .ok()
-                        .flatten()
-                })
-                .map_or(name, |m| m.name)
-            })
-            .collect(),
     })
 }
 
@@ -187,12 +180,6 @@ mod tests {
         crate::db::index_event(conn, &event).unwrap();
     }
 
-    fn chronicle(dir: &tempfile::TempDir) -> crate::chronicle::Chronicle {
-        let conn = crate::db::open(dir.path().join("s.sqlite")).unwrap();
-
-        crate::chronicle::Chronicle::single(conn, "p")
-    }
-
     // The TempDir rides along so the database outlives the test body.
     fn conn() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
@@ -201,43 +188,15 @@ mod tests {
     }
 
     #[test]
-    fn state_carries_the_tasks_modules_and_the_archive_gaps() {
-        use crate::modules::tests_support::{journal, open_task};
-
-        let stars = crate::modules::module_event(
-            "stars",
-            &crate::modules::ModuleFields {
-                name: Some("Stars".into()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut mine = open_task("tj-a", &["stars"]);
-        crate::session_id::stamp_session_id(&mut mine.meta, Some("s1"));
-        let (_d, conn) = journal(&[stars, mine, open_task("tj-b", &[])]);
-
-        let state = session_state(&conn, "p", Some("s1"), None, Some(&chronicle(&_d))).unwrap();
-
-        assert_eq!(
-            state.active.as_ref().unwrap().modules,
-            vec!["Stars".to_string()]
-        );
-        let json = serde_json::to_value(&state).unwrap();
-        assert_eq!(json["archive"][0]["kind"], "unlinked_tasks");
-        assert_eq!(json["active"]["modules"][0], "Stars");
-    }
-
-    #[test]
-    fn without_a_chronicle_the_state_still_names_the_task() {
-        // The chronicle is advice: a map that cannot be read must not take
-        // the status line down with it.
+    fn state_json_has_no_chronicle_fields() {
         let (_dir, conn) = conn();
         write(&conn, "tj-a", EventType::Open, "a", Some("s1"));
 
-        let state = session_state(&conn, "p", Some("s1"), None, None).unwrap();
+        let state = session_state(&conn, "p", Some("s1"), None).unwrap();
+        let json = serde_json::to_value(&state).unwrap();
 
-        assert_eq!(state.active.unwrap().task_id, "tj-a");
-        assert!(state.archive.is_empty());
+        assert!(json.get("archive").is_none(), "{json}");
+        assert!(json["active"].get("modules").is_none(), "{json}");
     }
 
     #[test]
@@ -247,7 +206,7 @@ mod tests {
         write(&conn, "tj-a", EventType::Decision, "Use <=", Some("s1"));
         write(&conn, "tj-b", EventType::Open, "b", Some("s2"));
 
-        let s1 = session_state(&conn, "p", Some("s1"), None, Some(&chronicle(&_dir))).unwrap();
+        let s1 = session_state(&conn, "p", Some("s1"), None).unwrap();
         let active = s1.active.expect("s1 has a task");
         assert_eq!(active.task_id, "tj-a");
         assert_eq!(active.title, "Title of tj-a");
@@ -257,7 +216,7 @@ mod tests {
         assert_eq!(active.recent[0].kind, "decision");
         assert_eq!(s1.open_tasks, 2);
 
-        let other = session_state(&conn, "p", Some("s3"), None, Some(&chronicle(&_dir))).unwrap();
+        let other = session_state(&conn, "p", Some("s3"), None).unwrap();
         assert!(other.active.is_none());
         assert_eq!(other.open_tasks, 2);
     }
@@ -269,38 +228,45 @@ mod tests {
         write(&conn, "tj-sub", EventType::Open, "s", Some("s1"));
 
         // Without a preference the newest write wins; with one, the pin holds.
-        let plain = session_state(&conn, "p", Some("s1"), None, Some(&chronicle(&_dir))).unwrap();
+        let plain = session_state(&conn, "p", Some("s1"), None).unwrap();
         assert_eq!(plain.active.unwrap().task_id, "tj-sub");
-        let pinned = session_state(
-            &conn,
-            "p",
-            Some("s1"),
-            Some("tj-parent"),
-            Some(&chronicle(&_dir)),
-        )
-        .unwrap();
+        let pinned = session_state(&conn, "p", Some("s1"), Some("tj-parent")).unwrap();
         assert_eq!(pinned.active.unwrap().task_id, "tj-parent");
 
         // A closed or unknown preference falls back to the session's own task.
         write(&conn, "tj-parent", EventType::Close, "done", Some("s1"));
-        let closed = session_state(
-            &conn,
-            "p",
-            Some("s1"),
-            Some("tj-parent"),
-            Some(&chronicle(&_dir)),
-        )
-        .unwrap();
+        let closed = session_state(&conn, "p", Some("s1"), Some("tj-parent")).unwrap();
         assert_eq!(closed.active.unwrap().task_id, "tj-sub");
-        let unknown = session_state(
-            &conn,
-            "p",
-            Some("s1"),
-            Some("tj-nope"),
-            Some(&chronicle(&_dir)),
-        )
-        .unwrap();
+        let unknown = session_state(&conn, "p", Some("s1"), Some("tj-nope")).unwrap();
         assert_eq!(unknown.active.unwrap().task_id, "tj-sub");
+    }
+
+    #[test]
+    fn a_line_is_never_the_session_task() {
+        let (_dir, conn) = conn();
+        write(&conn, "tj-task", EventType::Open, "t", Some("s1"));
+        write(&conn, "tj-task", EventType::Decision, "Use <=", Some("s1"));
+
+        // The session's newest write lands on a line.
+        let mut line = Event::new(
+            "tj-line",
+            EventType::Open,
+            Author::Agent,
+            Source::Chat,
+            "l".into(),
+        );
+        line.meta = serde_json::json!({"title": "Auth", "kind": "line"});
+        crate::session_id::stamp_session_id(&mut line.meta, Some("s1"));
+        crate::db::upsert_task_from_event(&conn, &line, "p").unwrap();
+        crate::db::index_event(&conn, &line).unwrap();
+
+        let state = session_state(&conn, "p", Some("s1"), None).unwrap();
+        assert_eq!(state.active.unwrap().task_id, "tj-task");
+
+        // Pinning a line does not make it active either.
+        let pinned = session_state(&conn, "p", Some("s1"), Some("tj-line")).unwrap();
+        assert_eq!(pinned.active.unwrap().task_id, "tj-task");
+        assert_eq!(state.open_tasks, 1, "a line is not an open task");
     }
 
     #[test]
@@ -328,7 +294,7 @@ mod tests {
         crate::db::upsert_task_from_event(&conn, &fix, "p").unwrap();
         crate::db::index_event(&conn, &fix).unwrap();
 
-        let active = session_state(&conn, "p", Some("s1"), None, Some(&chronicle(&_dir)))
+        let active = session_state(&conn, "p", Some("s1"), None)
             .unwrap()
             .active
             .unwrap();
@@ -347,7 +313,7 @@ mod tests {
         write(&conn, "tj-a", EventType::Open, "a", Some("s1"));
         write(&conn, "tj-a", EventType::Close, "done", Some("s1"));
 
-        let s = session_state(&conn, "p", Some("s1"), None, Some(&chronicle(&_dir))).unwrap();
+        let s = session_state(&conn, "p", Some("s1"), None).unwrap();
         assert!(s.active.is_none());
         assert_eq!(s.open_tasks, 0);
     }
@@ -357,19 +323,15 @@ mod tests {
         let (_dir, conn) = conn();
         write(&conn, "tj-a", EventType::Open, "a", Some("s1"));
 
-        let v = serde_json::to_value(
-            session_state(&conn, "p", Some("s1"), None, Some(&chronicle(&_dir))).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(v["schema"], "tj-state/1");
+        let v = serde_json::to_value(session_state(&conn, "p", Some("s1"), None).unwrap()).unwrap();
+        assert_eq!(v["schema"], "tj-state/2");
+        assert_eq!(v["project"], "p");
+        assert!(v["active"]["line"].is_null());
         assert_eq!(v["session_id"], "s1");
         assert_eq!(v["active"]["task_id"], "tj-a");
         assert!(v["active"]["recent"].as_array().unwrap().is_empty());
 
-        let none = serde_json::to_value(
-            session_state(&conn, "p", None, None, Some(&chronicle(&_dir))).unwrap(),
-        )
-        .unwrap();
+        let none = serde_json::to_value(session_state(&conn, "p", None, None).unwrap()).unwrap();
         assert!(none["active"].is_null());
         assert!(none["session_id"].is_null());
     }

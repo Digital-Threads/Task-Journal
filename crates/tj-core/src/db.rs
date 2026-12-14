@@ -11,37 +11,60 @@ struct Migration {
     sql: &'static str,
 }
 
+/// The baseline schema of the v2 store. Every database 1.0 opens lives under
+/// `<data_dir>/v2` and was created by it, so the chain starts here; the older
+/// chain (v001–v014) built the pre-1.0 databases, which 1.0 never opens.
+///
+/// `index_state` is the one progress mark: how far the JSONL log of a
+/// project is indexed (`last_indexed_event_id`), so `ingest_new_events` reads
+/// only the tail.
+///
+/// `events_index.detail` keeps each event's `meta`, `refs` and `supersedes`
+/// as JSON, which the brief reads; `task_pack_cache.truncated` keeps whether
+/// a cached pack was cut to fit its budget.
 const MIGRATION_001: &str = r#"
-CREATE TABLE IF NOT EXISTS tasks (
+CREATE TABLE tasks (
   task_id        TEXT PRIMARY KEY,
   title          TEXT NOT NULL,
   status         TEXT NOT NULL,
   project_hash   TEXT NOT NULL,
   opened_at      TEXT NOT NULL,
   closed_at      TEXT,
-  last_event_at  TEXT NOT NULL
+  last_event_at  TEXT NOT NULL,
+  goal           TEXT,
+  outcome        TEXT,
+  outcome_tag    TEXT,
+  parent_id      TEXT,
+  kind           TEXT NOT NULL DEFAULT 'task'
 );
-CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_hash, last_event_at DESC);
+CREATE INDEX idx_tasks_project ON tasks(project_hash, last_event_at DESC);
+CREATE INDEX idx_tasks_parent ON tasks(parent_id);
 
-CREATE TABLE IF NOT EXISTS events_index (
-  event_id    TEXT PRIMARY KEY,
-  task_id     TEXT NOT NULL,
-  type        TEXT NOT NULL,
-  timestamp   TEXT NOT NULL,
-  confidence  REAL,
-  status      TEXT NOT NULL
+CREATE TABLE events_index (
+  event_id      TEXT PRIMARY KEY,
+  task_id       TEXT NOT NULL,
+  type          TEXT NOT NULL,
+  timestamp     TEXT NOT NULL,
+  confidence    REAL,
+  artifacts     TEXT,
+  session_id    TEXT,
+  corrected_by  TEXT,
+  author        TEXT,
+  detail        TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_events_task_time ON events_index(task_id, timestamp DESC);
+CREATE INDEX idx_events_task_time ON events_index(task_id, timestamp DESC);
+CREATE INDEX idx_events_session_time ON events_index(session_id, timestamp);
 
-CREATE TABLE IF NOT EXISTS decisions (
+CREATE TABLE decisions (
   decision_id    TEXT PRIMARY KEY,
   task_id        TEXT NOT NULL,
   text           TEXT NOT NULL,
   status         TEXT NOT NULL,
-  superseded_by  TEXT
+  superseded_by  TEXT,
+  alternatives   TEXT
 );
 
-CREATE TABLE IF NOT EXISTS evidence (
+CREATE TABLE evidence (
   evidence_id           TEXT PRIMARY KEY,
   task_id               TEXT NOT NULL,
   text                  TEXT NOT NULL,
@@ -49,198 +72,43 @@ CREATE TABLE IF NOT EXISTS evidence (
   refers_to_decision_id TEXT
 );
 
-CREATE TABLE IF NOT EXISTS task_pack_cache (
+CREATE TABLE task_pack_cache (
   task_id             TEXT NOT NULL,
   mode                TEXT NOT NULL,
   text                TEXT NOT NULL,
   generated_at        TEXT NOT NULL,
   source_event_count  INTEGER NOT NULL,
+  truncated           INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (task_id, mode)
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+CREATE VIRTUAL TABLE search_fts USING fts5(
   task_id UNINDEXED,
   event_id UNINDEXED,
   text,
   type
 );
+
+CREATE TABLE index_state (
+  project_hash          TEXT PRIMARY KEY,
+  last_indexed_event_id TEXT NOT NULL,
+  updated_at            TEXT NOT NULL
+);
 "#;
 
-/// Tracks how far we've ingested the JSONL log per project so subsequent
-/// `ingest_new_events` calls can read only the tail rather than rescanning
-/// the entire file. `last_indexed_event_id` is the `event_id` of the most
-/// recent event written to `events_index`.
+/// The version of the program that rendered a cached brief: a brief cached
+/// by another version is rendered again, so an upgrade never serves the old
+/// layout.
 const MIGRATION_002: &str = r#"
-CREATE TABLE IF NOT EXISTS index_state (
-  project_hash          TEXT PRIMARY KEY,
-  last_indexed_event_id TEXT NOT NULL,
-  updated_at            TEXT NOT NULL
-);
+ALTER TABLE task_pack_cache ADD COLUMN format TEXT NOT NULL DEFAULT '';
 "#;
 
-/// v0.4.0 task-as-goal redesign: explicit goal/outcome on tasks +
-/// typed artifacts on events. NULLable so existing rows survive
-/// without backfill. Wipes the pack cache so old packs (rendered
-/// without Goal/Outcome blocks) regenerate on next view.
+/// A task's topic, and the marks given to decisions and rejections after they
+/// were written (`amend` entries with `meta.decision`): the newest per
+/// decision, by its timestamp.
 const MIGRATION_003: &str = r#"
-ALTER TABLE tasks ADD COLUMN goal        TEXT;
-ALTER TABLE tasks ADD COLUMN outcome     TEXT;
-ALTER TABLE tasks ADD COLUMN outcome_tag TEXT;
-ALTER TABLE tasks ADD COLUMN external    TEXT;
-ALTER TABLE events_index ADD COLUMN artifacts TEXT;
-DELETE FROM task_pack_cache;
-"#;
-
-// v0.5.0 Phase B — artifacts auto-extract on ingest. The column was
-// added in v003 but stayed NULL for everyone; v004 just wipes the
-// pack cache so newly-extracted artifacts surface in the next pack
-// render. Existing events stay NULL until `reclassify` (Phase B+) or
-// `rebuild-state` is run.
-const MIGRATION_004: &str = r#"
-DELETE FROM task_pack_cache;
-"#;
-
-/// v0.12.0 dream Pass A — per-project watermark of the last successful
-/// dream run. Sessions modified after this are in scope for the next run.
-const MIGRATION_005: &str = r#"
-CREATE TABLE IF NOT EXISTS dream_state (
-  project_hash    TEXT PRIMARY KEY,
-  last_dream_at   TEXT NOT NULL,
-  updated_at      TEXT NOT NULL
-);
-"#;
-
-/// v0.12.0 subtask hierarchy — nullable `parent_id` carries the parent
-/// task on the `open` event's `meta.parent_id`. Existing flat tasks stay
-/// NULL. Index supports `children_of` lookups.
-const MIGRATION_006: &str = r#"
-ALTER TABLE tasks ADD COLUMN parent_id TEXT;
-CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id);
-"#;
-
-/// v0.12.0 structured decision alternatives — nullable `alternatives`
-/// carries the JSON array from a decision event's `meta.alternatives`
-/// (objects like `{option, chosen, rationale}`). Existing decisions stay
-/// NULL; the append-only log is untouched. Wipes the pack cache so packs
-/// re-render with the alternatives block once events carry it.
-const MIGRATION_007: &str = r#"
-ALTER TABLE decisions ADD COLUMN alternatives TEXT;
-DELETE FROM task_pack_cache;
-"#;
-
-/// v0.15.0 semantic-memory substrate (Pillar A). `embeddings` stores one
-/// vector per event as a little-endian f32 BLOB, tagged with the model id +
-/// dim so we never compare across models and can re-embed on a model change.
-/// `memory_tier` is denormalised onto `events_index` for cheap tier filtering
-/// (episodic by default; semantic/procedural/preference added in Phase 3).
-/// Purely additive — existing rows default to `episodic`, the append-only log
-/// is untouched, and an absent embedder simply leaves `embeddings` empty.
-const MIGRATION_008: &str = r#"
-CREATE TABLE IF NOT EXISTS embeddings (
-  event_id     TEXT PRIMARY KEY,
-  task_id      TEXT NOT NULL,
-  project_hash TEXT NOT NULL,
-  tier         TEXT NOT NULL DEFAULT 'episodic',
-  model        TEXT NOT NULL,
-  dim          INTEGER NOT NULL,
-  vec          BLOB NOT NULL,
-  created_at   TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_emb_project_tier ON embeddings(project_hash, tier);
-ALTER TABLE events_index ADD COLUMN memory_tier TEXT NOT NULL DEFAULT 'episodic';
-"#;
-
-/// v0.30.0 per-session queries — `session_id` projects an event's
-/// `meta.session_id`. Clearing `index_state` makes the next
-/// `ingest_new_events` replay the whole log (every projection is an
-/// idempotent upsert), which fills the column for events indexed before.
-const MIGRATION_009: &str = r#"
-ALTER TABLE events_index ADD COLUMN session_id TEXT;
-CREATE INDEX IF NOT EXISTS idx_events_session_time ON events_index(session_id, timestamp);
-DELETE FROM index_state;
-"#;
-
-/// v0.30.0 corrections — `corrected_by` holds the `event_id` of the
-/// `correction` event whose `corrects` points at this event, so packs leave
-/// the corrected event out without re-reading the log. Clearing
-/// `index_state` replays the log once to fill it for existing events.
-const MIGRATION_010: &str = r#"
-ALTER TABLE events_index ADD COLUMN corrected_by TEXT;
-DELETE FROM index_state;
-"#;
-
-/// v0.30.0 bookkeeping — `bookkeeping` flags machine-written events that are
-/// not reasoning (see [`is_bookkeeping`]) so active decisions, export-pr,
-/// recall and the global memory can skip them. Clearing `index_state`
-/// replays the log once to flag existing events.
-const MIGRATION_011: &str = r#"
-ALTER TABLE events_index ADD COLUMN bookkeeping INTEGER NOT NULL DEFAULT 0;
-DELETE FROM index_state;
-"#;
-
-/// v0.30.0 pack cache holds only the stable body; the header and the gaps
-/// are rendered on every call. Rows cached as the whole pack text go.
-const MIGRATION_012: &str = r#"
-DELETE FROM task_pack_cache;
-"#;
-
-/// v0.30.0 projection marker — `projection_state` holds the `index_state` row
-/// as this version last wrote it. An older binary still running (or a
-/// downgrade) ingests or rebuilds without the 0.30 columns and moves
-/// `index_state`; the mismatch makes the next ingest replay the log to
-/// re-derive them. It starts empty, so the first ingest after the upgrade
-/// replays the log once — which also fills `author`, the event's writer, so
-/// only deliberate writes bind a session to a task.
-const MIGRATION_013: &str = r#"
-CREATE TABLE IF NOT EXISTS projection_state (
-  project_hash          TEXT PRIMARY KEY,
-  last_indexed_event_id TEXT NOT NULL,
-  updated_at            TEXT NOT NULL
-);
-ALTER TABLE events_index ADD COLUMN author TEXT;
-"#;
-
-/// v0.31.0 project chronicle: modules, task ↔ module links, module history
-/// lines, and a projection mark only 0.31+ writes. 0.30 writes the older
-/// marks while skipping `module` lines it cannot parse; a mismatch with this
-/// one makes 0.31 replay the log, so no module is lost.
-const MIGRATION_014: &str = r#"
-CREATE TABLE IF NOT EXISTS modules (
-  project_hash TEXT NOT NULL,
-  module_id    TEXT NOT NULL,
-  name         TEXT NOT NULL,
-  description  TEXT,
-  hints        TEXT NOT NULL DEFAULT '{}',
-  state        TEXT,
-  state_at     TEXT,
-  status       TEXT NOT NULL DEFAULT 'active',
-  merged_into  TEXT,
-  created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL,
-  PRIMARY KEY (project_hash, module_id)
-);
-CREATE TABLE IF NOT EXISTS task_modules (
-  project_hash TEXT NOT NULL,
-  task_id      TEXT NOT NULL,
-  module_id    TEXT NOT NULL,
-  PRIMARY KEY (task_id, module_id)
-);
-CREATE INDEX IF NOT EXISTS idx_task_modules_module ON task_modules(project_hash, module_id);
-CREATE TABLE IF NOT EXISTS module_notes (
-  project_hash TEXT NOT NULL,
-  event_id     TEXT NOT NULL,
-  module_id    TEXT NOT NULL,
-  task_id      TEXT NOT NULL,
-  text         TEXT NOT NULL,
-  at           TEXT NOT NULL,
-  PRIMARY KEY (event_id, module_id)
-);
-CREATE INDEX IF NOT EXISTS idx_module_notes_module ON module_notes(project_hash, module_id, at);
-CREATE TABLE IF NOT EXISTS projection_state_014 (
-  project_hash          TEXT PRIMARY KEY,
-  last_indexed_event_id TEXT NOT NULL,
-  updated_at            TEXT NOT NULL
-);
+ALTER TABLE tasks ADD COLUMN topic TEXT;
+CREATE TABLE decision_marks (decision_id TEXT PRIMARY KEY, files TEXT NOT NULL, topic TEXT, marked_at TEXT NOT NULL);
 "#;
 
 /// All schema migrations in version order. Append new entries here; never
@@ -257,50 +125,6 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         sql: MIGRATION_003,
-    },
-    Migration {
-        version: 4,
-        sql: MIGRATION_004,
-    },
-    Migration {
-        version: 5,
-        sql: MIGRATION_005,
-    },
-    Migration {
-        version: 6,
-        sql: MIGRATION_006,
-    },
-    Migration {
-        version: 7,
-        sql: MIGRATION_007,
-    },
-    Migration {
-        version: 8,
-        sql: MIGRATION_008,
-    },
-    Migration {
-        version: 9,
-        sql: MIGRATION_009,
-    },
-    Migration {
-        version: 10,
-        sql: MIGRATION_010,
-    },
-    Migration {
-        version: 11,
-        sql: MIGRATION_011,
-    },
-    Migration {
-        version: 12,
-        sql: MIGRATION_012,
-    },
-    Migration {
-        version: 13,
-        sql: MIGRATION_013,
-    },
-    Migration {
-        version: 14,
-        sql: MIGRATION_014,
     },
 ];
 
@@ -374,11 +198,6 @@ pub fn upsert_task_from_event(
     event: &Event,
     project_hash: &str,
 ) -> anyhow::Result<()> {
-    crate::modules::project(conn, event, project_hash)?;
-    if event.event_type == EventType::Module {
-        return Ok(());
-    }
-
     match event.event_type {
         EventType::Open => {
             let title = event
@@ -392,34 +211,63 @@ pub fn upsert_task_from_event(
                 .get("parent_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            // A line is a task opened with `meta.kind = "line"`; anything
+            // else is a plain task.
+            let kind = match event.meta.get("kind").and_then(|v| v.as_str()) {
+                Some("line") => "line",
+                _ => "task",
+            };
             // ON CONFLICT intentionally does not overwrite parent_id — parent
             // is set once at creation; re-parenting is a separate future path.
             conn.execute(
-                "INSERT INTO tasks(task_id, title, status, project_hash, opened_at, last_event_at, parent_id)
-                 VALUES (?1, ?2, 'open', ?3, ?4, ?4, ?5)
+                "INSERT INTO tasks(task_id, title, status, project_hash, opened_at, last_event_at, parent_id, kind)
+                 VALUES (?1, ?2, 'open', ?3, ?4, ?4, ?5, ?6)
                  ON CONFLICT(task_id) DO UPDATE SET last_event_at = ?4",
-                rusqlite::params![event.task_id, title, project_hash, event.timestamp, parent_id],
+                rusqlite::params![event.task_id, title, project_hash, event.timestamp, parent_id, kind],
             )?;
 
-            // Goal and external refs given at creation ride in the open
-            // event's meta so a rebuild from the JSONL restores them. A replay
-            // over an existing row keeps a goal changed since.
+            // A goal given at creation rides in the open event's meta so a
+            // rebuild from the JSONL restores it. A replay over an existing row
+            // keeps a goal changed since.
             if let Some(goal) = event.meta.get("goal").and_then(|v| v.as_str()) {
                 conn.execute(
                     "UPDATE tasks SET goal = COALESCE(goal, ?2) WHERE task_id = ?1",
                     rusqlite::params![event.task_id, goal],
                 )?;
             }
-            for reference in meta_strings(&event.meta, "external") {
-                add_task_external(conn, &event.task_id, reference)?;
+            // So does a topic.
+            let topic = event.meta.get("topic").and_then(|v| v.as_str());
+            if let Some(topic) = topic.and_then(crate::scope::topic) {
+                conn.execute(
+                    "UPDATE tasks SET topic = COALESCE(topic, ?2) WHERE task_id = ?1",
+                    rusqlite::params![event.task_id, topic],
+                )?;
             }
         }
+        // The mark of a decision (`meta.decision`) changes nothing of the
+        // task it is written in: index_event keeps it.
+        EventType::Amend if event.meta.get("decision").is_some() => {}
         EventType::Amend => {
             if let Some(goal) = event.meta.get("goal").and_then(|v| v.as_str()) {
                 set_task_goal(conn, &event.task_id, goal)?;
             }
-            for reference in meta_strings(&event.meta, "external_add") {
-                add_task_external(conn, &event.task_id, reference)?;
+            // `parent_id` set to a line id moves the task into that line,
+            // `null` takes it out of its line; an absent key changes nothing.
+            // Replays never validate the line: an old event must not fail one.
+            match event.meta.get("parent_id") {
+                Some(serde_json::Value::String(line)) => {
+                    set_task_parent(conn, &event.task_id, Some(line))?
+                }
+                Some(serde_json::Value::Null) => set_task_parent(conn, &event.task_id, None)?,
+                _ => {}
+            }
+            // A topic, normalised; `null` or an empty one takes it away.
+            if let Some(topic) = event.meta.get("topic") {
+                let topic = topic.as_str().and_then(crate::scope::topic);
+                conn.execute(
+                    "UPDATE tasks SET topic = ?2 WHERE task_id = ?1",
+                    rusqlite::params![event.task_id, topic],
+                )?;
             }
         }
         EventType::Close => {
@@ -457,9 +305,6 @@ pub fn upsert_task_from_event(
                 rusqlite::params![event.task_id, title, event.timestamp],
             )?;
         }
-        // A cleanup touches old tasks; it must not lift them to the top of
-        // every "newest first" list.
-        _ if event.meta.get("kind").and_then(|v| v.as_str()) == Some(NOISE_CLEANUP) => {}
         _ => {
             conn.execute(
                 "UPDATE tasks SET last_event_at=?2 WHERE task_id=?1",
@@ -468,15 +313,6 @@ pub fn upsert_task_from_event(
         }
     }
     Ok(())
-}
-
-/// The string items of the JSON array at `meta[key]`; empty when absent.
-fn meta_strings<'a>(meta: &'a serde_json::Value, key: &str) -> impl Iterator<Item = &'a str> {
-    meta.get(key)
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str())
 }
 
 use std::io::BufRead;
@@ -513,7 +349,7 @@ pub fn rebuild_state(
 /// warning so that one bad event cannot abort an otherwise-recoverable replay;
 /// read errors still propagate.
 fn log_events(f: std::fs::File) -> impl Iterator<Item = anyhow::Result<Event>> {
-    std::io::BufReader::new(f)
+    std::io::BufReader::new(WaitForWriter(f))
         .lines()
         .enumerate()
         .filter_map(|(i, line)| {
@@ -537,6 +373,36 @@ fn log_events(f: std::fs::File) -> impl Iterator<Item = anyhow::Result<Event>> {
                 }
             }
         })
+}
+
+/// A log read that waits out a writer. On Windows a byte-range lock is
+/// mandatory: while another process appends under its exclusive lock (see
+/// `JsonlWriter`), a read of the file fails with `ERROR_LOCK_VIOLATION`. The
+/// writer holds the lock for one append, so the read waits and tries again,
+/// for 5 seconds at most.
+struct WaitForWriter<R>(R);
+
+impl<R: std::io::Read> std::io::Read for WaitForWriter<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        const STEP: std::time::Duration = std::time::Duration::from_millis(10);
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let mut waited = std::time::Duration::ZERO;
+        loop {
+            match self.0.read(buf) {
+                Err(e)
+                    if cfg!(windows)
+                        && e.raw_os_error() == Some(ERROR_LOCK_VIOLATION)
+                        && waited < LIMIT =>
+                {
+                    std::thread::sleep(STEP);
+                    waited += STEP;
+                }
+                result => return result,
+            }
+        }
+    }
 }
 
 /// Returns whether a task with this id has been recorded in the derived
@@ -600,69 +466,67 @@ pub fn set_task_outcome(
     Ok(())
 }
 
-/// Append an external reference to `tasks.external`. The column is
-/// stored as a comma-separated list — small, append-mostly. A reference
-/// already in the list is not added again, so replaying the events that
-/// carry it is idempotent; an unknown task is a no-op. Acceptable shapes
-/// (loose, not enforced): `beads:claude-memory-rsw`, `github:#42`,
-/// `jira:PROJ-1234`.
-pub fn add_task_external(conn: &Connection, task_id: &str, reference: &str) -> anyhow::Result<()> {
-    let current: Option<Option<String>> = conn
-        .query_row(
-            "SELECT external FROM tasks WHERE task_id = ?1",
-            rusqlite::params![task_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .with_context(|| format!("read external for {task_id}"))?;
-    let Some(current) = current else {
-        return Ok(());
-    };
-    if current
-        .as_deref()
-        .is_some_and(|s| s.split(',').any(|r| r == reference))
-    {
-        return Ok(());
-    }
-
-    let next = match current {
-        Some(s) if !s.is_empty() => format!("{s},{reference}"),
-        _ => reference.to_string(),
-    };
-    conn.execute(
-        "UPDATE tasks SET external = ?1 WHERE task_id = ?2",
-        rusqlite::params![next, task_id],
-    )?;
-    conn.execute(
-        "DELETE FROM task_pack_cache WHERE task_id = ?1",
-        rusqlite::params![task_id],
-    )?;
-    Ok(())
+/// What a task row is: an ordinary task, or a line that groups tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskKind {
+    Task,
+    Line,
 }
 
-/// Find the task whose `external` list contains exactly `reference` (one of the
-/// comma-separated tokens). Used to make a journal idempotent by external id —
-/// e.g. resolve `loom:t-abc` back to its task. Returns the most recently
-/// touched match, or None.
-pub fn task_id_by_external(conn: &Connection, reference: &str) -> anyhow::Result<Option<String>> {
-    let pattern = format!("%,{reference},%");
-    let id: Option<String> = conn
+/// The kind of an existing task; `None` when the task is unknown.
+pub fn task_kind(conn: &Connection, task_id: &str) -> anyhow::Result<Option<TaskKind>> {
+    let kind: Option<String> = conn
         .query_row(
-            "SELECT task_id FROM tasks WHERE ',' || external || ',' LIKE ?1 ORDER BY rowid DESC LIMIT 1",
-            rusqlite::params![pattern],
-            |r| r.get::<_, String>(0),
+            "SELECT kind FROM tasks WHERE task_id = ?1",
+            rusqlite::params![task_id],
+            |r| r.get(0),
         )
         .optional()?;
-    Ok(id)
+    Ok(kind.map(|k| {
+        if k == "line" {
+            TaskKind::Line
+        } else {
+            TaskKind::Task
+        }
+    }))
+}
+
+/// Move a task into the line `parent_id`, or out of its line with `None`.
+/// Writes only `tasks.parent_id`; the caller validates the line. The pack
+/// cache of the old and the new line is dropped, because their task list
+/// changed, and so is the task's own: its brief names its line and shows the
+/// line's decisions.
+pub fn set_task_parent(
+    conn: &Connection,
+    task_id: &str,
+    parent_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let old_parent = parent_of(conn, task_id)?;
+    conn.execute(
+        "UPDATE tasks SET parent_id = ?1 WHERE task_id = ?2",
+        rusqlite::params![parent_id, task_id],
+    )
+    .with_context(|| format!("set parent for {task_id}"))?;
+
+    for id in old_parent
+        .as_deref()
+        .into_iter()
+        .chain(parent_id)
+        .chain(Some(task_id))
+    {
+        conn.execute(
+            "DELETE FROM task_pack_cache WHERE task_id = ?1",
+            rusqlite::params![id],
+        )?;
+    }
+    Ok(())
 }
 
 /// The open task of `project_hash` whose most recent event carries
 /// `meta.session_id == session_id` — the task a live agent session is
-/// working on. `None` when the session has no event on an open task.
-///
-/// Only deliberate writes count: hooks and the classifier fall back to the
-/// newest open task and stamp the current session, so their events (and
-/// bookkeeping) would bind a fresh session to another session's task.
+/// working on. `None` when the session has no event on an open task. A line
+/// is never that task: it groups tasks, the session works inside them.
 pub fn active_task_for_session(
     conn: &Connection,
     project_hash: &str,
@@ -673,8 +537,8 @@ pub fn active_task_for_session(
             "SELECT ei.task_id FROM events_index ei
              JOIN tasks t ON t.task_id = ei.task_id
              WHERE ei.session_id = ?2 AND t.project_hash = ?1 AND t.status = 'open'
-               AND ei.author IN ('user', 'agent') AND ei.bookkeeping = 0
-             ORDER BY ei.timestamp DESC LIMIT 1",
+               AND t.kind != 'line'
+             ORDER BY ei.timestamp DESC, ei.rowid DESC LIMIT 1",
             rusqlite::params![project_hash, session_id],
             |r| r.get::<_, String>(0),
         )
@@ -682,74 +546,27 @@ pub fn active_task_for_session(
     Ok(id)
 }
 
-/// Read-only metadata bundle used by pack rendering (and TUI list
-/// teasers in v0.4.0+). Returns `None` for unknown tasks.
+/// Read-only metadata bundle used by pack rendering. Returns `None` for
+/// unknown tasks.
 #[derive(Debug, Clone, Default)]
 pub struct TaskMetadata {
     pub goal: Option<String>,
     pub outcome: Option<String>,
     pub outcome_tag: Option<String>,
-    pub external: Option<String>,
 }
 
 pub fn task_metadata(conn: &Connection, task_id: &str) -> anyhow::Result<Option<TaskMetadata>> {
     let mut stmt =
-        conn.prepare("SELECT goal, outcome, outcome_tag, external FROM tasks WHERE task_id = ?1")?;
+        conn.prepare("SELECT goal, outcome, outcome_tag FROM tasks WHERE task_id = ?1")?;
     let mut rows = stmt.query(rusqlite::params![task_id])?;
     Ok(match rows.next()? {
         Some(r) => Some(TaskMetadata {
             goal: r.get::<_, Option<String>>(0)?,
             outcome: r.get::<_, Option<String>>(1)?,
             outcome_tag: r.get::<_, Option<String>>(2)?,
-            external: r.get::<_, Option<String>>(3)?,
         }),
         None => None,
     })
-}
-
-/// One row of the stale-task report: an open task whose last event
-/// crossed the inactivity threshold.
-#[derive(Debug, Clone)]
-pub struct StaleTask {
-    pub task_id: String,
-    pub title: String,
-    pub last_event_at: String,
-    pub days_idle: i64,
-}
-
-/// Find open tasks with no event in the last `days` days. Sorted by
-/// idle time descending so the user sees the most ancient first.
-pub fn stale_tasks(conn: &Connection, days: i64) -> anyhow::Result<Vec<StaleTask>> {
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(days);
-    let cutoff_str = cutoff.to_rfc3339();
-    let mut stmt = conn.prepare(
-        "SELECT task_id, title, last_event_at FROM tasks
-         WHERE status = 'open' AND last_event_at < ?1
-         ORDER BY last_event_at ASC",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![cutoff_str], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-        ))
-    })?;
-    let now = chrono::Utc::now();
-    let mut out = Vec::new();
-    for row in rows {
-        let (task_id, title, last_at) = row?;
-        let dt = chrono::DateTime::parse_from_rfc3339(&last_at)
-            .map(|d| d.with_timezone(&chrono::Utc))
-            .unwrap_or(now);
-        let days_idle = (now - dt).num_days();
-        out.push(StaleTask {
-            task_id,
-            title,
-            last_event_at: last_at,
-            days_idle,
-        });
-    }
-    Ok(out)
 }
 
 /// Score-weighted relationship between a fresh prompt's artifacts and
@@ -891,45 +708,12 @@ pub fn find_tasks_by_linked_issues(
     Ok(out)
 }
 
-/// Re-run artifact extraction over every event of a task and write the
-/// result back to `events_index.artifacts`. Used to backfill events
-/// that were ingested before Phase B landed. Returns the number of
-/// events touched. Wipes the pack cache for the task so the next
-/// render reflects the freshly extracted artifacts.
-pub fn reclassify_task_artifacts(conn: &Connection, task_id: &str) -> anyhow::Result<usize> {
-    let mut stmt = conn.prepare(
-        "SELECT ei.event_id, COALESCE(sf.text, '') FROM events_index ei
-         LEFT JOIN search_fts sf ON sf.event_id = ei.event_id
-         WHERE ei.task_id = ?1",
-    )?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map(rusqlite::params![task_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    let count = rows.len();
-    for (event_id, text) in rows {
-        let arts = crate::artifacts::extract(&text);
-        let json = if arts.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&arts)?)
-        };
-        conn.execute(
-            "UPDATE events_index SET artifacts = ?1 WHERE event_id = ?2",
-            rusqlite::params![json, event_id],
-        )?;
-    }
-    invalidate_pack_cascade(conn, task_id)?;
-    Ok(count)
-}
-
 /// Aggregate artifacts (commit hashes, PR URLs, ticket IDs, files,
 /// branches) across every event of a task, deduplicated. Reads the
 /// per-event JSON payload that `ingest_new_events` populated. Skips
 /// events whose `artifacts` column is NULL or unparseable rather than
 /// failing the pack render, and corrected events, so a wrong hash or path
-/// stops raising a gap once a correction retires it.
+/// drops out once a correction retires it.
 pub fn task_artifacts(
     conn: &Connection,
     task_id: &str,
@@ -952,30 +736,13 @@ pub fn task_artifacts(
 
 /// How far the log is indexed for a project: the `index_state` row as
 /// `(last_indexed_event_id, updated_at)`. `None` when the project has never
-/// been indexed (first call, or a migration cleared the marker).
+/// been indexed.
 type IndexMark = (String, String);
 
-/// Marks every write records: `index_state` (all versions),
-/// `projection_state` (0.30 — kept so a 0.30 binary goes on incrementally),
-/// `projection_state_014` (0.31+, which projects modules).
-const MARK_TABLES: [&str; 3] = ["index_state", "projection_state", "projection_state_014"];
-
-/// The mark only this version writes: equal to `index_state` means nothing
-/// older indexed since.
-const OWN_MARK: &str = "projection_state_014";
-
-/// The mark stored in `table`: `index_state`, which every version writes, or
-/// [`OWN_MARK`], the copy only this version writes.
-fn read_mark(
-    conn: &Connection,
-    table: &str,
-    project_hash: &str,
-) -> anyhow::Result<Option<IndexMark>> {
+fn read_mark(conn: &Connection, project_hash: &str) -> anyhow::Result<Option<IndexMark>> {
     Ok(conn
         .query_row(
-            &format!(
-                "SELECT last_indexed_event_id, updated_at FROM {table} WHERE project_hash = ?1"
-            ),
+            "SELECT last_indexed_event_id, updated_at FROM index_state WHERE project_hash = ?1",
             rusqlite::params![project_hash],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -991,18 +758,14 @@ fn record_last_indexed(
         event_id.to_string(),
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     );
-    for table in MARK_TABLES {
-        conn.execute(
-            &format!(
-                "INSERT INTO {table}(project_hash, last_indexed_event_id, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(project_hash) DO UPDATE SET
-                     last_indexed_event_id = excluded.last_indexed_event_id,
-                     updated_at = excluded.updated_at"
-            ),
-            rusqlite::params![project_hash, mark.0, mark.1],
-        )?;
-    }
+    conn.execute(
+        "INSERT INTO index_state(project_hash, last_indexed_event_id, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(project_hash) DO UPDATE SET
+             last_indexed_event_id = excluded.last_indexed_event_id,
+             updated_at = excluded.updated_at",
+        rusqlite::params![project_hash, mark.0, mark.1],
+    )?;
 
     Ok(mark)
 }
@@ -1016,12 +779,8 @@ const REPLAY_CHUNK: usize = 500;
 /// for hot loops (every MCP tool invocation): scan to the marker, ingest
 /// the rest, update the marker.
 ///
-/// Falls back to a full replay (see [`rebuild_state`]) in three cases:
-/// - No marker yet for this project (first call after a migration cleared
-///   it, or a brand-new install).
-/// - The marker is not the one this version last wrote: an older binary
-///   ingested or rebuilt without the columns or lines it does not know
-///   (0.30 skips `module` lines).
+/// Falls back to a full replay (see [`rebuild_state`]) in two cases:
+/// - No marker yet for this project (nothing indexed yet).
 /// - The stored marker is not present in the JSONL (corrupted / truncated
 ///   file). A `tracing::warn!` is emitted so the operator notices.
 pub fn ingest_new_events(
@@ -1062,21 +821,12 @@ fn replay(
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            let mark = read_mark(&tx, "index_state", project_hash)?;
+            let mark = read_mark(&tx, project_hash)?;
 
             if committed.is_none() {
-                let ours = mark == read_mark(&tx, OWN_MARK, project_hash)?;
-                if mark.is_some() && !ours {
-                    tracing::warn!(
-                        project_hash = project_hash,
-                        "index_state was written by another version — replaying the log"
-                    );
-                }
-
-                match mark.filter(|_| !from_scratch && ours) {
+                match mark.filter(|_| !from_scratch) {
                     None => {
                         clear_search_fts(&tx, project_hash)?;
-                        crate::modules::clear(&tx, project_hash)?;
                     }
                     Some((marker, _)) => {
                         let mut found = false;
@@ -1153,56 +903,30 @@ pub(crate) fn fts_rowid(event_id: &str) -> i64 {
     (hash >> 1) as i64
 }
 
-/// `meta.kind` of the correction `cleanup-noise` writes over machine text the
-/// classifier once filed as reasoning.
-pub const NOISE_CLEANUP: &str = "noise_cleanup";
-
-/// Machine-written bookkeeping, not reasoning: the PreCompact boundary marker
-/// (a `decision`), the model-switch note (a `constraint`) and the
-/// `cleanup-noise` correction. Known by `meta.kind`; events written before
-/// the writers set it, by text prefix.
-pub fn is_bookkeeping(event: &Event) -> bool {
-    match event.meta.get("kind").and_then(|v| v.as_str()) {
-        Some(kind) => matches!(kind, "compaction_marker" | "model_switch" | NOISE_CLEANUP),
-        None => match event.event_type {
-            EventType::Decision => event.text.starts_with("Conversation compacted at"),
-            EventType::Constraint => event
-                .text
-                .starts_with(crate::reminder::MODEL_SWITCH_TEXT_PREFIX),
-            _ => false,
-        },
-    }
-}
-
 pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     // An amend only changes task metadata, which upsert_task_from_event
     // applies. It is not reasoning: keeping it out of events_index and
-    // search_fts keeps it out of packs, search, recall and memory sync.
+    // search_fts keeps it out of packs and search.
     if event.event_type == EventType::Amend {
+        if let Some(decision) = event.meta.get("decision").and_then(|v| v.as_str()) {
+            index_mark(conn, event, decision)?;
+        }
         return invalidate_pack_cascade(conn, &event.task_id);
-    }
-    // A module event describes the project's map, not a task.
-    if event.event_type == EventType::Module {
-        return Ok(());
     }
 
     let type_str = serde_json::to_value(event.event_type)?
         .as_str()
         .unwrap()
         .to_string();
-    let status_str = serde_json::to_value(event.status)?
-        .as_str()
-        .unwrap()
-        .to_string();
     // v0.5.0 Phase B: scrape artifacts (commit hashes, PR URLs, ticket
     // IDs, file paths, branch names) out of the event text. Storing
-    // per-event so reclassify can recompute without touching foreign
+    // per-event so it can be recomputed without touching foreign
     // events; pack aggregates and dedupes across events at render time.
     let mut artifacts = crate::artifacts::extract(&event.text);
     // v0.26.5: structured artifacts harvested deterministically at close
     // (git/gh: PR url, commit, branch) ride in `event.meta["artifacts"]`.
     // Merge them so reliable refs land without depending on the lossy text
-    // regex — this is what turns a closed task into a clickable Loom card.
+    // regex — this is what puts clickable links on a closed task.
     if let Some(meta_arts) = event
         .meta
         .get("artifacts")
@@ -1221,13 +945,19 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
         .as_str()
         .unwrap()
         .to_string();
+    let detail = serde_json::json!({
+        "meta": event.meta,
+        "refs": event.refs,
+        "supersedes": event.supersedes,
+    })
+    .to_string();
     conn.execute(
-        "INSERT OR REPLACE INTO events_index(event_id, task_id, type, timestamp, confidence, status, artifacts, session_id, bookkeeping, author)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT OR REPLACE INTO events_index(event_id, task_id, type, timestamp, confidence, artifacts, session_id, author, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         rusqlite::params![
             event.event_id, event.task_id, type_str,
-            event.timestamp, event.confidence, status_str, artifacts_json, session_id,
-            is_bookkeeping(event), author_str
+            event.timestamp, event.confidence, artifacts_json, session_id,
+            author_str, detail
         ],
     )?;
     // search_fts has no PK; replacing by the event's own rowid keeps it
@@ -1259,12 +989,28 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
         )?;
     }
 
-    if event.event_type == EventType::Supersede {
+    // A decision or rejection that names the decision it replaces retires it
+    // just as a supersede event does.
+    if matches!(
+        event.event_type,
+        EventType::Supersede | EventType::Decision | EventType::Rejection
+    ) {
         if let Some(target) = &event.supersedes {
             conn.execute(
                 "UPDATE decisions SET status='superseded', superseded_by=?1 WHERE decision_id=?2",
                 rusqlite::params![event.event_id, target],
             )?;
+            // The target may be a line's decision, shown in its tasks' briefs.
+            let target_task: Option<String> = conn
+                .query_row(
+                    "SELECT task_id FROM decisions WHERE decision_id=?1",
+                    rusqlite::params![target],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(t) = target_task.filter(|t| *t != event.task_id) {
+                invalidate_pack_cascade(conn, &t)?;
+            }
         }
     }
 
@@ -1314,6 +1060,54 @@ pub fn index_event(conn: &Connection, event: &Event) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keeps the mark `event` gives `decision` unless a newer one is kept.
+fn index_mark(conn: &Connection, event: &Event, decision: &str) -> anyhow::Result<()> {
+    let files: Vec<String> = event
+        .meta
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| f.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let topic = event
+        .meta
+        .get("topic")
+        .and_then(|v| v.as_str())
+        .and_then(crate::scope::topic);
+
+    conn.execute(
+        "INSERT INTO decision_marks(decision_id, files, topic, marked_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(decision_id) DO UPDATE
+           SET files = excluded.files, topic = excluded.topic, marked_at = excluded.marked_at
+           WHERE excluded.marked_at >= decision_marks.marked_at",
+        rusqlite::params![
+            decision,
+            serde_json::to_string(&files)?,
+            topic,
+            event.timestamp
+        ],
+    )?;
+
+    // The decision may sit in another task, whose briefs show its mark.
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT task_id FROM events_index WHERE event_id = ?1",
+            [decision],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(owner) = owner.filter(|t| *t != event.task_id) {
+        invalidate_pack_cascade(conn, &owner)?;
+    }
+
+    Ok(())
+}
+
 /// Switch the DB to WAL. On a fresh file that needs an exclusive lock, and
 /// SQLite answers SQLITE_BUSY at once — no busy handler, to avoid a deadlock —
 /// when another connection is switching the same file: two processes opening
@@ -1345,8 +1139,8 @@ pub fn open(path: impl AsRef<Path>) -> anyhow::Result<Connection> {
     Ok(conn)
 }
 
-/// One row of the task list rendered by the TUI: enough to render the
-/// list view without round-tripping for each task. `event_count` joins
+/// One row of the task list printed by `task-journal list`: enough to render
+/// it without round-tripping for each task. `event_count` joins
 /// `events_index` so we don't need a second query per row.
 #[derive(Debug, Clone)]
 pub struct TaskRow {
@@ -1358,8 +1152,7 @@ pub struct TaskRow {
 }
 
 /// All tasks for a project, ordered with open ones first (by recency)
-/// then closed ones. The TUI list view binds directly to this — there
-/// is no other consumer, so the shape is tuned for that callsite.
+/// then closed ones. Used by the CLI `list` command.
 pub fn list_tasks_by_project(
     conn: &Connection,
     project_hash: &str,
@@ -1488,282 +1281,31 @@ pub fn count_open_children(conn: &Connection, task_id: &str) -> anyhow::Result<u
     Ok(n as usize)
 }
 
-/// Clear the pack cache for a task and its parent (roll-up depends on both).
+/// Clear the pack cache for a task, its parent (the line's task list depends
+/// on it), the other tasks of that line (their briefs show this task's
+/// decisions of their topic) and, when the task is a line, every task in it
+/// (their briefs show the line's decisions and title).
 pub fn invalidate_pack_cascade(conn: &Connection, task_id: &str) -> anyhow::Result<()> {
-    conn.execute(
-        "DELETE FROM task_pack_cache WHERE task_id = ?1",
-        rusqlite::params![task_id],
-    )?;
-    if let Some(parent) = parent_of(conn, task_id)? {
+    let clear = |id: &str| {
         conn.execute(
-            "DELETE FROM task_pack_cache WHERE task_id = ?1",
-            rusqlite::params![parent],
-        )?;
+            "DELETE FROM task_pack_cache WHERE task_id = ?1
+             OR task_id IN (SELECT task_id FROM tasks WHERE parent_id = ?1)",
+            rusqlite::params![id],
+        )
+    };
+
+    clear(task_id)?;
+    if let Some(parent) = parent_of(conn, task_id)? {
+        clear(&parent)?;
     }
+
     Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Semantic-memory substrate (Pillar A / schema v008).
-// ---------------------------------------------------------------------------
-
-/// One event awaiting an embedding: its id, task, and the text to embed.
-pub struct PendingEmbed {
-    pub event_id: String,
-    pub task_id: String,
-    pub text: String,
-}
-
-/// Events that have no up-to-date embedding for `model` — either never embedded
-/// or embedded by a different model. Pulls the text straight from `search_fts`.
-/// `limit` bounds the batch; pass a large value to drain.
-pub fn events_needing_embedding(
-    conn: &Connection,
-    model: &str,
-    limit: usize,
-) -> anyhow::Result<Vec<PendingEmbed>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.event_id, f.task_id, f.text
-           FROM search_fts f
-           LEFT JOIN embeddings e ON e.event_id = f.event_id AND e.model = ?1
-          WHERE e.event_id IS NULL
-          LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![model, limit as i64], |r| {
-        Ok(PendingEmbed {
-            event_id: r.get(0)?,
-            task_id: r.get(1)?,
-            text: r.get(2)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// Upsert one vector. Keyed on `event_id`, so re-embedding (e.g. after a model
-/// change) replaces the prior row idempotently across `rebuild_state` replays.
-#[allow(clippy::too_many_arguments)]
-pub fn upsert_embedding(
-    conn: &Connection,
-    event_id: &str,
-    task_id: &str,
-    project_hash: &str,
-    tier: &str,
-    model: &str,
-    dim: usize,
-    vec: &[f32],
-    created_at: &str,
-) -> anyhow::Result<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO embeddings(event_id, task_id, project_hash, tier, model, dim, vec, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        rusqlite::params![
-            event_id,
-            task_id,
-            project_hash,
-            tier,
-            model,
-            dim as i64,
-            crate::embed::to_blob(vec),
-            created_at
-        ],
-    )?;
-    Ok(())
-}
-
-/// High-signal events (decisions, constraints, rejections) for consolidation —
-/// `(event_id, text)`, newest first, capped at `limit`.
-pub fn high_signal_events(
-    conn: &Connection,
-    limit: usize,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.event_id, f.text
-           FROM search_fts f
-           JOIN events_index ei ON ei.event_id = f.event_id
-          WHERE f.type IN ('decision', 'constraint', 'rejection')
-          ORDER BY ei.timestamp DESC
-          LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![limit as i64], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// First task whose title exactly matches `title`, if any — used to find the
-/// reusable per-project consolidation task.
-pub fn find_task_by_title(conn: &Connection, title: &str) -> anyhow::Result<Option<String>> {
-    let mut stmt = conn.prepare("SELECT task_id FROM tasks WHERE title = ?1 LIMIT 1")?;
-    let mut rows = stmt.query(rusqlite::params![title])?;
-    match rows.next()? {
-        Some(row) => Ok(Some(row.get(0)?)),
-        None => Ok(None),
-    }
-}
-
-/// Texts of all events under a task (for de-duplicating consolidated facts).
-pub fn task_event_texts(conn: &Connection, task_id: &str) -> anyhow::Result<Vec<String>> {
-    let mut stmt = conn.prepare("SELECT text FROM search_fts WHERE task_id = ?1")?;
-    let rows = stmt.query_map(rusqlite::params![task_id], |r| r.get::<_, String>(0))?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
-    }
-    Ok(out)
-}
-
-/// Number of stored embeddings for a project (test/stats helper).
-pub fn count_embeddings(conn: &Connection, project_hash: &str) -> anyhow::Result<usize> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM embeddings WHERE project_hash = ?1",
-        rusqlite::params![project_hash],
-        |r| r.get(0),
-    )?;
-    Ok(n as usize)
-}
-
-/// Embed up to `limit` events that still need a vector for the embedder's model,
-/// and store them. Returns how many were embedded this call. Shared by
-/// embed-on-ingest (small batch after `ingest_new_events`) and
-/// `embed --backfill` (looped until it returns 0). Every pending text gets a
-/// vector — including short boilerplate — so nothing is re-scanned next pass;
-/// retrieval-side filtering ([`crate::embed::is_embeddable`]) decides what's
-/// worth surfacing.
-pub fn embed_pending(
-    conn: &Connection,
-    project_hash: &str,
-    embedder: &dyn crate::embed::Embedder,
-    created_at: &str,
-    limit: usize,
-) -> anyhow::Result<usize> {
-    let pending = events_needing_embedding(conn, embedder.model_id(), limit)?;
-    if pending.is_empty() {
-        return Ok(0);
-    }
-    let texts: Vec<&str> = pending.iter().map(|p| p.text.as_str()).collect();
-    let vecs = embedder.embed(&texts)?;
-    let mut done = 0usize;
-    for (p, v) in pending.iter().zip(vecs.iter()) {
-        upsert_embedding(
-            conn,
-            &p.event_id,
-            &p.task_id,
-            project_hash,
-            "episodic",
-            embedder.model_id(),
-            embedder.dim(),
-            v,
-            created_at,
-        )?;
-        done += 1;
-    }
-    Ok(done)
-}
-
-/// A retrieval hit: the event, its task, and the relevance score.
-pub struct ScoredHit {
-    pub event_id: String,
-    pub task_id: String,
-    pub task_title: String,
-    pub event_type: String,
-    pub tier: String,
-    pub text: String,
-    pub score: f32,
-}
-
-/// Semantic search over a project's embeddings. Scores every stored vector for
-/// `model` against `query_vec` by cosine, returns the top `k` by score. The
-/// caller embeds the query with the same embedder so the model ids match.
-/// Pure vector ranking for now; recency / tier / contradiction weighting layer
-/// on top in later phases.
-pub fn semantic_search(
-    conn: &Connection,
-    project_hash: &str,
-    query_vec: &[f32],
-    model: &str,
-    k: usize,
-) -> anyhow::Result<Vec<ScoredHit>> {
-    let mut stmt = conn.prepare(
-        "SELECT e.event_id, e.task_id, e.tier, e.vec, f.text, f.type,
-                COALESCE(t.title, '')
-           FROM embeddings e
-           JOIN search_fts f ON f.event_id = e.event_id
-           LEFT JOIN tasks t ON t.task_id = e.task_id
-          WHERE e.project_hash = ?1 AND e.model = ?2",
-    )?;
-    let rows = stmt.query_map(rusqlite::params![project_hash, model], |r| {
-        let blob: Vec<u8> = r.get(3)?;
-        Ok((
-            r.get::<_, String>(0)?, // event_id
-            r.get::<_, String>(1)?, // task_id
-            r.get::<_, String>(2)?, // tier
-            blob,
-            r.get::<_, String>(4)?, // text
-            r.get::<_, String>(5)?, // type
-            r.get::<_, String>(6)?, // title
-        ))
-    })?;
-
-    let mut hits: Vec<ScoredHit> = Vec::new();
-    for row in rows {
-        let (event_id, task_id, tier, blob, text, event_type, task_title) = row?;
-        let score = crate::embed::cosine(query_vec, &crate::embed::from_blob(&blob));
-        hits.push(ScoredHit {
-            event_id,
-            task_id,
-            task_title,
-            event_type,
-            tier,
-            text,
-            score,
-        });
-    }
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    hits.truncate(k);
-    Ok(hits)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embed::Embedder;
     use tempfile::TempDir;
-
-    #[test]
-    fn module_event_creates_no_task_and_no_index_row() {
-        use crate::event::{Author, Source};
-
-        let d = TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        let e = Event::new(
-            "mod:stars",
-            EventType::Module,
-            Author::Agent,
-            Source::Chat,
-            "Stars".into(),
-        );
-
-        upsert_task_from_event(&conn, &e, "p").unwrap();
-        index_event(&conn, &e).unwrap();
-
-        assert!(!task_exists(&conn, "mod:stars").unwrap());
-        let n: i64 = conn
-            .query_row("SELECT COUNT(*) FROM events_index", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(n, 0);
-    }
 
     #[test]
     fn task_exists_returns_true_for_known_id_false_otherwise() {
@@ -1889,35 +1431,28 @@ mod tests {
     fn a_migration_failing_halfway_leaves_no_partial_schema() {
         let d = TempDir::new().unwrap();
         let conn = Connection::open(d.path().join("state.sqlite")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-             INSERT INTO schema_migrations VALUES (1, 'x'), (2, 'x');",
-        )
-        .unwrap();
-        conn.execute_batch(MIGRATION_001).unwrap();
-        conn.execute_batch(MIGRATION_002).unwrap();
-        // v003 adds goal, then outcome: make its second ALTER fail.
-        conn.execute_batch("ALTER TABLE tasks ADD COLUMN outcome TEXT;")
+        // v001 creates `tasks` first, then `evidence`: make the latter fail.
+        conn.execute_batch("CREATE TABLE evidence (x TEXT);")
             .unwrap();
 
         assert!(apply_migrations(&conn).is_err());
 
-        let goal_cols: i64 = conn
+        let tasks: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'goal'",
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'tasks'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(goal_cols, 0, "v003's first ALTER must roll back");
-        let v3: i64 = conn
+        assert_eq!(tasks, 0, "v001's first CREATE must roll back");
+        let v1: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM schema_migrations WHERE version = 3",
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 1",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v3, 0);
+        assert_eq!(v1, 0);
     }
 
     #[test]
@@ -1960,7 +1495,7 @@ mod tests {
         let conn = open(d.path().join("s.sqlite")).unwrap();
         // Close-time harvest writes deterministic refs into meta.artifacts;
         // the event text itself has no scrapeable tokens.
-        let mut ev = make_text_event("closed: shipped the Loom spine");
+        let mut ev = make_text_event("closed: shipped the pack cleanup");
         ev.meta = serde_json::json!({
             "artifacts": {
                 "pr_urls": ["https://github.com/o/r/pull/51"],
@@ -2004,96 +1539,135 @@ mod tests {
     }
 
     #[test]
-    fn embed_pending_embeds_all_then_is_idempotent() {
+    fn fresh_db_has_only_the_new_tables() {
         let d = TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        let ph = "feedfacefeedface";
-
-        for text in [
-            "implement payment refund deduplication",
-            "add validation for negative order amounts",
-        ] {
-            index_event(&conn, &make_text_event(text)).unwrap();
-        }
-
-        let emb = crate::embed::HashEmbedder::new(64);
-        let at = "2026-06-12T00:00:00Z";
-
-        let n = embed_pending(&conn, ph, &emb, at, 100).unwrap();
-        assert_eq!(n, 2, "both events embedded on first pass");
-        assert_eq!(count_embeddings(&conn, ph).unwrap(), 2);
-
-        // Idempotent: nothing left for this model on a second pass.
-        assert_eq!(embed_pending(&conn, ph, &emb, at, 100).unwrap(), 0);
-
-        // Model-scoped: a different model id sees them as un-embedded
-        // (so a model change triggers a re-embed).
-        assert_eq!(
-            events_needing_embedding(&conn, "other-model", 100)
+        let conn = open(d.path().join("state.sqlite")).unwrap();
+        let names = |sql: &str| -> Vec<String> {
+            conn.prepare(sql)
                 .unwrap()
-                .len(),
-            2
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+
+        // FTS5 keeps its rows in shadow tables named after the virtual table.
+        let tables: Vec<String> =
+            names("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+                .into_iter()
+                .filter(|n| !n.starts_with("search_fts_"))
+                .collect();
+        assert_eq!(
+            tables,
+            [
+                "decision_marks",
+                "decisions",
+                "events_index",
+                "evidence",
+                "index_state",
+                "schema_migrations",
+                "search_fts",
+                "task_pack_cache",
+                "tasks",
+            ]
+        );
+
+        assert_eq!(
+            names(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ),
+            [
+                "idx_events_session_time",
+                "idx_events_task_time",
+                "idx_tasks_parent",
+                "idx_tasks_project",
+            ]
+        );
+
+        let columns =
+            |table: &str| names(&format!("SELECT name FROM pragma_table_info('{table}')"));
+        assert_eq!(
+            columns("tasks"),
+            [
+                "task_id",
+                "title",
+                "status",
+                "project_hash",
+                "opened_at",
+                "closed_at",
+                "last_event_at",
+                "goal",
+                "outcome",
+                "outcome_tag",
+                "parent_id",
+                "kind",
+                "topic",
+            ]
+        );
+        assert_eq!(
+            columns("events_index"),
+            [
+                "event_id",
+                "task_id",
+                "type",
+                "timestamp",
+                "confidence",
+                "artifacts",
+                "session_id",
+                "corrected_by",
+                "author",
+                "detail",
+            ]
+        );
+        assert_eq!(
+            columns("task_pack_cache"),
+            [
+                "task_id",
+                "mode",
+                "text",
+                "generated_at",
+                "source_event_count",
+                "truncated",
+                "format",
+            ]
+        );
+        assert_eq!(
+            columns("decisions"),
+            [
+                "decision_id",
+                "task_id",
+                "text",
+                "status",
+                "superseded_by",
+                "alternatives",
+            ]
         );
     }
 
     #[test]
-    fn semantic_search_ranks_relevant_event_first() {
+    fn open_event_meta_kind_sets_the_task_kind() {
         let d = TempDir::new().unwrap();
         let conn = open(d.path().join("s.sqlite")).unwrap();
-        let ph = "feedfacefeedface";
 
-        for text in [
-            "fix duplicate payment refund write on partial refund",
-            "update the frontend button hover color",
-            "add a database index for faster user lookup",
-        ] {
-            index_event(&conn, &make_text_event(text)).unwrap();
+        let mut line = make_open_event("tj-line", "Factory");
+        line.meta = serde_json::json!({"title": "Factory", "kind": "line"});
+        let task = make_open_event("tj-task", "Template");
+        let mut other = make_open_event("tj-other", "Other");
+        other.meta = serde_json::json!({"title": "Other", "kind": "epic"});
+        for e in [&line, &task, &other] {
+            upsert_task_from_event(&conn, e, "ph").unwrap();
         }
-        let emb = crate::embed::HashEmbedder::new(256);
-        embed_pending(&conn, ph, &emb, "t", 100).unwrap();
 
-        let q = emb.embed_one("payment refund duplicated").unwrap();
-        let hits = semantic_search(&conn, ph, &q, emb.model_id(), 3).unwrap();
-
-        assert_eq!(hits.len(), 3);
-        assert!(
-            hits[0].text.contains("refund"),
-            "the refund event must rank first, got: {}",
-            hits[0].text
-        );
-        assert!(
-            hits[0].score >= hits[1].score,
-            "hits must be sorted by score desc"
-        );
-    }
-
-    #[test]
-    fn open_creates_all_tables() {
-        let d = TempDir::new().unwrap();
-        let p = d.path().join("state.sqlite");
-        let conn = open(&p).unwrap();
-
-        let names: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' OR type='virtual table' ORDER BY name")
+        let kind = |id: &str| -> String {
+            conn.query_row("SELECT kind FROM tasks WHERE task_id = ?1", [id], |r| {
+                r.get(0)
+            })
             .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-
-        for required in [
-            "decisions",
-            "events_index",
-            "evidence",
-            "task_pack_cache",
-            "tasks",
-            "search_fts",
-        ] {
-            assert!(
-                names.iter().any(|n| n == required),
-                "missing table {required}, have {names:?}"
-            );
-        }
+        };
+        assert_eq!(kind("tj-line"), "line");
+        assert_eq!(kind("tj-task"), "task");
+        assert_eq!(kind("tj-other"), "task");
     }
 
     #[test]
@@ -2186,6 +1760,74 @@ mod tests {
             .unwrap();
         assert_eq!(status, "superseded");
         assert_eq!(by.as_deref(), Some(sup.event_id.as_str()));
+    }
+
+    #[test]
+    fn a_decision_or_rejection_with_supersedes_retires_the_old_decision() {
+        use crate::event::{Author, Event, EventType, Source};
+
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        let put = |e: &Event| {
+            upsert_task_from_event(&conn, e, "feedface").unwrap();
+            index_event(&conn, e).unwrap();
+        };
+        let status = |id: &str| -> (String, Option<String>) {
+            conn.query_row(
+                "SELECT status, superseded_by FROM decisions WHERE decision_id=?1",
+                rusqlite::params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let mut open_e = Event::new(
+            "tj-s",
+            EventType::Open,
+            Author::User,
+            Source::Cli,
+            "x".into(),
+        );
+        open_e.meta = serde_json::json!({"title": "T"});
+        put(&open_e);
+
+        let first = Event::new(
+            "tj-s",
+            EventType::Decision,
+            Author::Agent,
+            Source::Chat,
+            "Use TS".into(),
+        );
+        put(&first);
+        let mut second = Event::new(
+            "tj-s",
+            EventType::Decision,
+            Author::Agent,
+            Source::Chat,
+            "Use Rust".into(),
+        );
+        second.supersedes = Some(first.event_id.clone());
+        put(&second);
+
+        assert_eq!(
+            status(&first.event_id),
+            ("superseded".into(), Some(second.event_id.clone()))
+        );
+        assert_eq!(status(&second.event_id).0, "active");
+
+        let mut drop = Event::new(
+            "tj-s",
+            EventType::Rejection,
+            Author::Agent,
+            Source::Chat,
+            "No Rust".into(),
+        );
+        drop.supersedes = Some(second.event_id.clone());
+        put(&drop);
+
+        assert_eq!(
+            status(&second.event_id),
+            ("superseded".into(), Some(drop.event_id.clone()))
+        );
     }
 
     #[test]
@@ -2347,6 +1989,34 @@ mod tests {
         e
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_log_read_waits_out_a_writers_lock() {
+        // Fails twice the way Windows fails a read of a locked range.
+        struct LockedTwice {
+            left: u32,
+            data: &'static [u8],
+        }
+        impl std::io::Read for LockedTwice {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.left > 0 {
+                    self.left -= 1;
+                    return Err(std::io::Error::from_raw_os_error(33));
+                }
+                std::io::Read::read(&mut self.data, buf)
+            }
+        }
+
+        let mut reader = WaitForWriter(LockedTwice {
+            left: 2,
+            data: b"line\n",
+        });
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut out).unwrap();
+
+        assert_eq!(out, "line\n");
+    }
+
     #[test]
     fn ingest_new_events_picks_up_only_new_lines() {
         let d = TempDir::new().unwrap();
@@ -2493,7 +2163,7 @@ mod tests {
     }
 
     /// Seconds a replay of an already indexed `n`-event log takes once
-    /// `index_state` is cleared, as the v009–v011 upgrade migrations do.
+    /// `index_state` is cleared.
     fn upgrade_replay_seconds(n: usize) -> f64 {
         let d = TempDir::new().unwrap();
         let jsonl = d.path().join("events.jsonl");
@@ -2635,6 +2305,58 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events_index", [], |r| r.get(0))
             .unwrap();
         assert_eq!(indexed, 2);
+    }
+
+    /// What `tracing` writes while a subscriber built on it is the default.
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn old_schema_line_is_skipped() {
+        use std::io::Write;
+        let d = TempDir::new().unwrap();
+        let jsonl = d.path().join("events.jsonl");
+
+        let open_ev = make_open_event("tj-new", "New");
+        let mut finding = make_text_event("kept");
+        finding.task_id = "tj-new".into();
+        // A 0.31 chronicle line: the `module` type is gone from the 2.0 model.
+        let module_line = r#"{"event_id":"01JMODULE0000000000000000AA","schema_version":"1.0","task_id":"mod:stars","type":"module","timestamp":"2026-01-01T00:00:00.000Z","author":"agent","source":"chat","text":"Stars","status":"confirmed","meta":{"module_id":"stars"}}"#;
+        let mut f = std::fs::File::create(&jsonl).unwrap();
+        write_event_line(&mut f, &open_ev);
+        writeln!(f, "{module_line}").unwrap();
+        write_event_line(&mut f, &finding);
+        drop(f);
+
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        let logs = LogCapture::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let n = tracing::subscriber::with_default(subscriber, || {
+            ingest_new_events(&conn, &jsonl, "feedfacefeedface")
+        })
+        .unwrap();
+
+        assert_eq!(n, 2, "the module line is skipped, the others indexed");
+        assert_eq!(count_rows(&conn, "events_index"), 2);
+        assert!(!task_exists(&conn, "mod:stars").unwrap());
+        let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("skipping malformed JSONL line"), "{logs}");
+        assert!(logs.contains("line_number=2"), "{logs}");
     }
 
     #[test]
@@ -2794,26 +2516,6 @@ mod tests {
         assert_eq!(parent, None);
     }
 
-    #[test]
-    fn task_id_by_external_resolves_exact_token() {
-        let d = tempfile::TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        upsert_task_from_event(&conn, &make_open_event("tj-a", "A"), "ph").unwrap();
-        upsert_task_from_event(&conn, &make_open_event("tj-b", "B"), "ph").unwrap();
-        // tj-b carries two external refs incl. the loom one.
-        add_task_external(&conn, "tj-b", "github:#7").unwrap();
-        add_task_external(&conn, "tj-b", "loom:t-xyz").unwrap();
-
-        assert_eq!(
-            task_id_by_external(&conn, "loom:t-xyz").unwrap().as_deref(),
-            Some("tj-b")
-        );
-        // exact token match: a different id does not match
-        assert_eq!(task_id_by_external(&conn, "loom:t-other").unwrap(), None);
-        // no false-positive on a substring of a token
-        assert_eq!(task_id_by_external(&conn, "loom:t-xy").unwrap(), None);
-    }
-
     /// An event of `task_id` stamped with `session` at a fixed `timestamp`.
     fn session_event(task_id: &str, session: &str, timestamp: &str) -> crate::event::Event {
         let mut e = make_text_event("work");
@@ -2889,285 +2591,7 @@ mod tests {
     }
 
     #[test]
-    fn hook_and_classifier_writes_never_bind_a_session_to_a_task() {
-        use crate::event::{Author, EventType};
-        let d = TempDir::new().unwrap();
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        let ph = "feedfacefeedface";
-        upsert_task_from_event(&conn, &make_open_event("tj-t1", "T1"), ph).unwrap();
-
-        // Session S1 works on T1 through the agent.
-        let mut work = session_event("tj-t1", "s1", "2026-01-01T00:00:01.000Z");
-        work.author = Author::Agent;
-        // A fresh session S2: its PostModelSwitch note and a Stop catch-up
-        // classifier event fall back to the newest open task, T1.
-        let mut switch = session_event("tj-t1", "s2", "2026-01-01T00:00:02.000Z");
-        switch.author = Author::Classifier;
-        switch.event_type = EventType::Constraint;
-        switch.meta = serde_json::json!({"session_id": "s2", "kind": "model_switch"});
-        let mut caught_up = session_event("tj-t1", "s2", "2026-01-01T00:00:03.000Z");
-        caught_up.author = Author::Classifier;
-        for e in [&work, &switch, &caught_up] {
-            upsert_task_from_event(&conn, e, ph).unwrap();
-            index_event(&conn, e).unwrap();
-        }
-
-        assert_eq!(active_task_for_session(&conn, ph, "s2").unwrap(), None);
-        assert_eq!(
-            active_task_for_session(&conn, ph, "s1").unwrap().as_deref(),
-            Some("tj-t1")
-        );
-    }
-
-    #[test]
-    fn upgrading_an_existing_db_backfills_session_ids_on_the_next_ingest() {
-        let d = TempDir::new().unwrap();
-        let jsonl = d.path().join("events.jsonl");
-        let db = d.path().join("s.sqlite");
-        let ph = "feedfacefeedface";
-
-        let open_ev = make_open_event("tj-up", "Upgrade");
-        let stamped = session_event("tj-up", "sess-old", "2026-01-01T00:00:01.000Z");
-        let mut f = std::fs::File::create(&jsonl).unwrap();
-        write_event_line(&mut f, &open_ev);
-        write_event_line(&mut f, &stamped);
-        drop(f);
-
-        // A pre-session_id database that has already indexed the whole log.
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-        // Written straight to SQLite by older versions: the replay must keep them.
-        set_task_goal(&conn, "tj-up", "legacy goal").unwrap();
-        add_task_external(&conn, "tj-up", "loom:t-legacy").unwrap();
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_events_session_time;
-             ALTER TABLE events_index DROP COLUMN session_id;
-             DELETE FROM schema_migrations WHERE version = 9;",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-
-        assert_eq!(
-            indexed_session_id(&conn, &stamped.event_id).as_deref(),
-            Some("sess-old")
-        );
-        assert_eq!(
-            active_task_for_session(&conn, ph, "sess-old")
-                .unwrap()
-                .as_deref(),
-            Some("tj-up")
-        );
-        let meta = task_metadata(&conn, "tj-up").unwrap().unwrap();
-        assert_eq!(meta.goal.as_deref(), Some("legacy goal"));
-        assert_eq!(meta.external.as_deref(), Some("loom:t-legacy"));
-    }
-
-    #[test]
-    fn upgrading_an_existing_db_links_corrections_on_the_next_ingest() {
-        let d = TempDir::new().unwrap();
-        let jsonl = d.path().join("events.jsonl");
-        let db = d.path().join("s.sqlite");
-        let ph = "feedfacefeedface";
-
-        let open_ev = make_open_event("tj-x", "Upgrade");
-        let wrong = make_text_event("Migration done (wrong)");
-        let mut corr = make_text_event("Migration NOT done");
-        corr.event_type = crate::event::EventType::Correction;
-        corr.corrects = Some(wrong.event_id.clone());
-        let mut f = std::fs::File::create(&jsonl).unwrap();
-        for e in [&open_ev, &wrong, &corr] {
-            write_event_line(&mut f, e);
-        }
-        drop(f);
-
-        // A pre-corrected_by database that has already indexed the whole log.
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE events_index DROP COLUMN corrected_by;
-             DELETE FROM schema_migrations WHERE version = 10;",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-
-        let corrected_by: Option<String> = conn
-            .query_row(
-                "SELECT corrected_by FROM events_index WHERE event_id = ?1",
-                rusqlite::params![wrong.event_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(corrected_by.as_deref(), Some(corr.event_id.as_str()));
-    }
-
-    #[test]
-    fn upgrading_wipes_packs_cached_as_whole_text() {
-        let d = TempDir::new().unwrap();
-        let db = d.path().join("s.sqlite");
-        let conn = open(&db).unwrap();
-        conn.execute_batch(
-            "INSERT INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count)
-             VALUES ('tj-x', 'compact', '# Old whole pack', '', 1);
-             DELETE FROM schema_migrations WHERE version = 12;",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open(&db).unwrap();
-        let cached: i64 = conn
-            .query_row("SELECT COUNT(*) FROM task_pack_cache", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(cached, 0);
-    }
-
-    #[test]
-    fn upgrading_an_existing_db_flags_old_bookkeeping_on_the_next_ingest() {
-        let d = TempDir::new().unwrap();
-        let jsonl = d.path().join("events.jsonl");
-        let db = d.path().join("s.sqlite");
-        let ph = "feedfacefeedface";
-
-        // Written before the writers set meta.kind: known by text alone.
-        let open_ev = make_open_event("tj-x", "Upgrade");
-        let mut marker = make_text_event("Conversation compacted at 2026-01-01T00:00:00Z; …");
-        marker.event_type = crate::event::EventType::Decision;
-        let mut switch = make_text_event("Model switched (user): opus → sonnet");
-        switch.event_type = crate::event::EventType::Constraint;
-        let real = make_text_event("Use SQLite");
-        let mut f = std::fs::File::create(&jsonl).unwrap();
-        for e in [&open_ev, &marker, &switch, &real] {
-            write_event_line(&mut f, e);
-        }
-        drop(f);
-
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE events_index DROP COLUMN bookkeeping;
-             DELETE FROM schema_migrations WHERE version = 11;",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-
-        let flagged: Vec<String> = conn
-            .prepare("SELECT event_id FROM events_index WHERE bookkeeping = 1 ORDER BY event_id")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let mut expected = vec![marker.event_id.clone(), switch.event_id.clone()];
-        expected.sort();
-        assert_eq!(flagged, expected);
-    }
-
-    #[test]
-    fn a_rebuild_by_an_older_binary_is_repaired_on_the_next_ingest() {
-        let d = TempDir::new().unwrap();
-        let jsonl = d.path().join("events.jsonl");
-        let ph = "feedfacefeedface";
-
-        let open_ev = make_open_event("tj-old", "Old binary");
-        let mut wrong = session_event("tj-old", "sess-1", "2026-01-01T00:00:01.000Z");
-        wrong.event_type = crate::event::EventType::Decision;
-        let mut corr = make_text_event("Not this");
-        corr.task_id = "tj-old".into();
-        corr.event_type = crate::event::EventType::Correction;
-        corr.corrects = Some(wrong.event_id.clone());
-        let amend = amend_event("tj-old", serde_json::json!({"goal": "g"}));
-        let mut f = std::fs::File::create(&jsonl).unwrap();
-        for e in [&open_ev, &wrong, &corr, &amend] {
-            write_event_line(&mut f, e);
-        }
-        drop(f);
-
-        let conn = open(d.path().join("s.sqlite")).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-
-        // A 0.29 server cannot parse the trailing amend, so it misses the
-        // marker and rebuilds: its rows lack the 0.30 columns, and it records
-        // the last event it could read.
-        conn.execute_batch(
-            "UPDATE events_index SET session_id = NULL, corrected_by = NULL, bookkeeping = 0;",
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE index_state SET last_indexed_event_id = ?1, updated_at = '2026-01-02T00:00:00.000Z'",
-            rusqlite::params![corr.event_id],
-        )
-        .unwrap();
-
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-
-        assert_eq!(
-            active_task_for_session(&conn, ph, "sess-1")
-                .unwrap()
-                .as_deref(),
-            Some("tj-old")
-        );
-        let corrected_by: Option<String> = conn
-            .query_row(
-                "SELECT corrected_by FROM events_index WHERE event_id = ?1",
-                rusqlite::params![wrong.event_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(corrected_by.as_deref(), Some(corr.event_id.as_str()));
-        assert_eq!(
-            ingest_new_events(&conn, &jsonl, ph).unwrap(),
-            0,
-            "once repaired, the projection is in sync again"
-        );
-    }
-
-    #[test]
-    fn upgrading_from_0_29_replays_the_log_exactly_once() {
-        let d = TempDir::new().unwrap();
-        let jsonl = d.path().join("events.jsonl");
-        let db = d.path().join("s.sqlite");
-        let ph = "feedfacefeedface";
-        let events = write_synthetic_log(&jsonl, 40);
-
-        // A 0.29 database (schema v008) that has indexed the whole log.
-        let conn = open(&db).unwrap();
-        ingest_new_events(&conn, &jsonl, ph).unwrap();
-        conn.execute_batch(
-            "DROP INDEX idx_events_session_time;
-             ALTER TABLE events_index DROP COLUMN session_id;
-             ALTER TABLE events_index DROP COLUMN corrected_by;
-             ALTER TABLE events_index DROP COLUMN bookkeeping;
-             ALTER TABLE events_index DROP COLUMN author;
-             DROP TABLE projection_state;
-             DELETE FROM schema_migrations WHERE version >= 9;",
-        )
-        .unwrap();
-        drop(conn);
-
-        let conn = open(&db).unwrap();
-        assert_eq!(ingest_new_events(&conn, &jsonl, ph).unwrap(), 40);
-        assert_eq!(ingest_new_events(&conn, &jsonl, ph).unwrap(), 0);
-
-        let authored: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM events_index WHERE author = 'user'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(authored, events.len() as i64);
-    }
-
-    #[test]
-    fn open_meta_goal_and_external_are_restored_by_a_rebuild() {
+    fn open_meta_goal_is_restored_by_a_rebuild() {
         let d = TempDir::new().unwrap();
         let jsonl = d.path().join("events.jsonl");
         let ph = "feedfacefeedface";
@@ -3176,7 +2600,6 @@ mod tests {
         open_ev.meta = serde_json::json!({
             "title": "Goal task",
             "goal": "Ship PKCE",
-            "external": ["loom:t-42", "github:#7"],
         });
         let mut f = std::fs::File::create(&jsonl).unwrap();
         write_event_line(&mut f, &open_ev);
@@ -3187,11 +2610,6 @@ mod tests {
 
         let meta = task_metadata(&conn, "tj-g").unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("Ship PKCE"));
-        assert_eq!(meta.external.as_deref(), Some("loom:t-42,github:#7"));
-        assert_eq!(
-            task_id_by_external(&conn, "loom:t-42").unwrap().as_deref(),
-            Some("tj-g")
-        );
     }
 
     fn amend_event(task_id: &str, meta: serde_json::Value) -> crate::event::Event {
@@ -3220,16 +2638,16 @@ mod tests {
             &mut f,
             &amend_event("tj-am", serde_json::json!({"goal": "second goal"})),
         );
+        // The same amend twice, and one for a task that does not exist: neither may break ingest.
         for _ in 0..2 {
             write_event_line(
                 &mut f,
-                &amend_event("tj-am", serde_json::json!({"external_add": ["beads:x"]})),
+                &amend_event("tj-am", serde_json::json!({"goal": "second goal"})),
             );
         }
-        // An amend for a task that does not exist must not break ingest.
         write_event_line(
             &mut f,
-            &amend_event("tj-ghost", serde_json::json!({"external_add": ["beads:y"]})),
+            &amend_event("tj-ghost", serde_json::json!({"goal": "orphan goal"})),
         );
         drop(f);
 
@@ -3240,7 +2658,6 @@ mod tests {
 
         let meta = task_metadata(&conn, "tj-am").unwrap().unwrap();
         assert_eq!(meta.goal.as_deref(), Some("second goal"));
-        assert_eq!(meta.external.as_deref(), Some("beads:x"));
 
         let indexed: i64 = conn
             .query_row(
@@ -3368,5 +2785,138 @@ mod tests {
         upsert_task_from_event(&conn, &c2, "ph").unwrap();
 
         assert_eq!(count_open_children(&conn, "p").unwrap(), 1); // only c2
+    }
+
+    fn seed_pack_cache(conn: &Connection, ids: &[&str]) {
+        for id in ids {
+            conn.execute(
+                "INSERT INTO task_pack_cache(task_id, mode, text, generated_at, source_event_count)
+                 VALUES (?1, 'compact', 'x', '2026-01-01T00:00:00Z', 1)",
+                rusqlite::params![id],
+            )
+            .unwrap();
+        }
+    }
+
+    fn cached_packs(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM task_pack_cache", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn open_in_line(conn: &Connection, id: &str, line: Option<&str>, kind: &str) {
+        let mut e = make_open_event(id, id);
+        e.meta = serde_json::json!({"title": id, "kind": kind, "parent_id": line});
+        upsert_task_from_event(conn, &e, "ph").unwrap();
+    }
+
+    #[test]
+    fn a_decision_in_one_task_clears_the_cached_briefs_of_its_line() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        open_in_line(&conn, "line", None, "line");
+        open_in_line(&conn, "a", Some("line"), "task");
+        open_in_line(&conn, "b", Some("line"), "task");
+        open_in_line(&conn, "elsewhere", None, "task");
+        seed_pack_cache(&conn, &["a", "b", "line", "elsewhere"]);
+
+        let decision = crate::event::Event::new(
+            "a",
+            crate::event::EventType::Decision,
+            crate::event::Author::Agent,
+            crate::event::Source::Cli,
+            "Use one font".into(),
+        );
+        index_event(&conn, &decision).unwrap();
+
+        let left: Vec<String> = conn
+            .prepare("SELECT task_id FROM task_pack_cache")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(left, ["elsewhere"]);
+    }
+
+    #[test]
+    fn amend_moves_a_task_to_another_line_and_clears_both_caches() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        open_in_line(&conn, "line-a", None, "line");
+        open_in_line(&conn, "line-b", None, "line");
+        open_in_line(&conn, "t", Some("line-a"), "task");
+        seed_pack_cache(&conn, &["line-a", "line-b"]);
+
+        let amend = amend_event("t", serde_json::json!({"parent_id": "line-b"}));
+        upsert_task_from_event(&conn, &amend, "ph").unwrap();
+
+        assert_eq!(parent_of(&conn, "t").unwrap().as_deref(), Some("line-b"));
+        assert_eq!(cached_packs(&conn), 0, "old and new line packs are rebuilt");
+    }
+
+    #[test]
+    fn amend_with_null_parent_leaves_the_line() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+        open_in_line(&conn, "line-a", None, "line");
+        open_in_line(&conn, "t", Some("line-a"), "task");
+        seed_pack_cache(&conn, &["line-a"]);
+
+        // No `parent_id` key: the line stays.
+        let goal_only = amend_event("t", serde_json::json!({"goal": "g"}));
+        upsert_task_from_event(&conn, &goal_only, "ph").unwrap();
+        assert_eq!(parent_of(&conn, "t").unwrap().as_deref(), Some("line-a"));
+
+        let leave = amend_event("t", serde_json::json!({"parent_id": null}));
+        upsert_task_from_event(&conn, &leave, "ph").unwrap();
+        assert_eq!(parent_of(&conn, "t").unwrap(), None);
+        assert_eq!(cached_packs(&conn), 0, "the line it left is rebuilt");
+    }
+
+    #[test]
+    fn amend_parent_is_rebuilt_from_the_log() {
+        let d = TempDir::new().unwrap();
+        let jsonl = d.path().join("events.jsonl");
+        let mut f = std::fs::File::create(&jsonl).unwrap();
+        for (id, meta) in [
+            ("line-a", serde_json::json!({"title": "A", "kind": "line"})),
+            ("line-b", serde_json::json!({"title": "B", "kind": "line"})),
+            (
+                "t",
+                serde_json::json!({"title": "T", "parent_id": "line-a"}),
+            ),
+        ] {
+            let mut e = make_open_event(id, id);
+            e.meta = meta;
+            write_event_line(&mut f, &e);
+        }
+        write_event_line(
+            &mut f,
+            &amend_event("t", serde_json::json!({"parent_id": "line-b"})),
+        );
+        drop(f);
+
+        let conn = open(d.path().join("fresh.sqlite")).unwrap();
+        rebuild_state(&conn, &jsonl, "ph").unwrap();
+
+        assert_eq!(parent_of(&conn, "t").unwrap().as_deref(), Some("line-b"));
+    }
+
+    #[test]
+    fn same_millisecond_tie_picks_the_later_write() {
+        let d = TempDir::new().unwrap();
+        let conn = open(d.path().join("s.sqlite")).unwrap();
+
+        // Two open tasks, one session, one identical timestamp string.
+        for id in ["tj-first", "tj-second"] {
+            let mut e = make_open_event(id, id);
+            e.timestamp = "2026-01-01T00:00:00.000Z".into();
+            crate::session_id::stamp_session_id(&mut e.meta, Some("s1"));
+            upsert_task_from_event(&conn, &e, "ph").unwrap();
+            index_event(&conn, &e).unwrap();
+        }
+
+        let active = active_task_for_session(&conn, "ph", "s1").unwrap();
+        assert_eq!(active.as_deref(), Some("tj-second"));
     }
 }

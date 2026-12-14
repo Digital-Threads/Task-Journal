@@ -45,7 +45,7 @@ impl JsonlWriter {
     }
 
     pub fn append(&mut self, event: &Event) -> anyhow::Result<()> {
-        let mut line = serde_json::to_string(event).context("serialize event")?;
+        let mut line = line_of(event)?;
         line.push('\n');
         let mut guard = self.lock.write().context("acquire exclusive file lock")?;
 
@@ -64,6 +64,33 @@ impl JsonlWriter {
         Ok(())
     }
 
+    /// Appends `events` as one block under a single exclusive lock and
+    /// fsyncs it before the lock is released, so no concurrent writer can put
+    /// its lines inside the block.
+    pub fn append_all(&mut self, events: &[Event]) -> anyhow::Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let mut block = String::new();
+        for event in events {
+            block.push_str(&line_of(event)?);
+            block.push('\n');
+        }
+        let mut guard = self.lock.write().context("acquire exclusive file lock")?;
+
+        if ends_without_newline(&mut guard).context("check the log's last byte")? {
+            guard
+                .write_all(b"\n")
+                .context("terminate a torn last line")?;
+        }
+        guard
+            .write_all(block.as_bytes())
+            .context("write event lines")?;
+        guard.sync_all().context("fsync events file")?;
+
+        Ok(())
+    }
+
     /// Appends `event` unless `seen` finds it in the log's last 16 KiB, read
     /// under the same exclusive lock as the write — two hooks firing for one
     /// event cannot both miss each other. Returns whether it appended.
@@ -74,7 +101,7 @@ impl JsonlWriter {
     ) -> anyhow::Result<bool> {
         const TAIL: u64 = 16 * 1024;
 
-        let mut line = serde_json::to_string(event).context("serialize event")?;
+        let mut line = line_of(event)?;
         line.push('\n');
         let mut guard = self.lock.write().context("acquire exclusive file lock")?;
 
@@ -131,6 +158,12 @@ fn ends_without_newline(file: &mut File) -> std::io::Result<bool> {
     Ok(last[0] != b'\n')
 }
 
+/// The log line of `event`, its secrets masked: every write goes through
+/// here, so nothing reaches the journal unmasked (see [`crate::redact`]).
+fn line_of(event: &Event) -> anyhow::Result<String> {
+    serde_json::to_string(&crate::redact::event(event)).context("serialize event")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +178,25 @@ mod tests {
             Source::Cli,
             text.into(),
         )
+    }
+
+    #[test]
+    fn every_way_of_writing_masks_secrets() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let key = "AKIAIOSFODNN7EXAMPLE";
+
+        let mut w = JsonlWriter::open(&path).unwrap();
+        w.append(&sample_event(&format!("one {key}"))).unwrap();
+        w.append_all(&[sample_event(&format!("two {key}"))])
+            .unwrap();
+        w.append_unless(&sample_event(&format!("three {key}")), |_| false)
+            .unwrap();
+        drop(w);
+
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(!body.contains(key), "{body}");
+        assert_eq!(body.matches(crate::redact::MASK).count(), 3, "{body}");
     }
 
     #[test]
@@ -209,6 +261,42 @@ mod tests {
         let texts: Vec<&str> = parsed.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(texts, ["whole", "after crash"], "file:\n{body}");
         assert!(body.ends_with('\n'));
+    }
+
+    #[test]
+    fn append_all_keeps_a_batch_together() {
+        // Two writers append a batch of 50 each at once: the log holds two
+        // unbroken runs, never one batch's lines inside the other's.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("events.jsonl");
+
+        let writers: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|batch| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let events: Vec<Event> = (0..50)
+                        .map(|i| sample_event(&format!("{batch} {i}")))
+                        .collect();
+                    JsonlWriter::open(&path)
+                        .unwrap()
+                        .append_all(&events)
+                        .unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+
+        let body = std::fs::read_to_string(&path).unwrap();
+        let batches: Vec<String> = body
+            .lines()
+            .map(|l| serde_json::from_str::<Event>(l).unwrap().text[..1].to_string())
+            .collect();
+        assert_eq!(batches.len(), 100);
+        let switches = batches.windows(2).filter(|w| w[0] != w[1]).count();
+        assert_eq!(switches, 1, "{batches:?}");
     }
 
     #[test]

@@ -75,7 +75,7 @@ fn bench_pack_assemble_cold(c: &mut Criterion) {
             b.iter(|| {
                 // Invalidate the cache so each iteration is a cold compute.
                 conn.execute("DELETE FROM task_pack_cache", []).unwrap();
-                pack::assemble(&conn, "tj-b000", pack::PackMode::Compact).unwrap();
+                pack::assemble(&conn, "tj-b000", pack::PackMode::Brief).unwrap();
             });
         });
     }

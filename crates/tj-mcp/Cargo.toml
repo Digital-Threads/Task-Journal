@@ -16,7 +16,6 @@ name = "task-journal-mcp"
 path = "src/main.rs"
 
 [dependencies]
-# Lean: the MCP server doesn't embed yet, so it skips the model2vec backend.
 tj-core = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
@@ -27,11 +26,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = { workspace = true }
 ulid = { workspace = true }
-chrono = { workspace = true }
 rusqlite = { workspace = true }
 clap = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = { workspace = true }
-rmcp = { version = "0.3", features = ["server", "client", "transport-io", "macros", "schemars"] }
+dunce = { workspace = true }
+rmcp = { version = "3.13", features = ["server", "client", "transport-io", "macros", "schemars"] }

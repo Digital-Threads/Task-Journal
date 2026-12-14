@@ -7,6 +7,268 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-14
+
+Task Journal now keeps the journal by itself. Inside Claude Code the mod reads the
+session at the moments that matter and writes the decisions, rejections and
+findings with their reasons; the agent is no longer asked to write while it works.
+Tasks can be grouped into lines, every decision carries a passport, and an agent
+that attaches to a task gets a brief of where the work stopped. Classic hooks, the
+classifier and everything that only served them are gone.
+
+### Upgrading
+- **Remove the old hooks.** If an older `install-hooks` wrote hooks into
+  `~/.claude/settings.json` or `~/.codex/hooks.json`, run `task-journal doctor
+  --fix`. It copies each changed file to `<file>.bak-<YYYYMMDDHHMMSS>` and leaves
+  other entries alone.
+- **The journal from before 1.0 stays readable.** Nothing is deleted or moved.
+  `task_search` with `archive=true` and `task-journal search --archive` search it,
+  the old logs of the project's git worktrees included; with no hit there, every
+  old log, so a worktree removed before 1.0 is found too; such a hit says it may
+  be another project's (`--archive --all-projects` searches every old log at
+  once). A hit's title is its task's, on one line.
+  `task_pack` reads an old task id from it, whichever old log holds it. `task-journal archive` packs it
+  into `<data dir>/archive-<date>.tar.gz` and checks the archive. Add `--delete`
+  only after you close the Claude Code and Codex sessions that still run an older
+  version; it removes the old files only if the check passed.
+- **The plugin's mod needs Claude Code 2.1.346 or newer.** On an older one, add the
+  server by hand and the agent keeps the journal by hand.
+
+### Added
+- **Lines.** A line groups the tasks of one ongoing piece of work, such as a template
+  factory with one task per template. A line is a task opened with `kind: "line"`
+  (`create --kind line`). A task joins one with `line=<id>` (`create --line`) or
+  later with `task_move` or `task-journal move --line` (`--no-line` takes it out).
+  A decision on a line shows in the brief of every task in it. A session works in
+  a task, never in the line itself. A line belongs to the project it was opened
+  in: naming it from another folder fails with the journal that was searched.
+- **Capture at key moments.** The mod asks the session's own model to read the
+  conversation after a successful `git commit`, `gh pr create` or `gh pr merge`, a
+  check that failed and later passed, every third prompt of yours, and a
+  compaction. A check run in a pipe or a chain (`cargo test 2>&1 | tail`) counts
+  too, by what it printed: with neither a failure nor a pass in its output (cut
+  off by `| head`), it counts as neither. The answer goes through the new `task-journal capture`, which drops
+  entries without a passport and ones already recorded; an entry with a field of
+  the wrong type is dropped alone, its reason masked like its text, and a new task
+  of which nothing is kept is not opened, nor the new line it named. A close the
+  capture writes gets the branch, commit and PR of the checkout only within 15
+  minutes of its segment's end. A rewind drops the files, commits and PRs gathered
+  since the last capture from the next one's facts; the capture still reads the
+  turns kept. A compaction that finds a capture under way waits for it, and starts
+  no second one at once if it failed. A session can move between
+  tasks, and each entry goes to its own task; new tasks of one capture that name
+  the same new line share it. The model is asked for a checkpoint on every task
+  whose work moved in the segment (an entry, a change, a commit), with entries or
+  without, and to write a decision as the call itself, with what was done for it
+  in the checkpoint. The model also gets the facts of the segment: the files read or
+  changed, the commits made (from `git commit` output) and the pull requests opened
+  (from `gh` output); it links each entry to the ones it is about, and gives each
+  decision and rejection, and each new task in a line, a topic in the user's
+  language. The mod shows no message about a write. The switch is
+  `userConfig.capture`, on by default.
+- **`task-journal captures`** lists the latest captures of the project: when, which
+  session, how many entries went to which tasks, each dropped entry with its
+  reason, and the captures that failed and why (`--all-projects`, `--json`). Every
+  run of `capture` is noted in `v2/captures/<hash>.jsonl`; the mod notes a capture
+  that failed before the write with `capture --failed`, and logs each dropped
+  entry. A reply with no capture JSON is noted with its start: up to 200
+  characters, cut at a space. A rule of a line that came without a mark is
+  listed as a `rule without a mark`.
+- **The tail of a session.** When a session ends or `/clear` runs before the last
+  capture, the mod keeps the tail and captures it later: at once after `/clear`, at
+  the next start in the same project after a session end. A tail older than 7
+  days is dropped, and so is one whose capture failed 3 times (each try is a
+  model call).
+- **Attaching a session to its task.** On a session's first prompt (typed, sent
+  from a phone, or handed over by an Agent SDK host to a session an app draws),
+  `task-journal candidates` lists up to 8 open tasks and lines by branch name,
+  words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
+  picks one or none. With none, the first capture opens a task. A task the agent
+  opens with `task_create` becomes the session's task by the id the server
+  answered, after a `/clear` too.
+- **A session nobody sees stays out of the journal.** In a session no terminal,
+  app or phone draws (a plain `claude -p` run, a script on the Agent SDK) the mod
+  picks no task, sends no brief, captures nothing and keeps no tail of it; the
+  rules of a file still come with it. It leaves the stored tails of other
+  sessions alone too: a run that short may end before their capture. Once an
+  app attaches to such a session, the mod works there as in any other.
+- **The brief.** `task-journal brief` (`pack` stays as an alias) and `task_pack`
+  print where the work stopped and what is next, the rules of the line, the
+  decisions and rejections of the line's other tasks, and the task's history with
+  the latest 15 entries in full; of its checkpoints, the history keeps the
+  latest only (`full` keeps them all), and each line of an entry's passport is cut
+  at 500 characters (`full` keeps it whole). Its first line gives the task's title, id
+  and status. The line's rules about the task's topic or files
+  come in full with their why and their mark, as many as fit, and the rest of them
+  by their first sentence with their mark; the rules with no mark come by their
+  first sentence, and the rules of other topics are counted by topic on one line
+  (`task_pack` on the line gives them all). A task with no topic yet gets every
+  other rule by its first sentence, after those, in the room they leave. Marking
+  a rule never pushes another out of the brief. "From other tasks" lists the decisions and rejections of the
+  line's other tasks, open or closed, of the same topic or about the same files,
+  newest first. The brief of a line groups its tasks by topic. The brief is at most
+  12,000 characters; `full` is at most 32 KiB. The mod puts it in the prompt's
+  context on the first prompt, after a capture moves the session to another task,
+  and after a compaction. It stays out of the system prompt, so the prompt cache is
+  not broken. A session that comes back to a task whose brief it read gets only
+  the entries written since (`brief --since`), the other tasks' new decisions
+  among them, or one line when there are none;
+  after a compaction or on resume it gets the whole brief again, and so it does
+  from a program too old for `--since`. A brief cached by
+  another version of the program, or on another day, is rendered again.
+- **A passport on decisions.** A `decision` or a `rejection` carries what was
+  decided, why (`why`), who decided (`decided_by`: `user`, `agent` or `together`),
+  and when. It can carry the options weighed (`alternatives`), what it grew out of
+  (`grew_from`), files, commits, pull requests (`prs`) and the decision it replaces
+  (`supersedes`), which it retires as a `supersede` entry does. On a call the user
+  made it can keep the user's own words (`quote`, cut at 300 characters). A
+  capture also stores the place in the conversation. `event_add` takes all of
+  these fields; `task-journal event` takes the same ones except `files` and
+  `commits`.
+- **Marks and topics.** A decision or a rejection carries a mark: the files and
+  folders it governs (from the project root; a folder ends with `/`; a full path
+  in the project, through a symbolic link too, is kept from the root of its
+  working copy, a git worktree's own root for a file in one; a path never points
+  inside a worktree's folder, since a worktree can be deleted: a path into a
+  worktree inside the project is kept from that worktree's root, and so is one
+  in a tail captured after its worktree was removed) and a topic of one or two lowercase
+  words. A task in a line has a topic too; the capture gives one to a task in a
+  line that has none yet. The capture sets them; `event_add` takes `topic`, `task-journal event` takes `--topic`, and
+  `task-journal mark <id> --files a,b/ --topic t` marks an entry already written
+  (an `amend` entry; the newest mark wins) or gives a task its topic.
+- **A line's rule at the moment of work.** A decision or a rejection of a line is a
+  rule for its tasks. When the agent reads or changes a file a marked rule governs
+  (Read, Edit, Write or NotebookEdit), the mod adds the rule after the tool's
+  result: its line, the whole text, the why and the id, at most 5 rules and 4,000
+  characters per call. Each rule comes once per conversation and again after a
+  compaction; a subagent has its own count. The user does not see the note, and a
+  rule never blocks a call. The mod reads the rules from the new `task-journal
+  rules` once, and again after the journal is written: by a capture, a journal
+  tool or a `task-journal` command the agent runs with its Bash tool (a command
+  you run in your own terminal is not seen). A file reached through a symbolic
+  link to the project's root (or above it) that the session's folder was opened
+  by, or on Windows with its drive letter in another case, gets its rules too, and
+  so does a file in another worktree of the project: `rules` lists the root of
+  every working copy, a worktree inside the project in each spelling of its root
+  too, and the mod reads a file from the deepest root it is under.
+- **A `checkpoint` entry.** It records where the work stopped and the next step.
+  The brief says on which day the latest one was recorded, how many days ago, and
+  how many entries the task got after it.
+- **`task-journal why <file, commit, PR or tracker id>`** lists the tasks about it,
+  each with its goal and line, then the decisions and rejections about it, newest
+  first, each with its why: the ones that have it in their refs or their mark (a
+  path from the project root; a full path in the project, or a path from the
+  folder you are in, is asked from the root; a file inside a folder they name; a
+  bare file name wherever it is; a commit by 7 digits or more; a PR by number or
+  URL) or name it in their text (a PR as `#71` or `PR 71`, a commit by its hash,
+  a file by its name or path as a whole word, or by its end there). The
+  agent gets the same from `task_search` with `about`, each task with its line.
+- **`task-journal decisions`** lists decisions and rejections, newest first;
+  `--by agent` shows the calls the agent made without the user, to review them;
+  `--rules` lists only the lines' own, and `--unmarked` every one with no mark,
+  past the default limit of 20.
+  `--since` takes a day or a time, `--all-projects` reads every project.
+- **Secrets stay out of the journal.** Before an entry is written, keys and
+  tokens of known formats (AWS, GitHub, GitLab, Slack, Anthropic, OpenAI, Stripe,
+  Google, npm, JWT), private keys, the password in `scheme://user:password@`, a
+  Bearer or Basic authorization, and the value after names such as `password=`,
+  `api_key:`, `SECRET_KEY=` or `--token` become `[redacted]`. A value after such a
+  name stays only when it is clearly no secret: a keyword (`undefined`,
+  `required`), a lowercase word of up to 16 letters, a reference
+  (`process.env.SESSION_SECRET`, `$GITHUB_TOKEN`, `accessToken`), a number of up
+  to 4 digits or a longer one after a name that counts (`max_tokens`), or a path
+  or URL after a name that holds one (`SECRET_FILE=/run/secrets/db`), whose own
+  secrets are still masked.
+  `export` in `md`, `json` and `html` masks entries written before this, and
+  writes the home folder as `~`; `export --format sqlite` stays a full copy.
+- **A band above the prompt** shows the session's task and its line.
+- **`task-journal archive`** packs the pre-1.0 journal and checks the archive;
+  `--delete` removes the old files only after the check passed. A data folder
+  with only empty old folders has nothing to archive.
+- **`task-journal doctor --fix`** removes the `task-journal` hooks older versions
+  left in `~/.claude/settings.json` and `~/.codex/hooks.json`. `doctor` also says
+  whether an old journal folder exists.
+- **`list --tree`** shows lines with their tasks.
+- **For the mod:** `task-journal state`, `candidates`, `capture`, `excerpt` and
+  `rules`, with one-line JSON output.
+
+### Changed
+- **A new store, `<data dir>/v2/`.** New entries go to `v2/events/<hash>.jsonl`, with
+  `v2/state/<hash>.sqlite` derived from it. The schema starts again from one base
+  migration, events carry `schema_version` `2.0`, and `state` prints `tj-state/2`.
+  History in the new store starts fresh.
+- **A linked git worktree uses its main checkout's journal,** so one task is not
+  split in two when the work moves to a worktree.
+- **The server's instructions depend on the client.** The server the plugin starts
+  (the plugin sets `TASK_JOURNAL_MOD=1` on it), on Claude Code 2.1.346 and newer,
+  tells the agent the journal keeps itself: read it when you ask why, write only on
+  request. A server added by hand, and every other client, gets the manual flow:
+  open a task, record as you go, close with an outcome.
+- **Six MCP tools:** `task_search`, `task_pack`, `task_create`, `event_add`,
+  `task_close`, and the new `task_move`, which puts a task in a line or takes it
+  out. `task_search` gets `archive` and `about` and loses `module`;
+  `task_create` gets `kind`, loses `modules`, and `parent` is now `line`; `event_add` gets the
+  passport fields (`quote` among them), `files` and `commits`; `task_close` loses
+  `module_notes`.
+- **A parent can only be a line,** and a line has no parent.
+- **`state` and `event` lose options.** `state` has no `archive` or `modules`;
+  `event` has no `--suggested` or `--origin`.
+- **`migrate-project` moves only `events/` and `state/`.**
+- **`ingest-hook` is kept as a hidden command that does nothing,** so hooks left by
+  an older `install-hooks` do not fail before `doctor --fix` removes them.
+- **Rust 1.89 or newer** is needed to build (it was 1.88).
+
+### Removed
+- **The classic hooks and what ran on them:** `install-hooks`, the classifier,
+  nudges and reminders, push-recall, the toast about a write, the status line, and
+  the `TJ_PLUGIN_HOOKS`, `TJ_MOD_ACTIVE` and `TJ_IN_CLASSIFIER` variables. The mod
+  settings `nudge_after_turns` and `distill_on_compact` are gone too. `hooks.json`
+  only registers the mod.
+- **Modules, the project chronicle, global memory and embeddings:** the `module`
+  command, `memory_note`, the `module_*` tools, `embed`, `ask`, `recall`,
+  `remember`, `preferences`, `consolidate`, `dream` and the LLM helpers.
+- **Commands for reading by a person:** `ui` and the terminal interface, `stats`,
+  `rejected`, `export-pr`, `check`, `gaps`, `export-memory`, `statusline`.
+- **Bookkeeping commands:** `capture` in its old form, `artifact-add`, `stale`,
+  `pending`, `pending-gc`, `cleanup-noise`, `goal`, `external`, `reclassify`,
+  `backfill`, `complete`, `classify-worker`, `nudge`, `recall-hook`, and the
+  `pack --external` flag. A goal is set when a task is created; a change of course
+  is a decision.
+- **MCP tools:** `task_check`, `artifact_add`, `memory_note`, `module_list`,
+  `module_page`, `module_save`, `module_link` and `module_backfill_candidates`.
+- **From the plugin:** the slash commands, the `task-journal-distiller` agent and
+  the `rejected` skill. The `task-journal` skill is rewritten for the new model.
+- **Completeness scores and honesty scores,** and the `[?]` and `unconfirmed`
+  marks in the brief.
+- **The entry type `hypothesis`** (record such a thing as a `finding`), the status
+  `suggested`, the authors `classifier` and `hook`, and the sources `hook`, `dream`
+  and `manual`.
+- **The Loom binding.**
+- **Dependencies** `ureq`, `model2vec-rs` (and the `embed` feature), `mockito`,
+  `ratatui` and `crossterm`, `fd-lock` from the CLI, and the CI jobs for
+  `--no-default-features`.
+
+### Fixed
+- **The MCP server exits when Claude Code stops it,** even while the client keeps
+  its input open; it used to stay behind.
+- **`task-journal candidates` run in a terminal answers at once** instead of
+  waiting for input that never comes.
+- **Auto mode no longer refuses the journal's writes.** The mod used to add
+  `session_id` to a journal call after auto mode had checked it, and auto mode
+  refuses a call a hook changed. The mod now leaves every call as the agent wrote
+  it and names the session id in the system prompt, so the agent passes it as
+  `session_id` to `task_create`, `event_add` and `task_close`; left out, the server
+  takes it from its environment, as before.
+- **On Windows, reading the journal no longer fails while another process writes
+  to it.** A write locks the log file, and Windows refuses to read a locked file,
+  so a session could fail with os error 33 while another one recorded. A read now
+  waits for the write to finish, for 5 seconds at most.
+- **Dependencies with published security advisories are updated:** `rusqlite` 0.41
+  (`libsqlite3-sys` 0.39), `rmcp` 3.13 and `serde_json` 1.0.157. `url` left the
+  tree together with `ureq`. `cargo audit` finds no vulnerabilities.
+- **A full file path in an entry keeps its leading `/`** in the index; it was cut
+  off, so `why` could miss the entry by its refs.
+
 ## [0.32.0] - 2026-11-06
 
 Less noise in the agent's context. Measured on 300 sessions: push-recall was

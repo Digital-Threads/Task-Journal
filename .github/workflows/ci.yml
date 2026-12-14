@@ -43,31 +43,45 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  msrv:
-    name: msrv (rust 1.88)
+  mod:
+    name: mod (claude plugin validate + test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.88
-        # The action tag IS the toolchain version installed; @1.88 pins MSRV.
+      - name: Install Claude Code
+        # The lowest version plugin.json's engines admits: the mod is checked
+        # against the oldest Claude Code it claims to run on.
+        run: npm install -g @anthropic-ai/claude-code@2.1.346
+
+      - name: claude plugin validate --strict
+        run: claude plugin validate --strict plugin
+
+      - name: claude plugin test
+        run: claude plugin test plugin
+
+  msrv:
+    name: msrv (rust 1.89)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust 1.89
+        # The action tag IS the toolchain version installed; @1.89 pins MSRV.
         # (Dependabot bumped this to @1.100 in #17, which tries to install a
         # non-existent rust 1.100.0 — revert to the real MSRV.)
-        uses: dtolnay/rust-toolchain@1.88
+        uses: dtolnay/rust-toolchain@1.89
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: msrv-1.88
+          key: msrv-1.89
 
-      # MSRV is guaranteed only for the lean build. The model2vec `embed`
-      # feature (on by default) pulls tokenizers/hf-hub, which track a newer
-      # toolchain; it's exercised by the stable `test` jobs instead.
-      - name: cargo build (MSRV, lean)
-        run: cargo build --workspace --all-targets --no-default-features
+      - name: cargo build (MSRV)
+        run: cargo build --workspace --all-targets
 
-      - name: cargo test (MSRV, lean)
-        run: cargo test --workspace --all-targets --no-default-features
+      - name: cargo test (MSRV)
+        run: cargo test --workspace --all-targets
 
   audit:
     name: cargo-audit (security advisories)
