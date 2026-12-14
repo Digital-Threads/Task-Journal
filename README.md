@@ -133,6 +133,13 @@ a session when the next one starts in the same project. A tail older than 7 days
 dropped. The switch is `userConfig.capture` (on by default); there are no other
 settings.
 
+**Cost.** Each capture is one more request to the session's model, billed like the
+session's own: a fork that reads the conversation since the last capture and reuses
+the session's prompt cache, or, for a stored tail, a separate request with that part
+of the transcript. Captures run only at the moments above, never when nothing
+happened since the last one, and show in `/cost`. With `userConfig.capture` off there
+are none; the brief and the file rules stay.
+
 Every capture is noted, the ones that failed too. `task-journal captures` lists the
 latest of the project: when, which session, how many entries went to which tasks,
 each dropped entry with its reason, and why a capture failed (`--all-projects` for
