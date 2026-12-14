@@ -826,6 +826,25 @@ describe('capturing the conversation', () => {
     expect(String(seen.forks[0]?.prompt)).toMatch(/files: \(10 earlier\), f11\.rs, .*, f49\.rs, f0\.rs\n/)
   })
 
+  // The kit cannot answer a load that goes through (`{ id }` is core's alone),
+  // so only a load that is vetoed is driven here: it keeps every fact.
+  test('a rewind a hook vetoes keeps the facts of the turns before it', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    tools(on)
+    on('session.load', () => ({ skip: 'held' }))
+    await $.session.start(START)
+    await submit($)
+    await read($, '/work/kept.rs')
+    await endTurn($, 'An answer that stays')
+
+    expect(await $.session.load({ id: 'session-1', messages: [] } as never)).toEqual({ skip: 'held' })
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(String(seen.forks[0]?.prompt)).toContain('kept.rs')
+  })
+
   test('a failing then passing test run triggers a capture', async ($, on) => {
     const seen = attach(on, { active: () => TASK })
     let isFixed = false

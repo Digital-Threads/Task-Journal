@@ -716,6 +716,23 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A rewind keeps the session's id. The memory in `$.state` goes back with the
+  // conversation; the facts this module took from the turns it undid do not,
+  // so they are dropped. A load that binds another session is read again by
+  // `current`, as any change of id is.
+  on('session.load', async ($, e, next) => {
+    const before = await $.session.id()
+    const loaded = await next(e)
+    if (loaded.skip === undefined && loaded.id === before) {
+      mod.files.clear()
+      mod.commits.clear()
+      mod.prs.clear()
+      mod.lastAnswer = ''
+    }
+
+    return loaded
+  })
+
   // Only the store is written here: the hook has about a second and a half, and
   // nothing started now would outlive it.
   on('session.end', async ($, e, next) => {
