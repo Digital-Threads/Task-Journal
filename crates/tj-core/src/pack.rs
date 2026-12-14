@@ -362,9 +362,19 @@ fn history(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // A brief keeps the latest checkpoint only: each one says where the work
+    // stopped, and the latest says it now.
+    let latest = rows
+        .iter()
+        .rev()
+        .find(|(_, _, ty, _)| ty == "checkpoint")
+        .map(|(id, ..)| id.clone());
 
     let mut entries = Vec::with_capacity(rows.len());
     for (id, ts, ty, detail) in rows {
+        if mode == PackMode::Brief && ty == "checkpoint" && Some(&id) != latest.as_ref() {
+            continue;
+        }
         let text = event_text(conn, &id)?;
         let one_line = text
             .replace('\n', " ")
@@ -484,7 +494,8 @@ fn files_meet(a: &[String], b: &[String]) -> bool {
 /// first. A brief gives in full, with why, the rules about the task's topic
 /// or files; by first sentence the rules with no mark; and counts the rules
 /// of other topics on one line, or, for a task with no topic yet, gives them
-/// by first sentence too. Full gives every rule in full with its mark.
+/// by first sentence after the others, in the room the others leave. Full
+/// gives every rule in full with its mark.
 fn render_line_decisions(
     conn: &Connection,
     task_id: &str,
@@ -534,6 +545,8 @@ fn render_line_decisions(
     // the full one where there is room for it.
     let mut about: Vec<(String, String)> = Vec::new();
     let mut unmarked = Vec::new();
+    // A task with no topic yet: the rules of the line's topics, last.
+    let mut rest = Vec::new();
     let mut others: HashMap<String, usize> = HashMap::new();
     for (id, text, detail) in rows {
         let p = passport::read(&parse_detail(detail).meta);
@@ -565,7 +578,7 @@ fn render_line_decisions(
         } else {
             // A task with no topic yet has no other topics: every rule
             // reaches it, by its first sentence.
-            unmarked.push(format!("- {id} {}{label}{by}\n", headline(&text)));
+            rest.push(format!("- {id} {}{label}{by}\n", headline(&text)));
         }
     }
 
@@ -582,17 +595,23 @@ fn render_line_decisions(
         format!("Other topics: {list}; task_pack(\"{line_id}\") gives them all.\n")
     };
 
-    let note = match mode {
-        PackMode::Brief => format!(
+    let note = match (mode, &topic) {
+        (PackMode::Brief, Some(_)) => format!(
             "In full: the rules about this task's topic or files, as many as fit; by \
-             their first sentence: the rest. All in full: task_pack(\"{line_id}\")\n"
+             their first sentence: the rest of them and the rules with no mark; the rules \
+             of other topics are only counted. All in full: task_pack(\"{line_id}\")\n"
         ),
-        PackMode::Full => String::new(),
+        (PackMode::Brief, None) => format!(
+            "In full: the rules about this task's files, as many as fit; by their first \
+             sentence: every other rule. All in full: task_pack(\"{line_id}\")\n"
+        ),
+        (PackMode::Full, _) => String::new(),
     };
 
     // Every rule first gets its short line; what room is left turns the rules
     // about the task into full ones, newest first. Marking a rule so never
-    // pushes another out of the brief.
+    // pushes another out of the brief. The rules of the line's topics for a
+    // task with no topic come last, in the room left after that.
     let room = mode
         .cap(BRIEF_LINE_DECISIONS_CAP)
         .saturating_sub(mode.size(&note) + mode.size(&other_topics));
@@ -611,6 +630,7 @@ fn render_line_decisions(
         }
     }
     items.extend(unmarked);
+    items.extend(rest);
 
     let list = if items.is_empty() {
         String::new()
@@ -1442,6 +1462,38 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_keeps_only_the_latest_checkpoint_in_its_history() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        let mut ids = Vec::new();
+        for i in 0..4 {
+            let cp = ev_at(
+                "tj-t",
+                EventType::Checkpoint,
+                &format!("Step {i} done"),
+                1 + i,
+            );
+            ids.push(cp.event_id.clone());
+            put(&conn, &cp);
+        }
+        put(&conn, &ev_at("tj-t", EventType::Decision, "A call", 2));
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap().text;
+        let brief = section(&brief, "History");
+        assert!(brief.contains("A call"), "{brief}");
+        assert!(brief.contains(&ids[3]), "{brief}");
+        for id in &ids[..3] {
+            assert!(!brief.contains(id.as_str()), "{brief}");
+        }
+
+        let full = assemble(&conn, "tj-t", PackMode::Full).unwrap().text;
+        let full = section(&full, "History");
+        for id in &ids {
+            assert!(full.contains(id.as_str()), "{full}");
+        }
+    }
+
+    #[test]
     fn the_header_names_the_task_by_its_id() {
         let (_d, conn) = db();
         open_task(&conn, "tj-t", "T");
@@ -1814,6 +1866,66 @@ mod tests {
             );
         }
         assert!(!decisions.contains("More."), "{decisions}");
+    }
+
+    #[test]
+    fn a_task_without_a_topic_keeps_the_rule_of_its_files_in_full() {
+        let (_d, conn) = db();
+        line_with_task(&conn, None);
+        touched(&conn, "tj-t", "src/a.rs", 1);
+        let file = rule(
+            &conn,
+            "tj-line",
+            "The file rule. More.",
+            &["src/a.rs"],
+            None,
+            2,
+        );
+        let long = "word ".repeat(40);
+        for i in 0..60 {
+            let topic = format!("deploy{}", i % 5);
+            let text = format!("Deploy rule {i} {long}.");
+            rule(&conn, "tj-line", &text, &[], Some(&topic), 3 + i);
+        }
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+
+        assert!(
+            decisions.contains(&format!(
+                "- {} The file rule. More. [src/a.rs] (user)\n  Why: the owner said so\n",
+                file.event_id
+            )),
+            "{decisions}"
+        );
+        assert!(decisions.contains("more line rules"), "{decisions}");
+        assert!(
+            decisions.contains("by their first sentence: every other rule."),
+            "{decisions}"
+        );
+    }
+
+    #[test]
+    fn the_note_of_a_task_with_a_topic_says_other_topics_are_counted() {
+        let (_d, conn) = db();
+        line_with_task(&conn, Some("fonts"));
+        rule(&conn, "tj-line", "Fonts rule.", &[], Some("fonts"), 1);
+        rule(&conn, "tj-line", "Deploy rule.", &[], Some("deploy"), 2);
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
+        let decisions = section(&brief.text, "Line decisions");
+
+        assert!(
+            decisions.contains(
+                "by their first sentence: the rest of them and the rules with no mark; \
+                 the rules of other topics are only counted."
+            ),
+            "{decisions}"
+        );
+        assert!(
+            decisions.contains("Other topics: deploy (1)"),
+            "{decisions}"
+        );
     }
 
     #[test]
