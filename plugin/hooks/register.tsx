@@ -314,6 +314,15 @@ async function keepTail($: EngineInterface, session: string): Promise<void> {
   if (tail !== null) await keep($, tail)
 }
 
+// Whether someone sees the session: a terminal, an app or a phone draws it.
+// Nobody does in a plain `claude -p` run or under the Agent SDK, where a
+// script talks to Claude: there the mod picks no task, sends no brief,
+// captures nothing and leaves the stored tails alone (a run that short would
+// end before their capture). Asked each time: an app may attach later.
+async function isSeen($: EngineInterface): Promise<boolean> {
+  return (await $.session.surfaces()).length > 0
+}
+
 // The session id can change under the mod: a /clear starts a new one with
 // no session.start, and a resumed session may only take its id after
 // session.start ran. Re-read whenever the id moved, or a retry is due.
@@ -325,9 +334,10 @@ async function current($: EngineInterface): Promise<JournalState | null> {
     await refresh($)
   }
 
-  // The first read of the session a /clear started: its project is known now,
-  // and the tail the old session left is captured in the background.
-  if (mod.isSweepDue && mod.state !== null) {
+  // The first read of the session a /clear started, or of one nobody saw at
+  // its start, once someone does: its project is known now, and the tails
+  // left are captured in the background.
+  if (mod.isSweepDue && mod.state !== null && (await isSeen($))) {
     mod.isSweepDue = false
     sweepTails($, mod.state.project)
   }
@@ -441,6 +451,7 @@ async function noteCommand($: EngineInterface, raw: string, isError: boolean, ou
   const isFixed = isCheck && !isError && wasFailing
   const hasFailed = isCheck && isError && !wasFailing
   if (!isDone && !isFixed && !hasFailed) return
+  if (!(await isSeen($))) return
 
   if (isDone || isFixed) mod.moments += 1
   await remember($, m => {
@@ -685,8 +696,12 @@ export const register: Register = (on, options) => {
     mod.hasRulesFailed = false
     await refresh($)
 
-    // Tails the sessions before this one left in the project.
-    if (isCaptureOn && mod.state !== null) sweepTails($, mod.state.project)
+    // Tails the sessions before this one left in the project; in a session
+    // nobody sees, they wait until someone does.
+    if (isCaptureOn && mod.state !== null) {
+      if (await isSeen($)) sweepTails($, mod.state.project)
+      else mod.isSweepDue = true
+    }
 
     return next(e)
   })
@@ -760,7 +775,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (!isOwnPrompt(e.origin?.kind)) return next(e)
+    if (!isOwnPrompt(e.origin?.kind) || !(await isSeen($))) return next(e)
 
     const state = await current($)
     if (state === null) return next(e)
@@ -898,7 +913,7 @@ export const register: Register = (on, options) => {
     mod.isTurnRunning = true
     const anchor = anchorOf(e.text)
     if (mod.capturing !== null && mod.nextAnchor === undefined) mod.nextAnchor = anchor
-    if (!(await recall($)).hasActivity) await remember($, m => (m.hasActivity ? {} : { hasActivity: true, anchor }))
+    if (!(await recall($)).hasActivity && (await isSeen($))) await remember($, m => (m.hasActivity ? {} : { hasActivity: true, anchor }))
 
     return next(e)
   })

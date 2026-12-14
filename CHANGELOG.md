@@ -72,6 +72,12 @@ classifier and everything that only served them are gone.
   `task-journal candidates` lists up to 8 open tasks and lines by branch name,
   words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
   picks one or none. With none, the first capture opens a task.
+- **A session nobody sees stays out of the journal.** In a session no terminal,
+  app or phone draws (a plain `claude -p` run, a script on the Agent SDK) the mod
+  picks no task, sends no brief, captures nothing and keeps no tail of it; the
+  rules of a file still come with it. It leaves the stored tails of other
+  sessions alone too: a run that short may end before their capture. Once an
+  app attaches to such a session, the mod works there as in any other.
 - **The brief.** `task-journal brief` (`pack` stays as an alias) and `task_pack`
   print where the work stopped and what is next, the rules of the line, the
   decisions and rejections of the line's other tasks, and the task's history with

@@ -349,8 +349,8 @@ export function parsePick(reply: string, candidates: Candidate[]): string | null
 
 /**
  * Whether a prompt is the user's own: typed, sent from a phone, or handed
- * over by an SDK host (`claude -p`, the Agent SDK). No
- * origin counts as typed.
+ * over by an SDK host (`claude -p`, the Agent SDK). No origin counts as
+ * typed. The mod acts on it only in a session someone sees (`isSeen`).
  */
 export function isOwnPrompt(origin: string | undefined): boolean {
   return origin === undefined || origin === 'composer' || origin === 'bridge' || origin === 'sdk'

@@ -24,6 +24,7 @@ const TASK = {
 function session(on: On, stdout: () => string, logged: string[] = [], id: () => string = () => 'session-1') {
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: id() }))
+  on('session.surfaces', () => ({ value: ['terminal'] }) as never)
   on('process.run', () => ({ value: ran(stdout()) }))
   on('ui.log', (_$, e, next) => {
     logged.push(e.text)
@@ -209,6 +210,8 @@ type Beneath = {
   isRulesFailing?: boolean
   // The spellings of the root `task-journal rules` names; '/work' alone when not given.
   rulesRoots?: string[]
+  // Where the session is drawn; a terminal when not given, none in a plain `claude -p` run.
+  surfaces?: string[]
 }
 
 // The session began at STARTED, and the mocked clock stands at NOW.
@@ -247,11 +250,14 @@ function attach(on: On, beneath: Beneath = {}) {
     // The list of tails in `$.store`, and the version it stands at.
     tails: beneath.tails as Tail[] | undefined,
     tailsVersion: beneath.tails === undefined ? 0 : 1,
+    // Where the session is drawn; a test may attach an app later.
+    surfaces: beneath.surfaces ?? ['terminal'],
     clock,
   }
 
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: seen.id }))
+  on('session.surfaces', () => ({ value: seen.surfaces }) as never)
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('process.run', (_$, e) => {
     if (beneath.isCliMissing) throw new Error('spawn task-journal ENOENT')
@@ -582,14 +588,39 @@ describe('attaching a session to its task', () => {
     expect(seen.memory).toMatchObject({ pinned: null })
   })
 
-  test('a prompt an SDK host hands over (claude -p, the Agent SDK) is the user\'s', async ($, on) => {
-    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
+  test('a prompt an SDK host hands over in a session someone sees is the user\'s', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick', surfaces: ['vscode'] })
     await $.session.start(START)
 
     await submit($, 'Fix the refresh bug', { kind: 'sdk' })
 
     expect(seen.asked).toHaveLength(1)
     expect(contextOf(seen, 0)?.join('\n')).toContain('# brief of tj-pick')
+    expect(seen.memory).toMatchObject({ prompts: 1, pinned: 'tj-pick' })
+  })
+
+  test('a session nobody sees (claude -p) picks no task, attaches no brief and counts no prompt', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick', surfaces: [] })
+    await $.session.start(START)
+
+    await submit($, 'Fix the refresh bug', { kind: 'sdk' })
+
+    expect(seen.asked).toHaveLength(0)
+    expect(contextOf(seen, 0)).toBe(undefined)
+    expect(seen.memory?.prompts ?? 0).toBe(0)
+    expect(seen.memory?.hasActivity ?? false).toBe(false)
+  })
+
+  test('a session an app attaches to later picks its task at the next prompt', async ($, on) => {
+    const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick', surfaces: [] })
+    await $.session.start(START)
+    await submit($, 'Run the checks', { kind: 'sdk' })
+
+    seen.surfaces = ['desktop']
+    await submit($, 'Fix the refresh bug', { kind: 'sdk' })
+
+    expect(seen.asked).toHaveLength(1)
+    expect(contextOf(seen, 1)?.join('\n')).toContain('# brief of tj-pick')
     expect(seen.memory).toMatchObject({ prompts: 1, pinned: 'tj-pick' })
   })
 
@@ -687,6 +718,23 @@ describe('capturing the conversation', () => {
     expect(seen.forks).toHaveLength(0)
     expect(captures(seen)).toHaveLength(0)
     expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 2 })
+  })
+
+  test('a session nobody sees captures nothing and leaves no tail', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, surfaces: [] })
+    on('tool.call', () => ({ result: { stdout: '[main 1a2b3c] Fix refresh', stderr: '' } }) as never)
+    await $.session.start(START)
+    for (let i = 1; i <= 3; i++) await submit($, `Request ${i}`, { kind: 'sdk' })
+
+    await $.tool.call({ tool: 'Bash', command: 'git commit -m "Fix refresh"' } as never)
+    await endTurn($)
+    await $.session.compact(COMPACT)
+    await $.session.end({ reason: 'other', sessionId: 'session-1' } as never)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(0)
+    expect(captures(seen)).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([])
   })
 
   test('a commit triggers a capture at the turn end', async ($, on) => {
@@ -1490,6 +1538,24 @@ describe("a session's tail", () => {
     expect(captures(seen)).toEqual([
       ['task-journal', 'capture', '--session', 'session-0', '--transcript', OLD_TRANSCRIPT, '--from', TAIL.from, '--to', TAIL_EXCERPT.to],
     ])
+    expect(storedTails(seen)).toEqual([])
+  })
+
+  test('a session nobody sees leaves the stored tails, and captures them once an app attaches', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, tails: [TAIL], reply: '{"tasks": []}', surfaces: [] })
+
+    // A `claude -p` run may end before a capture it started: the tails wait.
+    await $.session.start(START)
+    await submit($, 'Run the checks', { kind: 'sdk' })
+    await seen.clock.settle()
+    expect(excerpts(seen)).toEqual([])
+    expect(storedTails(seen)).toEqual([TAIL])
+
+    seen.surfaces = ['desktop']
+    await submit($, 'Fix the refresh bug', { kind: 'sdk' })
+    await seen.clock.settle()
+
+    expect(captures(seen)).toHaveLength(1)
     expect(storedTails(seen)).toEqual([])
   })
 

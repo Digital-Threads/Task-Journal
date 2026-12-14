@@ -140,7 +140,9 @@ every project, `--json` for a script). The mod also logs each dropped entry; a
 transcript shows that line only for a mod loaded from a folder.
 
 **Brief.** On a new session's first prompt (typed, or handed over by `claude -p` or
-another Agent SDK host), the mod attaches the session to its task.
+another Agent SDK host), the mod attaches the session to its task. A session nobody
+sees (a plain `claude -p` run or a script, with no terminal, app or phone drawing it)
+gets no task, no brief and no capture; only the rules of the files it touches.
 `task-journal candidates` lists up to 8 open tasks and lines by branch name, words in
 your prompt, and recency. A small model (`haiku`, 3 seconds at most) picks the one this
 work is, or none. If there is none, the first capture opens a task. The mod then puts
