@@ -1,8 +1,7 @@
 //! Capture: the mod's analysis of a conversation segment, turned into journal
 //! events. [`plan`] checks the analysis against the journal and returns the
 //! events to write, plus every entry it dropped and why; the CLI writes them.
-//! The input is the JSON the mod's model returns (spec, "Что делает разбор",
-//! step 2).
+//! The input is the JSON the mod's model returns.
 
 use std::collections::{hash_map, HashMap, HashSet};
 

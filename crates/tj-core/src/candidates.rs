@@ -104,7 +104,7 @@ const GOAL_WORD: u32 = 4;
 const WORDS_CAP: u32 = SHARED_FILE - 1;
 
 /// Words shorter than this carry no meaning ("fix", "the" still pass at 3, "a"
-/// and "в" do not).
+/// and "of" do not).
 const MIN_WORD_CHARS: usize = 3;
 
 struct Row {
