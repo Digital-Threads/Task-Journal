@@ -1807,6 +1807,8 @@ describe("a session's tail", () => {
     expect(seen.cwds.every((cwd) => cwd === '/work')).toBe(true)
     expect(storedTails(seen)).toEqual([])
     expect(seen.logged).toEqual([])
+    // Its paths are kept from the folder that is gone.
+    expect(seen.argv.find((a) => a[1] === 'capture')?.slice(-2)).toEqual(['--gone', gone.cwd])
   })
 
   test('a CLI call in a directory that is gone fails; the CLI is not called missing', async ($, on) => {

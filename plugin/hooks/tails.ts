@@ -159,7 +159,10 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
     return 'failed'
   }
 
-  const argv = ['capture', '--session', tail.session, '--transcript', tail.transcript, '--from', from, '--to', excerpt.to]
+  // A session folder that is gone (a worktree removed since) is named, so a
+  // path into it is kept from it.
+  const gone = cwd === undefined ? ['--gone', tail.cwd] : []
+  const argv = ['capture', '--session', tail.session, '--transcript', tail.transcript, '--from', from, '--to', excerpt.to, ...gone]
   const written = await cli.run(argv, JSON.stringify(input), cwd)
   cli.logFailure('writing the tail capture', written)
   if (written.kind !== 'ok') return 'failed'

@@ -816,6 +816,10 @@ enum Commands {
         /// writes nothing to the journal.
         #[arg(long)]
         failed: Option<String>,
+        /// The folder the session ran in, when it is gone (a worktree removed
+        /// since): a full path under it is kept from it.
+        #[arg(long)]
+        gone: Option<String>,
     },
     /// The latest capture runs of this project, newest first: when, which
     /// session, how many entries went to which tasks, what was dropped and
@@ -1436,6 +1440,7 @@ fn real_main() -> Result<()> {
             from,
             to,
             failed,
+            gone,
         } => {
             let cwd = std::env::current_dir()?;
             let project_hash = tj_core::project_hash::from_path(&cwd)?;
@@ -1457,7 +1462,7 @@ fn real_main() -> Result<()> {
             let result = match (&run.failed, transcript) {
                 (Some(_), _) => Ok(None),
                 (None, Some(transcript)) => {
-                    capture(&cwd, &project_hash, session, transcript, from, to).map(Some)
+                    capture(&cwd, &project_hash, session, transcript, from, to, gone).map(Some)
                 }
                 (None, None) => Err(anyhow::anyhow!("--transcript is required")),
             };
@@ -2176,6 +2181,7 @@ fn capture(
     transcript: String,
     from: String,
     to: String,
+    gone: Option<String>,
 ) -> anyhow::Result<(CaptureReport, Vec<String>)> {
     // Parsed before the journal is touched: a bad answer writes nothing.
     let mut input = String::new();
@@ -2183,8 +2189,12 @@ fn capture(
     let mut input: tj_core::capture::CaptureInput = serde_json::from_str(&input)
         .map_err(|e| anyhow::anyhow!("capture input is not valid: {e}"))?;
     // A path in this project is kept from its copy's root, never inside a
-    // worktree's folder.
-    let paths = tj_core::project_hash::Paths::of(cwd);
+    // worktree's folder; one under the folder the session ran in, when that
+    // is gone, from that folder.
+    let mut paths = tj_core::project_hash::Paths::of(cwd);
+    if let Some(gone) = &gone {
+        paths = paths.with_gone(gone);
+    }
     for entry in input.tasks.iter_mut().flat_map(|g| g.entries.iter_mut()) {
         for file in &mut entry.files {
             *file = paths.keep(file);

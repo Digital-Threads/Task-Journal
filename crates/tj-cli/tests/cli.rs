@@ -4951,6 +4951,44 @@ fn a_path_into_a_worktree_inside_the_project_is_kept_from_its_root() {
 }
 
 #[test]
+fn a_capture_from_a_removed_worktree_keeps_its_paths_from_that_worktree() {
+    let xdg = assert_fs::TempDir::new().unwrap();
+    let base = assert_fs::TempDir::new().unwrap();
+    let (main, _beside) = repo_with_worktree(base.path());
+    let main = dunce::canonicalize(&main).unwrap();
+    let gone = main.join(".claude/worktrees/x");
+    let input = serde_json::json!({"tasks": [{
+        "task": {"new": {"title": "Fix refresh", "goal": null, "line": null}},
+        "entries": [{"type": "finding", "text": "The token expires early",
+                     "files": [format!("{}/src/b.rs", gone.display())]}]
+    }]});
+
+    // The session ran in a worktree that is gone: the mod names its folder.
+    Command::cargo_bin("task-journal")
+        .unwrap()
+        .env("XDG_DATA_HOME", xdg.path())
+        .current_dir(&main)
+        .args(["capture", "--session", "s", "--transcript", "/t/s.jsonl"])
+        .args([
+            "--from",
+            "2026-12-12T10:00:00Z",
+            "--to",
+            "2026-12-12T10:05:00Z",
+        ])
+        .args(["--gone", gone.to_str().unwrap()])
+        .write_stdin(input.to_string())
+        .assert()
+        .success();
+
+    let finding = read_events_jsonl(xdg.path())
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["type"] == "finding")
+        .expect("the finding");
+    assert_eq!(finding["refs"]["files"], serde_json::json!(["src/b.rs"]));
+}
+
+#[test]
 fn search_finds_cyrillic_words_in_any_case() {
     let xdg = assert_fs::TempDir::new().unwrap();
     let proj = assert_fs::TempDir::new().unwrap();

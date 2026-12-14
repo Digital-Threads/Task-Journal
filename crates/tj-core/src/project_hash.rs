@@ -113,6 +113,8 @@ pub struct Paths {
     /// The worktrees of the project inside `here`, as paths from it ending in
     /// `/`, the longest first.
     nested: Vec<String>,
+    /// Folders a session ran in that are gone, each ending in `/`.
+    gone: Vec<String>,
 }
 
 impl Paths {
@@ -126,7 +128,20 @@ impl Paths {
             .collect();
         nested.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
 
-        Self { here, nested }
+        Self {
+            here,
+            nested,
+            gone: Vec::new(),
+        }
+    }
+
+    /// The same, and a full path under `dir`, a folder that is gone (a
+    /// worktree removed since), kept from `dir`: nothing on disk says any
+    /// more where its working copy began.
+    pub fn with_gone(mut self, dir: &str) -> Self {
+        let dir = dir.trim().replace('\\', "/");
+        self.gone.push(format!("{}/", dir.trim_end_matches('/')));
+        self
     }
 
     /// `file` from the root of its working copy, when it is in this project:
@@ -144,6 +159,17 @@ impl Paths {
                 .find_map(|prefix| path.strip_prefix(prefix.as_str()))
                 .filter(|rest| !rest.is_empty())
                 .map_or_else(|| file.to_string(), str::to_string);
+        }
+
+        let path = given.replace('\\', "/");
+        let under_gone = self
+            .gone
+            .iter()
+            .filter(|dir| !Path::new(dir.as_str()).exists())
+            .find_map(|dir| path.strip_prefix(dir.as_str()))
+            .filter(|rest| !rest.is_empty());
+        if let Some(rest) = under_gone {
+            return rest.to_string();
         }
 
         let Some((real, dir)) = resolve(Path::new(given)) else {
