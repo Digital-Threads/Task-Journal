@@ -38,6 +38,7 @@ import {
   hasCheckFailed,
   isOwnPrompt,
   isWorkDone,
+  createdTaskOf,
   journalTool,
   normalizeCommand,
   parseCandidates,
@@ -914,9 +915,14 @@ export const register: Register = (on, options) => {
     const ran = await next(e)
     if (ran.deny !== undefined || ran.isError === true || !WRITE_TOOLS.has(name)) return ran
 
-    // A new task, or closing the named one, moves the pin; logging to
-    // another task does not.
-    if (name === 'task_create' || (name === 'task_close' && args.task_id === (await recall($)).pinned)) {
+    // A new task takes the pin, by the id the server answered: after a /clear
+    // the server's own session id is the old one, so a task opened without
+    // session_id is not the new session's by its entries. Closing the pinned
+    // task lets the pin go; logging to another task does not move it.
+    if (name === 'task_create') {
+      const pinned = createdTaskOf(ran.result)
+      await remember($, () => ({ pinned }))
+    } else if (name === 'task_close' && args.task_id === (await recall($)).pinned) {
       await remember($, () => ({ pinned: null }))
     }
 

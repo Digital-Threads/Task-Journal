@@ -580,6 +580,19 @@ describe('attaching a session to its task', () => {
     expect(contextOf(seen, 3)).toBe(undefined)
   })
 
+  // After a /clear the server's own session id is the old one, so a task the
+  // model opens without session_id lands there: the pin names it anyway.
+  test('a task the agent opens is pinned by the id the server answered', async ($, on) => {
+    const seen = attach(on, { memory: { ...FRESH, pinned: 'tj-old', prompts: 4 } })
+    const text = JSON.stringify({ task_id: 'tj-new', title: 'Fix it' })
+    on('tool.call', () => ({ result: [{ type: 'text', text }] }) as never)
+    await $.session.start(START)
+
+    await $.tool.call({ tool: 'mcp__plugin_task-journal_task-journal__task_create', goal: 'Fix it' } as never)
+
+    expect(seen.argv.at(-1)?.slice(1)).toEqual(['state', '--session', 'session-1', '--prefer', 'tj-new'])
+  })
+
   test('closing the pinned task lets the pin go', async ($, on) => {
     const seen = attach(on, { memory: { ...FRESH, pinned: 'tj-old', prompts: 4 } })
     on('tool.call', () => ({ result: 'ok' }) as never)

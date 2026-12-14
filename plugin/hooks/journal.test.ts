@@ -5,6 +5,7 @@ import {
   commitOf,
   compactInstruction,
   covers,
+  createdTaskOf,
   fromRoots,
   checkOf,
   hasCheckFailed,
@@ -764,5 +765,20 @@ describe('a reply with no capture', () => {
     expect(noCapture('the capture', words)).toBe(`the capture failed (the reply held no capture JSON): "${'word '.repeat(39).trim()}…"`)
     expect(noCapture('the capture', 'x'.repeat(300))).toBe('the capture failed (the reply held no capture JSON): "…"')
     expect(noCapture('the tail capture', '  ')).toBe('the tail capture failed (the reply was empty)')
+  })
+})
+
+describe('the task a task_create made', () => {
+  test('is read from the JSON in the text block the server answered', () => {
+    const text = JSON.stringify({ task_id: 'tj-new', title: 'Fix it', suggested_modules: [] })
+
+    expect(createdTaskOf([{ type: 'text', text }])).toBe('tj-new')
+    expect(createdTaskOf(text)).toBe('tj-new')
+  })
+
+  test('is none when the answer holds no task id', () => {
+    expect(createdTaskOf([{ type: 'text', text: 'not json' }])).toBe(null)
+    expect(createdTaskOf([{ type: 'text', text: '{"title":"Fix it"}' }])).toBe(null)
+    expect(createdTaskOf(undefined)).toBe(null)
   })
 })

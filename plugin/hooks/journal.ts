@@ -137,6 +137,28 @@ export function journalTool(tool: string): string | undefined {
   return JOURNAL_TOOL.exec(tool)?.[1]
 }
 
+/**
+ * The id of the task a `task_create` made, from its result: the server's JSON,
+ * in a text block as Claude Code hands it on, or as a string. Null without one.
+ */
+export function createdTaskOf(result: unknown): string | null {
+  const texts = Array.isArray(result)
+    ? result.map((block: unknown) => (block as { text?: unknown } | null)?.text)
+    : [result]
+
+  for (const text of texts) {
+    if (typeof text !== 'string') continue
+    try {
+      const id = (JSON.parse(text) as { task_id?: unknown } | null)?.task_id
+      if (typeof id === 'string') return id
+    } catch {
+      // Not the server's JSON: the next block may be.
+    }
+  }
+
+  return null
+}
+
 /** The `task-journal state` output, or null when it is not this schema (an older CLI's too). */
 export function parseState(stdout: string): JournalState | null {
   let raw: unknown
