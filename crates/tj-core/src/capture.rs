@@ -193,7 +193,10 @@ where
                 text: value["text"]
                     .as_str()
                     .map_or_else(|| value.to_string(), str::to_string),
-                invalid: Some(format!("a field has the wrong type ({e})")),
+                // The error quotes the value: masked like the text.
+                invalid: Some(
+                    crate::redact::text(&format!("a field has the wrong type ({e})")).into_owned(),
+                ),
                 ..Entry::default()
             })
         })
@@ -1565,6 +1568,18 @@ mod tests {
             plan.dropped
         );
         assert!(plan.dropped[1].text.contains("42"), "{:?}", plan.dropped);
+
+        // The reason quotes the value: a secret in it is masked as in the text.
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-task"},
+                "entries": [{"type": "finding", "text": "Key", "files": "ghp_abcdefghijklmnopqrstuvwxyz0123456789"}]}]}),
+        );
+        assert!(
+            !plan.dropped[0].reason.contains("ghp_"),
+            "{:?}",
+            plan.dropped
+        );
     }
 
     #[test]
