@@ -123,7 +123,7 @@ export function droppedLines(what: string, dropped: Dropped[]): string[] {
     const text = d.text.replace(/\s+/g, ' ').trim()
     const shown = text.length > DROPPED_CHARS ? `${text.slice(0, DROPPED_CHARS - 1)}…` : text
 
-    return `task-journal: ${what} dropped "${shown}" (${d.reason})`
+    return `${what} dropped "${shown}" (${d.reason})`
   })
 }
 

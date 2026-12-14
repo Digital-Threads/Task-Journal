@@ -692,7 +692,7 @@ describe('capturing the conversation', () => {
     await endTurn($)
     await seen.clock.settle()
 
-    expect(seen.logged).toEqual(['task-journal: the capture dropped "Refresh one minute early" (a decision needs `alternatives`)'])
+    expect(seen.logged).toEqual(['the capture dropped "Refresh one minute early" (a decision needs `alternatives`)'])
   })
 
   test('a reply with no capture in it is noted as a failed capture', async ($, on) => {
@@ -707,7 +707,7 @@ describe('capturing the conversation', () => {
     expect(failures(seen)).toEqual([
       ['task-journal', 'capture', '--session', 'session-1', '--from', STARTED, '--to', NOW, '--failed', 'the capture failed (the reply held no capture JSON): "I cannot say."'],
     ])
-    expect(seen.logged).toEqual(['task-journal: the capture failed (the reply held no capture JSON): "I cannot say."'])
+    expect(seen.logged).toEqual(['the capture failed (the reply held no capture JSON): "I cannot say."'])
   })
 
   test('two prompts do not', async ($, on) => {
@@ -979,7 +979,7 @@ describe('capturing the conversation', () => {
 
     expect(captures(seen)).toHaveLength(1)
     expect(seen.memory).toMatchObject({ capturedTo: null, prompts: 3 })
-    expect(seen.logged).toEqual(['task-journal: writing the capture failed (Error: capture input is not valid)'])
+    expect(seen.logged).toEqual(['writing the capture failed (Error: capture input is not valid)'])
   })
 
   test('nothing to fork skips the capture without a log line', async ($, on) => {
@@ -1407,7 +1407,7 @@ describe('capturing the conversation', () => {
 
     await seen.clock.advance(1)
     await seen.clock.settle()
-    expect(seen.logged).toEqual(['task-journal: the capture got no reply (aborted)'])
+    expect(seen.logged).toEqual(['the capture got no reply (aborted)'])
     expect(failures(seen).map((a) => a.at(-1))).toEqual(['the capture got no reply (aborted)'])
 
     // No capture is under way any more: a compaction starts its own.
@@ -1707,7 +1707,7 @@ describe("a session's tail", () => {
     await seen.clock.settle()
 
     expect(storedTails(seen)).toEqual([])
-    expect(seen.logged).toContain('task-journal: the tail of session session-0 is dropped: its capture failed 3 times')
+    expect(seen.logged).toContain('the tail of session session-0 is dropped: its capture failed 3 times')
   })
 
   test('a model that gives no JSON keeps the tail', async ($, on) => {
@@ -1718,7 +1718,7 @@ describe("a session's tail", () => {
 
     expect(captures(seen)).toHaveLength(0)
     expect(storedTails(seen)).toEqual([{ ...TAIL, tries: 1 }])
-    expect(seen.logged).toEqual(['task-journal: the tail capture failed (the reply held no capture JSON): "I cannot say."'])
+    expect(seen.logged).toEqual(['the tail capture failed (the reply held no capture JSON): "I cannot say."'])
     expect(failures(seen)).toEqual([
       ['task-journal', 'capture', '--session', 'session-0', '--from', TAIL.from, '--to', TAIL_EXCERPT.to, '--failed', 'the tail capture failed (the reply held no capture JSON): "I cannot say."'],
     ])
@@ -1741,7 +1741,7 @@ describe("a session's tail", () => {
     await seen.clock.settle()
 
     expect(storedTails(seen)).toEqual([{ ...TAIL, tries: 1 }])
-    expect(seen.logged).toEqual(['task-journal: the tail capture got no reply (aborted)'])
+    expect(seen.logged).toEqual(['the tail capture got no reply (aborted)'])
   })
 
   test('a start with no tails only reads the store', async ($, on) => {
@@ -2019,6 +2019,6 @@ describe('line rules at the moment of work', () => {
     expect((await read($)).context).toBeUndefined()
     expect((await read($)).context).toBeUndefined()
     expect(rulesCalls(seen)).toHaveLength(1)
-    expect(seen.logged).toEqual(['task-journal: reading the line rules failed (Error: database is locked)'])
+    expect(seen.logged).toEqual(['reading the line rules failed (Error: database is locked)'])
   })
 })

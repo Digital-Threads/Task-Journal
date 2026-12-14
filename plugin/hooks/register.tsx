@@ -237,10 +237,10 @@ function warnOnce($: EngineInterface, result: CliResult): void {
 
   const text =
     result.kind === 'missing'
-      ? 'task-journal: the `task-journal` CLI is not on PATH, so the journal mod is off. Install it with `cargo install task-journal-cli task-journal-mcp`.'
+      ? 'the `task-journal` CLI is not on PATH, so the journal mod is off. Install it with `cargo install task-journal-cli task-journal-mcp`.'
       : result.kind === 'old'
-        ? 'task-journal: the installed `task-journal` CLI is older than this plugin (1.0+ needed), so the journal mod is off. Update it with `cargo install task-journal-cli task-journal-mcp --force`.'
-        : `task-journal: reading the journal failed (${result.detail}); the mod will retry in a minute.`
+        ? 'the installed `task-journal` CLI is older than this plugin (1.0+ needed), so the journal mod is off. Update it with `cargo install task-journal-cli task-journal-mcp --force`.'
+        : `reading the journal failed (${result.detail}); the mod will retry in a minute.`
   $.ui.log(text)
 }
 
@@ -350,7 +350,7 @@ async function current($: EngineInterface): Promise<JournalState | null> {
 function logFailure($: EngineInterface, what: string, result: CliResult): void {
   if (result.kind === 'ok') return
 
-  if (result.kind === 'failed') $.ui.log(`task-journal: ${what} failed (${result.detail})`)
+  if (result.kind === 'failed') $.ui.log(`${what} failed (${result.detail})`)
   else warnOnce($, result)
 }
 
@@ -363,7 +363,7 @@ async function noteFailed(
   why: string,
   cwd?: string,
 ): Promise<void> {
-  $.ui.log(`task-journal: ${why}`)
+  $.ui.log(`${why}`)
   await cli($, ['capture', '--session', segment.session, '--from', segment.from, '--to', segment.to, '--failed', why], undefined, cwd)
 }
 
@@ -474,7 +474,7 @@ function startCapture($: EngineInterface): Capture {
   mod.nextAnchor = undefined
   const done = capture($, stop.signal)
     .catch((err: unknown): Outcome => {
-      $.ui.log(`task-journal: the capture failed (${String(err)})`)
+      $.ui.log(`the capture failed (${String(err)})`)
 
       return 'failed'
     })
@@ -577,7 +577,7 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
   const report = parseCaptured(written.stdout)
   if (report === null) {
-    $.ui.log('task-journal: the capture failed (its report came in another schema)')
+    $.ui.log('the capture failed (its report came in another schema)')
 
     return 'failed'
   }
@@ -624,7 +624,7 @@ function rulesOf($: EngineInterface): Promise<{ roots: string[]; rules: Rule[] }
     // Logged once a session: an older CLI fails the same way after every write.
     if (!mod.hasRulesFailed) {
       mod.hasRulesFailed = true
-      if (result.kind === 'ok') $.ui.log('task-journal: reading the line rules failed (they came in another schema)')
+      if (result.kind === 'ok') $.ui.log('reading the line rules failed (they came in another schema)')
       else logFailure($, 'reading the line rules', result)
     }
 
@@ -727,7 +727,7 @@ export const register: Register = (on, options) => {
       try {
         await keepTail($, e.sessionId)
       } catch (err) {
-        $.ui.log(`task-journal: keeping the session's tail failed (${String(err)})`)
+        $.ui.log(`keeping the session's tail failed (${String(err)})`)
       }
     }
 
@@ -809,7 +809,7 @@ export const register: Register = (on, options) => {
       try {
         picked = await pickTask($, e.text, await $.session.id())
       } catch (err) {
-        $.ui.log(`task-journal: choosing the session's task failed (${String(err)})`)
+        $.ui.log(`choosing the session's task failed (${String(err)})`)
       }
     }
 
@@ -885,7 +885,7 @@ export const register: Register = (on, options) => {
       try {
         note = await rulesFor($, file, e.agentId)
       } catch (err) {
-        $.ui.log(`task-journal: the line rules note failed (${String(err)})`)
+        $.ui.log(`the line rules note failed (${String(err)})`)
       }
 
       return note === null ? ran : { ...ran, context: [...(ran.context ?? []), note] }

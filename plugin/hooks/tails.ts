@@ -102,7 +102,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
 
   const excerpt = parseExcerpt(cut.stdout)
   if (excerpt === null) {
-    $.ui.log('task-journal: the tail capture failed (the excerpt came in another shape)')
+    $.ui.log('the tail capture failed (the excerpt came in another shape)')
 
     return 'failed'
   }
@@ -166,7 +166,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
 
   const report = parseCaptured(written.stdout)
   if (report === null) {
-    $.ui.log('task-journal: the tail capture failed (its report came in another schema)')
+    $.ui.log('the tail capture failed (its report came in another schema)')
 
     return 'failed'
   }
@@ -189,18 +189,18 @@ async function sweep($: EngineInterface, cli: Cli, project: string): Promise<voi
     try {
       outcome = (await $.fs.exists(tail.transcript)) ? await captureTail($, cli, tail) : 'done'
     } catch (err) {
-      $.ui.log(`task-journal: the tail capture failed (${String(err)})`)
+      $.ui.log(`the tail capture failed (${String(err)})`)
     }
 
     // A tail that cannot go back is lost, but not the ones after it.
     const tries = (tail.tries ?? 0) + 1
     if (outcome === 'failed' && tries >= TAIL_TRIES) {
-      $.ui.log(`task-journal: the tail of session ${tail.session} is dropped: its capture failed ${tries} times`)
+      $.ui.log(`the tail of session ${tail.session} is dropped: its capture failed ${tries} times`)
     } else if (outcome === 'failed') {
       try {
         await keep($, { ...tail, tries })
       } catch (err) {
-        $.ui.log(`task-journal: putting a tail back failed (${String(err)})`)
+        $.ui.log(`putting a tail back failed (${String(err)})`)
       }
     }
   }
@@ -217,6 +217,6 @@ export function startTails($: EngineInterface, cli: Cli, project: string): void 
   running = running
     .then(() => sweep($, cli, project))
     .catch((err: unknown) => {
-      $.ui.log(`task-journal: capturing the stored tails failed (${String(err)})`)
+      $.ui.log(`capturing the stored tails failed (${String(err)})`)
     })
 }
