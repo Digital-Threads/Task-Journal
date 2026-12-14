@@ -537,7 +537,7 @@ describe('capturePrompt', () => {
     expect(text).toContain('{"id": "tj-…", "topic": "…"}')
     expect(text).toContain('"topic": "…" | null')
     expect(text).toContain(
-      '- topic: one or two lowercase words for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. The session\'s task in a line with no topic yet gets one in its group\'s ref: {"id": "tj-…", "topic": "…"}. A decision with for_line true always gets files and a topic.',
+      '- topic: one or two lowercase words in the user\'s language for a task in a line and for each decision or rejection. Reuse a topic of the line (listed below); a new one only when none fits. The session\'s task in a line with no topic yet gets one in its group\'s ref: {"id": "tj-…", "topic": "…"}. A decision with for_line true always gets files and a topic.',
     )
   })
 

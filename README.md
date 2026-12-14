@@ -22,7 +22,7 @@ A new session opens on the Lace template. Before you type anything else, the mod
 found the task and put its brief in the agent's context:
 
 ```
-# Lace template  [status: open]
+# Lace template  [tj-4m8r2xk7qa, status: open]
 
 **Goal**: Ship the Lace invitation template
 **Line**: tj-qpdkkzkq6a — Invitation templates

@@ -28,7 +28,7 @@ fn fixture_a_brief_for_simple_task() {
 
     assert!(
         pack.text
-            .starts_with("# Add OAuth login  [status: open]\n\n**Goal**: (not set)\n"),
+            .starts_with("# Add OAuth login  [tj-fa, status: open]\n\n**Goal**: (not set)\n"),
         "header:\n{}",
         pack.text
     );
@@ -119,7 +119,7 @@ fn fixture_b_full_pack_with_supersede_and_correction() {
 
     assert!(
         pack.text.starts_with(
-            "# Stack choice for journal  [status: closed]\n\n**Goal**: (not set)\n**Outcome**: (not recorded)\n"
+            "# Stack choice for journal  [tj-fb, status: closed]\n\n**Goal**: (not set)\n**Outcome**: (not recorded)\n"
         ),
         "header:\n{}",
         pack.text

@@ -764,7 +764,7 @@ fn render_header(
 
     let title_cap = mode.cap(BRIEF_TITLE_CAP);
     let mut out = format!(
-        "# {}  [status: {status}]\n\n",
+        "# {}  [{task_id}, status: {status}]\n\n",
         clip_inline(&title, title_cap, clipped)
     );
     let goal = goal.as_deref().unwrap_or("(not set)");
@@ -994,12 +994,12 @@ pub fn since(conn: &Connection, task_id: &str, since: &str) -> anyhow::Result<St
     let others = render_other_tasks(conn, task_id, PackMode::Brief, Some(&after), &mut clipped)?;
     if entries.is_empty() && others.is_empty() {
         return Ok(format!(
-            "# {title}  [status: {status}]\n\nBack to this task: nothing new since {when}.\n"
+            "# {title}  [{task_id}, status: {status}]\n\nBack to this task: nothing new since {when}.\n"
         ));
     }
 
     let head = format!(
-        "# {title}  [status: {status}]\n\nBack to this task: what is new since {when}.\n{others}"
+        "# {title}  [{task_id}, status: {status}]\n\nBack to this task: what is new since {when}.\n{others}"
     );
     let (text, _) = fit(PackMode::Brief, &head, &entries, "", clipped);
 
@@ -1107,7 +1107,7 @@ mod tests {
 
         assert!(
             pack.text.starts_with(
-                "# Refresh  [status: open]\n\n**Goal**: (not set)\n**Line**: tj-line — Auth\n"
+                "# Refresh  [tj-t, status: open]\n\n**Goal**: (not set)\n**Line**: tj-line — Auth\n"
             ),
             "{}",
             pack.text
@@ -1385,7 +1385,7 @@ mod tests {
 
         assert!(first.chars().count() < 200 + 30, "{first}");
         assert!(first.contains('…'), "{first}");
-        assert!(first.ends_with("[status: open]"), "{first}");
+        assert!(first.ends_with("[tj-t, status: open]"), "{first}");
         assert!(pack.metadata.truncated);
     }
 
@@ -1442,6 +1442,23 @@ mod tests {
     }
 
     #[test]
+    fn the_header_names_the_task_by_its_id() {
+        let (_d, conn) = db();
+        open_task(&conn, "tj-t", "T");
+        put(&conn, &ev_at("tj-t", EventType::Decision, "Old call", 1));
+        put(&conn, &ev_at("tj-t", EventType::Finding, "New fact", 5));
+
+        let brief = assemble(&conn, "tj-t", PackMode::Brief).unwrap().text;
+        let full = assemble(&conn, "tj-t", PackMode::Full).unwrap().text;
+        let newer = since(&conn, "tj-t", "2026-01-01T00:03:00.000Z").unwrap();
+        let nothing = since(&conn, "tj-t", "2026-01-01T00:09:00.000Z").unwrap();
+
+        for text in [&brief, &full, &newer, &nothing] {
+            assert!(text.starts_with("# T  [tj-t, status: open]\n"), "{text}");
+        }
+    }
+
+    #[test]
     fn since_lists_only_the_entries_written_after_it() {
         let (_d, conn) = db();
         open_task(&conn, "tj-t", "T");
@@ -1450,7 +1467,7 @@ mod tests {
 
         let text = since(&conn, "tj-t", "2026-01-01T00:03:00.000Z").unwrap();
 
-        assert!(text.starts_with("# T  [status: open]\n"), "{text}");
+        assert!(text.starts_with("# T  [tj-t, status: open]\n"), "{text}");
         assert!(
             text.contains("Back to this task: what is new since "),
             "{text}"
@@ -1469,7 +1486,7 @@ mod tests {
         let text = since(&conn, "tj-t", "2026-01-01T00:03:00+00:00").unwrap();
 
         assert!(
-            text.starts_with("# T  [status: open]\n\nBack to this task: nothing new since "),
+            text.starts_with("# T  [tj-t, status: open]\n\nBack to this task: nothing new since "),
             "{text}"
         );
         assert_eq!(text.lines().count(), 3, "{text}");
@@ -2248,7 +2265,7 @@ mod tests {
         let pack = assemble(&conn, "tj-t", PackMode::Brief).unwrap();
 
         assert!(
-            pack.text.starts_with("# T  [status: closed]\n"),
+            pack.text.starts_with("# T  [tj-t, status: closed]\n"),
             "{}",
             pack.text
         );

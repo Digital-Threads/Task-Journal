@@ -52,7 +52,8 @@ classifier and everything that only served them are gone.
   checkpoint. The model also gets the facts of the segment: the files read or
   changed, the commits made (from `git commit` output) and the pull requests opened
   (from `gh` output); it links each entry to the ones it is about, and gives each
-  decision and rejection, and each new task in a line, a topic. The mod shows no message about a write. The switch is
+  decision and rejection, and each new task in a line, a topic in the user's
+  language. The mod shows no message about a write. The switch is
   `userConfig.capture`, on by default.
 - **`task-journal captures`** lists the latest captures of the project: when, which
   session, how many entries went to which tasks, each dropped entry with its
@@ -74,7 +75,8 @@ classifier and everything that only served them are gone.
 - **The brief.** `task-journal brief` (`pack` stays as an alias) and `task_pack`
   print where the work stopped and what is next, the rules of the line, the
   decisions and rejections of the line's other tasks, and the task's history with
-  the latest 15 entries in full. The line's rules about the task's topic or files
+  the latest 15 entries in full. Its first line gives the task's title, id and
+  status. The line's rules about the task's topic or files
   come in full with their why and their mark, as many as fit, and the rest of them
   by their first sentence with their mark; the rules with no mark come by their
   first sentence, and the rules of other topics are counted by topic on one line

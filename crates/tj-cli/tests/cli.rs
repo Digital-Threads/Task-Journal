@@ -1965,7 +1965,7 @@ fn reopen_command_flips_status_back_to_open() {
         .args(["pack", &task_id, "--mode", "full"])
         .assert()
         .success()
-        .stdout(contains("[status: closed]"));
+        .stdout(contains("status: closed]"));
 
     Command::cargo_bin("task-journal")
         .unwrap()
@@ -1980,7 +1980,7 @@ fn reopen_command_flips_status_back_to_open() {
         .args(["pack", &task_id, "--mode", "full"])
         .assert()
         .success()
-        .stdout(contains("[status: open]"));
+        .stdout(contains("status: open]"));
 }
 
 // ---------------------------------------------------------------------------
