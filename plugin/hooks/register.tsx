@@ -831,7 +831,8 @@ export const register: Register = (on, options) => {
 
       // A journal written from the terminal (`task-journal mark`, say) may
       // change the rules: they are read again at the next file.
-      if (e.tool === 'Bash' && ran.isError !== true && isJournalWrite(e.command)) mod.rules = null
+      // A failed command may have written before it failed.
+      if (e.tool === 'Bash' && isJournalWrite(e.command)) mod.rules = null
 
       const file =
         e.tool === 'Read' || e.tool === 'Edit' || e.tool === 'Write' ? e.file_path : e.tool === 'NotebookEdit' ? e.notebook_path : undefined
@@ -845,7 +846,11 @@ export const register: Register = (on, options) => {
           const result = ran.result as { stdout?: string; stderr?: string; backgroundTaskId?: string } | undefined
           const output = result === undefined ? (ran.text ?? '') : `${result.stdout ?? ''}\n${result.stderr ?? ''}`
           if (e.run_in_background !== true && result?.backgroundTaskId === undefined) await noteCommand($, e.command, ran.isError === true, output)
-        } else if (file !== undefined) mod.files.add(file)
+        } else if (file !== undefined) {
+          // Touched again, it moves to the end: the facts keep the latest.
+          mod.files.delete(file)
+          mod.files.add(file)
+        }
       }
 
       if (file === undefined || ran.isError === true) return ran

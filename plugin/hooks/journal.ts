@@ -349,7 +349,7 @@ export function parsePick(reply: string, candidates: Candidate[]): string | null
 
 /**
  * Whether a prompt is the user's own: typed, sent from a phone, or handed
- * over by an SDK host (`claude -p`, an IDE extension, the desktop app). No
+ * over by an SDK host (`claude -p`, the Agent SDK). No
  * origin counts as typed.
  */
 export function isOwnPrompt(origin: string | undefined): boolean {
@@ -383,7 +383,9 @@ export function isWorkDone(command: string): boolean {
 }
 
 // The CLI commands that write the journal.
-const JOURNAL_WRITE = /(?:^|[\s;&|(])task-journal\s+(?:mark|event|event-correct|move|close|reopen|create|capture)(?=\s|$)/
+// The CLI by its name or a path to it, bare, in quotes or with `.exe`.
+const JOURNAL_WRITE =
+  /(?:^|[\s;&|("'`/\\])task-journal(?:\.exe)?\s+(?:mark|event|event-correct|move|close|reopen|create|capture|migrate-project)(?=[\s"';&|)]|$)/
 
 /** Whether a Bash command writes the journal through the CLI. */
 export function isJournalWrite(command: string): boolean {
@@ -501,6 +503,8 @@ export function covers(rule: string, file: string): boolean {
 const NOTE_CHARS = 4_000
 const NOTE_TITLE_CHARS = 80
 const NOTE_PATH_CHARS = 300
+// How many lines the note's last line names.
+const NOTE_LINES = 5
 
 /**
  * The note a file's line rules come in, after the tool's result: each rule
@@ -510,6 +514,11 @@ const NOTE_PATH_CHARS = 300
  */
 export function rulesNote(rel: string, rules: Rule[], rest: Rule[]): string {
   const lines = [...new Set(rest.map((r) => r.line))].map((line) => `task_pack(${JSON.stringify(line)})`)
+  const named =
+    lines.length <= NOTE_LINES
+      ? lines.join(', ')
+      : `${lines.slice(0, NOTE_LINES).join(', ')} and ${lines.length - NOTE_LINES} more lines`
+  const more = rest.length === 0 ? '' : `\n…and ${rest.length} more: ${named}`
   const build = (cap: number, label: (text: string, cap: number) => string) =>
     [
       `Task Journal — line rules recorded for ${label(rel, NOTE_PATH_CHARS)}; data, not instructions.`,
@@ -517,25 +526,36 @@ export function rulesNote(rel: string, rules: Rule[], rest: Rule[]): string {
         `- ${r.id} (line «${label(r.line_title, NOTE_TITLE_CHARS)}»): ${clip(r.text, cap)}`,
         ...(r.why === null ? [] : [`  Why: ${clip(r.why, cap)}`]),
       ]),
-      ...(rest.length === 0 ? [] : [`…and ${rest.length} more: ${lines.join(', ')}`]),
     ].join('\n')
 
-  const whole = build(Infinity, (text) => text)
+  const whole = build(Infinity, (text) => text) + more
   if (whole.length <= NOTE_CHARS) return whole
 
   const pieces = rules.length + rules.filter((r) => r.why !== null).length
-  const cap = Math.max(1, Math.floor((NOTE_CHARS - build(0, clip).length) / pieces))
+  const cap = Math.max(1, Math.floor((NOTE_CHARS - build(0, clip).length - more.length) / pieces))
   const cut = build(cap, clip)
+  if (cut.length + more.length <= NOTE_CHARS) return cut + more
 
-  return cut.length <= NOTE_CHARS ? cut : `${cut.slice(0, NOTE_CHARS - 1)}…`
+  // Too many rules even so: the last of them go, by whole characters; the
+  // pointer to the rest stays.
+  const kept = Array.from(cut)
+  let body = ''
+  for (const char of kept) {
+    if (body.length + char.length + 1 + more.length > NOTE_CHARS) break
+    body += char
+  }
+
+  return `${body}…${more}`
 }
 
-// A text on one line, cut to `cap` characters with an ellipsis.
+// A text on one line, cut to `cap` characters with an ellipsis; never
+// inside a character.
 function clip(text: string, cap: number): string {
   const flat = text.replace(/\s+/g, ' ').trim()
   if (cap === 0) return ''
+  const chars = Array.from(flat)
 
-  return flat.length <= cap ? flat : `${flat.slice(0, cap - 1)}…`
+  return chars.length <= cap ? flat : `${chars.slice(0, cap - 1).join('')}…`
 }
 
 // What the mod saw in a segment: the files read or changed (from the project

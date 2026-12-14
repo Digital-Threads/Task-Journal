@@ -454,6 +454,18 @@ describe('rulesNote', () => {
     expect(note.length).toBeLessThanOrEqual(4_000)
     for (const n of [1, 2, 3, 4, 5]) expect(note).toContain(`- tj-${n} (line «t`)
   })
+
+  test('the last cut keeps whole characters and the pointer to the rest', () => {
+    const many = Array.from({ length: 80 }, (_, n) => rule(`tj-${n}-${'i'.repeat(40)}`, { line_title: '🙂'.repeat(60) }))
+    const rest = Array.from({ length: 30 }, (_, n) => rule(`tj-r${n}`, { line: `tj-line-${n}` }))
+    const note = rulesNote('templates/a.html', many, rest)
+
+    expect(note.length).toBeLessThanOrEqual(4_000)
+    expect(note).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/)
+    expect(note.split('\n').at(-1)).toBe(
+      '…and 30 more: task_pack("tj-line-0"), task_pack("tj-line-1"), task_pack("tj-line-2"), task_pack("tj-line-3"), task_pack("tj-line-4") and 25 more lines',
+    )
+  })
 })
 
 const NO_FACTS = { files: [], commits: [], prs: [] }
@@ -596,6 +608,11 @@ describe('isJournalWrite', () => {
       'task-journal close tj-1',
       'task-journal reopen tj-1',
       'task-journal create "New" --line tj-2',
+      './target/debug/task-journal mark 01ABC --files src/',
+      '~/.cargo/bin/task-journal close tj-1',
+      'task-journal.exe mark 01ABC --topic x',
+      'bash -c "task-journal mark 01ABC --files src/"',
+      'task-journal migrate-project --from /a --to /b',
     ]) {
       expect(isJournalWrite(command)).toBe(true)
     }

@@ -582,7 +582,7 @@ describe('attaching a session to its task', () => {
     expect(seen.memory).toMatchObject({ pinned: null })
   })
 
-  test('a prompt an SDK host hands over (claude -p, an IDE, the desktop app) is the user\'s', async ($, on) => {
+  test('a prompt an SDK host hands over (claude -p, the Agent SDK) is the user\'s', async ($, on) => {
     const seen = attach(on, { candidates: [PICKED], reply: 'tj-pick' })
     await $.session.start(START)
 
@@ -758,6 +758,21 @@ describe('capturing the conversation', () => {
     await seen.clock.settle()
 
     expect(String(seen.forks[0]?.prompt)).toContain('files: templates/a.html\n')
+  })
+
+  test('a file touched again is listed among the latest facts', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    tools(on)
+    await $.session.start(START)
+    await submit($)
+
+    for (let n = 0; n < 50; n++) await read($, `/work/f${n}.rs`)
+    await read($, '/work/f0.rs')
+    await prompts($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(String(seen.forks[0]?.prompt)).toMatch(/files: \(10 earlier\), f11\.rs, .*, f49\.rs, f0\.rs\n/)
   })
 
   test('a failing then passing test run triggers a capture', async ($, on) => {
