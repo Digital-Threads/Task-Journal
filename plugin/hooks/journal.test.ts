@@ -592,6 +592,14 @@ describe('capturePrompt', () => {
     )
   })
 
+  test('alternatives are only options weighed and not taken', () => {
+    const text = capturePrompt({ candidates, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })
+
+    expect(text).toContain(
+      '- alternatives: only options the conversation weighed and did not take, each with why it lost; never the option taken, never one made up. An approach the agent had taken or proposed and the user then overrode is one: its rationale says so.',
+    )
+  })
+
   test("the capture prompt lists the lines' topics and asks for topics", () => {
     const topics = { ...candidates, topics: { 'tj-line': ['auth', 'tokens'], 'tj-empty': [] } }
     const text = capturePrompt({ candidates: topics, lastAnswer: '', from: null, anchor: null, facts: NO_FACTS })

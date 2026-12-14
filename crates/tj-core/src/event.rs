@@ -104,6 +104,18 @@ pub struct Event {
     pub meta: serde_json::Value,
 }
 
+/// A new event id: a ULID that sorts after every id this process made before,
+/// so the events of one capture, made in one millisecond, keep their order
+/// (the brief lists by time, then by id).
+fn next_id() -> ulid::Ulid {
+    static IDS: std::sync::Mutex<ulid::Generator> = std::sync::Mutex::new(ulid::Generator::new());
+
+    IDS.lock()
+        .ok()
+        .and_then(|mut ids| ids.generate().ok())
+        .unwrap_or_else(ulid::Ulid::new)
+}
+
 impl Event {
     pub fn new(
         task_id: impl Into<String>,
@@ -113,7 +125,7 @@ impl Event {
         text: String,
     ) -> Self {
         Event {
-            event_id: ulid::Ulid::new().to_string(),
+            event_id: next_id().to_string(),
             schema_version: crate::SCHEMA_VERSION.to_string(),
             task_id: task_id.into(),
             event_type,
@@ -134,6 +146,26 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn events_made_one_after_another_sort_in_that_order() {
+        let ids: Vec<String> = (0..50)
+            .map(|i| {
+                Event::new(
+                    "tj-t",
+                    EventType::Finding,
+                    Author::Agent,
+                    Source::Capture,
+                    format!("e{i}"),
+                )
+                .event_id
+            })
+            .collect();
+
+        let mut sorted = ids.clone();
+        sorted.sort();
+        assert_eq!(ids, sorted);
+    }
 
     #[test]
     fn event_type_serializes_to_snake_case() {
