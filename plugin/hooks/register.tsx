@@ -34,7 +34,8 @@ import {
   commitOf,
   compactInstruction,
   covers,
-  isCheckCommand,
+  checkOf,
+  hasCheckFailed,
   isOwnPrompt,
   isWorkDone,
   journalTool,
@@ -443,21 +444,24 @@ async function noteCommand($: EngineInterface, raw: string, isError: boolean, ou
     for (const pr of prsOf(output)) mod.prs.add(pr)
   }
 
+  // A check is known by its checking part: `cargo test | tail -5` and
+  // `cargo test | tail -20` are one check.
   const isDone = !isError && isWorkDone(command)
-  const isCheck = isCheckCommand(command)
-  if (!isDone && !isCheck) return
+  const check = checkOf(raw)
+  if (!isDone && check === null) return
 
-  const wasFailing = (await recall($)).failing.includes(command)
-  const isFixed = isCheck && !isError && wasFailing
-  const hasFailed = isCheck && isError && !wasFailing
+  const isFailed = check !== null && hasCheckFailed(raw, isError, output)
+  const wasFailing = check !== null && (await recall($)).failing.includes(check)
+  const isFixed = check !== null && !isFailed && wasFailing
+  const hasFailed = check !== null && isFailed && !wasFailing
   if (!isDone && !isFixed && !hasFailed) return
   if (!(await isSeen($))) return
 
   if (isDone || isFixed) mod.moments += 1
   await remember($, m => {
-    const others = m.failing.filter(c => c !== command)
+    const others = m.failing.filter(c => c !== check)
 
-    return { failing: hasFailed ? [...others, command].slice(-FAILING_KEPT) : others, workDone: m.workDone || isDone || isFixed }
+    return { failing: hasFailed && check !== null ? [...others, check].slice(-FAILING_KEPT) : others, workDone: m.workDone || isDone || isFixed }
   })
 }
 

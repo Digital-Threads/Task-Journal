@@ -6,7 +6,8 @@ import {
   compactInstruction,
   covers,
   fromRoots,
-  isCheckCommand,
+  checkOf,
+  hasCheckFailed,
   isJournalWrite,
   isOwnPrompt,
   isStale,
@@ -292,7 +293,24 @@ describe('isWorkDone', () => {
   })
 })
 
-describe('isCheckCommand', () => {
+describe('hasCheckFailed', () => {
+  test('a check whose exit status reaches the tool fails as the tool says', () => {
+    expect(hasCheckFailed('cargo test --workspace', true, '')).toBe(true)
+    expect(hasCheckFailed('cd crates && cargo test && echo ok', false, 'test result: FAILED')).toBe(false)
+  })
+
+  test('a piped or chained check fails by what it printed', () => {
+    expect(hasCheckFailed('cargo test 2>&1 | tail -5', false, 'test result: FAILED. 3 passed; 1 failed')).toBe(true)
+    expect(hasCheckFailed('cargo test 2>&1 | tail -5', false, 'test result: ok. 3 passed; 0 failed')).toBe(false)
+    expect(hasCheckFailed('cargo build; echo done', false, 'error[E0425]: cannot find value `x`\ndone')).toBe(true)
+    expect(hasCheckFailed('npx tsc -p . || true', false, "src/a.ts(3,1): error TS2304: Cannot find name 'x'.")).toBe(true)
+    expect(hasCheckFailed('claude plugin test . | tail -3', false, ' 170 pass\n 1 fail')).toBe(true)
+    expect(hasCheckFailed('pytest -q | tail -1', false, '2 failed, 10 passed in 0.5s')).toBe(true)
+    expect(hasCheckFailed('pytest -q | tail -1', false, '12 passed in 0.5s')).toBe(false)
+  })
+})
+
+describe('checkOf', () => {
   test('tests and builds', () => {
     for (const command of [
       'cargo test --workspace',
@@ -305,14 +323,35 @@ describe('isCheckCommand', () => {
       'go test ./...',
       'npx tsc -p .',
     ]) {
-      expect(isCheckCommand(command)).toBe(true)
+      expect(checkOf(command)).not.toBe(null)
     }
   })
 
   test('other commands are not', () => {
     for (const command of ['ls', 'git status', 'cat test.txt', 'npm install', 'cargo fmt --all']) {
-      expect(isCheckCommand(command)).toBe(false)
+      expect(checkOf(command)).toBe(null)
     }
+  })
+
+  test('a check is found by the program a part of the command runs, not by a word in it', () => {
+    for (const command of [
+      'cat jest.config.js',
+      'echo "cargo test"',
+      'grep -n pytest README.md',
+      'git commit -m "run cargo test && fix it"',
+      'rg "tsc" src',
+    ]) {
+      expect(checkOf(command)).toBe(null)
+    }
+  })
+
+  test('the check is the checking part: without pipes, redirections and the commands around it', () => {
+    expect(checkOf('cargo test --workspace 2>&1 | tail -5')).toBe('cargo test --workspace')
+    expect(checkOf('cd plugin && claude plugin test . 2>&1 | grep -E "pass|fail"')).toBe('claude plugin test .')
+    expect(checkOf('timeout 600 cargo test > /tmp/out.txt')).toBe('timeout 600 cargo test')
+    expect(checkOf('bunx -p typescript@5 tsc -p .')).toBe('bunx -p typescript@5 tsc -p .')
+    expect(checkOf('cargo fmt --all && cargo clippy -- -D warnings && cargo test')).toBe('cargo clippy -- -D warnings && cargo test')
+    expect(checkOf('pytest -k "a | b"')).toBe('pytest -k "a | b"')
   })
 
   test('a command is kept trimmed, its spaces one', () => {

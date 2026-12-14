@@ -845,6 +845,26 @@ describe('capturing the conversation', () => {
     expect(seen.forks).toHaveLength(1)
   })
 
+  test('a piped test run that fails, then passes, triggers a capture', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    let isFixed = false
+    // A pipe hands the tool the exit status of its last command: only the output tells.
+    on('tool.call', () => ({ result: { stdout: isFixed ? 'test result: ok. 3 passed; 0 failed' : 'test result: FAILED. 2 passed; 1 failed', stderr: '' } }) as never)
+    await $.session.start(START)
+    await submit($)
+
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace 2>&1 | tail -5' } as never)
+    expect(seen.memory).toMatchObject({ failing: ['cargo test --workspace'], workDone: false })
+
+    isFixed = true
+    await $.tool.call({ tool: 'Bash', command: 'cargo test --workspace 2>&1 | tail -20' } as never)
+    expect(seen.memory).toMatchObject({ failing: [], workDone: true })
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(1)
+  })
+
   test('subagent turns never capture', async ($, on) => {
     const seen = attach(on, { active: () => TASK })
     bash(on)

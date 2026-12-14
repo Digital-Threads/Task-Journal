@@ -392,9 +392,95 @@ export function isJournalWrite(command: string): boolean {
   return JOURNAL_WRITE.test(command)
 }
 
-/** Whether a Bash command runs tests or a build. */
-export function isCheckCommand(command: string): boolean {
-  return CHECKS.some((pattern) => pattern.test(command))
+// The programs a checking part of a command starts with, and the runners
+// that start one (`timeout 600 cargo test`, `npx tsc`).
+const CHECK_PROGRAMS = new Set(['cargo', 'npm', 'pnpm', 'yarn', 'bun', 'pytest', 'jest', 'vitest', 'tsc', 'phpunit', 'rspec', 'python', 'python3', 'go', 'make', 'mvn', 'gradle', 'gradlew', 'dotnet', 'claude'])
+const RUNNERS = new Set(['timeout', 'time', 'nice', 'env', 'npx', 'bunx', 'pnpx', 'uv', 'poetry'])
+
+// What a failed test run or build prints: read when its exit status does not
+// reach the tool (piped on, or followed by `;` or `||`).
+const CHECK_FAILED = [
+  /\btest result: FAILED\b/,
+  /^error(?:\[E\d+\])?:/m,
+  /\berror TS\d+:/,
+  /(?:^|[\s,(])[1-9]\d* (?:failed|failing|fail|failures?|errors?)\b/m,
+  /^(?:FAIL|FAILED)\b/m,
+  /\bBUILD FAIL(?:URE|ED)\b/,
+  /^FAILURES!/m,
+  /^npm ERR!/m,
+]
+
+interface Part {
+  text: string
+  // The operator after the part: `&&`, `||`, `|`, `;`, or '' at the end.
+  then: string
+}
+
+// A command's parts, split at `&&`, `||`, `|`, `;` and line ends outside quotes.
+function partsOf(command: string): Part[] {
+  const parts: Part[] = []
+  let text = ''
+  let quote = ''
+  for (let i = 0; i < command.length; i++) {
+    const c = command.charAt(i)
+    if (quote !== '') {
+      if (c === '\\' && quote === '"') {
+        text += c + command.charAt(i + 1)
+        i++
+        continue
+      }
+      if (c === quote) quote = ''
+      text += c
+      continue
+    }
+    if (c === '"' || c === "'") quote = c
+
+    const op = quote === '' ? /^(?:&&|\|\||\||;|\n)/.exec(command.slice(i))?.[0] : undefined
+    if (op === undefined) {
+      text += c
+      continue
+    }
+    parts.push({ text, then: op === '\n' ? ';' : op })
+    text = ''
+    i += op.length - 1
+  }
+  parts.push({ text, then: '' })
+
+  return parts
+}
+
+// Whether a part of a command tests or builds: by the program it runs, not by
+// a word in it (`cat jest.config.js` is no check).
+function isCheckPart(text: string): boolean {
+  const words = text.trim().split(/\s+/).filter((w) => !/^\w+=/.test(w))
+  const program = (words[0] ?? '').split('/').pop() ?? ''
+
+  return (CHECK_PROGRAMS.has(program) || RUNNERS.has(program)) && CHECKS.some((pattern) => pattern.test(text))
+}
+
+/**
+ * The checking part of a Bash command, as `failing` keeps it: its parts that
+ * test or build, without redirections, joined by `&&`; null when it has none.
+ * `cargo test 2>&1 | tail -5` is `cargo test`, whatever it is piped to.
+ */
+export function checkOf(command: string): string | null {
+  const checks = partsOf(command)
+    .filter((p) => isCheckPart(p.text))
+    .map((p) => normalizeCommand(p.text.replace(/\s*\d*[<>]>?&?\s*\S+/g, '')))
+
+  return checks.length === 0 ? null : checks.join(' && ')
+}
+
+/**
+ * Whether a check failed. The tool's error is the exit status of the
+ * command's last part: it tells when each checking part ends the command or
+ * is followed by `&&`. A check piped on, or followed by `;` or `||`, failed
+ * when its output says so.
+ */
+export function hasCheckFailed(command: string, isError: boolean, output: string): boolean {
+  const isStatusItsOwn = partsOf(command).every((p) => !isCheckPart(p.text) || p.then === '&&' || p.then === '')
+
+  return isStatusItsOwn ? isError : CHECK_FAILED.some((pattern) => pattern.test(output))
 }
 
 /** The hash `git commit` prints in `[<branch> <hash>]` (`(root-commit)` before it on a first commit), or null. */
