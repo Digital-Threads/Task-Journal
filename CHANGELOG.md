@@ -24,8 +24,9 @@ classifier and everything that only served them are gone.
 - **The journal from before 1.0 stays readable.** Nothing is deleted or moved.
   `task_search` with `archive=true` and `task-journal search --archive` search it,
   the old logs of the project's git worktrees included; with no hit there, every
-  old log, so a worktree removed before 1.0 is found too (`--archive
-  --all-projects` searches every old log at once). A hit's title is its task's.
+  old log, so a worktree removed before 1.0 is found too; such a hit says it may
+  be another project's (`--archive --all-projects` searches every old log at
+  once). A hit's title is its task's, on one line.
   `task_pack` reads an old task id from it, whichever old log holds it. `task-journal archive` packs it
   into `<data dir>/archive-<date>.tar.gz` and checks the archive. Add `--delete`
   only after you close the Claude Code and Codex sessions that still run an older
@@ -45,13 +46,15 @@ classifier and everything that only served them are gone.
   conversation after a successful `git commit`, `gh pr create` or `gh pr merge`, a
   check that failed and later passed, every third prompt of yours, and a
   compaction. A check run in a pipe or a chain (`cargo test 2>&1 | tail`) counts
-  too. The answer goes through the new `task-journal capture`, which drops
+  too, by what it printed: with neither a failure nor a pass in its output (cut
+  off by `| head`), it counts as neither. The answer goes through the new `task-journal capture`, which drops
   entries without a passport and ones already recorded; an entry with a field of
   the wrong type is dropped alone, its reason masked like its text, and a new task
   of which nothing is kept is not opened, nor the new line it named. A close the
   capture writes gets the branch, commit and PR of the checkout only within 15
-  minutes of its segment's end. A rewind drops the files, commits and PRs of the
-  turns it undid from the next capture. A session can move between
+  minutes of its segment's end. A rewind drops the files, commits and PRs gathered
+  since the last capture from the next one's facts; the capture still reads the
+  turns kept. A session can move between
   tasks, and each entry goes to its own task; new tasks of one capture that name
   the same new line share it. The model is asked for a checkpoint on every task
   whose work moved in the segment (an entry, a change, a commit), with entries or
@@ -76,7 +79,7 @@ classifier and everything that only served them are gone.
   days is dropped, and so is one whose capture failed 3 times (each try is a
   model call).
 - **Attaching a session to its task.** On a session's first prompt (typed, sent
-  from a phone, or handed over by `claude -p` or another Agent SDK host),
+  from a phone, or handed over by an Agent SDK host to a session an app draws),
   `task-journal candidates` lists up to 8 open tasks and lines by branch name,
   words in the prompt and recency, and a small model (`haiku`, 3 seconds at most)
   picks one or none. With none, the first capture opens a task. A task the agent
@@ -126,7 +129,8 @@ classifier and everything that only served them are gone.
   in the project, through a symbolic link too, is kept from the root of its
   working copy, a git worktree's own root for a file in one; a path never points
   inside a worktree's folder, since a worktree can be deleted: a path into a
-  worktree inside the project is kept from that worktree's root) and a topic of one or two lowercase
+  worktree inside the project is kept from that worktree's root, and so is one
+  in a tail captured after its worktree was removed) and a topic of one or two lowercase
   words. A task in a line has a topic too; the capture gives one to a task in a
   line that has none yet. The capture sets them; `event_add` takes `topic`, `task-journal event` takes `--topic`, and
   `task-journal mark <id> --files a,b/ --topic t` marks an entry already written
@@ -144,7 +148,8 @@ classifier and everything that only served them are gone.
   link to the project's root (or above it) that the session's folder was opened
   by, or on Windows with its drive letter in another case, gets its rules too, and
   so does a file in another worktree of the project: `rules` lists the root of
-  every working copy, and the mod reads a file from the deepest root it is under.
+  every working copy, a worktree inside the project in each spelling of its root
+  too, and the mod reads a file from the deepest root it is under.
 - **A `checkpoint` entry.** It records where the work stopped and the next step.
   The brief says on which day the latest one was recorded, how many days ago, and
   how many entries the task got after it.

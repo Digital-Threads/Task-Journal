@@ -146,8 +146,8 @@ each dropped entry with its reason, and why a capture failed (`--all-projects` f
 every project, `--json` for a script). The mod also logs each dropped entry; a
 transcript shows that line only for a mod loaded from a folder.
 
-**Brief.** On a new session's first prompt (typed, or handed over by `claude -p` or
-another Agent SDK host), the mod attaches the session to its task. A session nobody
+**Brief.** On a new session's first prompt (typed, or handed over by an Agent SDK
+host to a session an app draws), the mod attaches the session to its task. A session nobody
 sees (a plain `claude -p` run or a script, with no terminal, app or phone drawing it)
 gets no task, no brief and no capture; only the rules of the files it touches.
 `task-journal candidates` lists up to 8 open tasks and lines by branch name, words in
@@ -221,7 +221,8 @@ decisions about a file, commit, PR or tracker id). It writes only if you ask it 
 **Worktrees.** A linked git worktree uses the journal of its main checkout, so one
 task is not split in two. A path in the journal never points inside a worktree's
 folder, since a worktree can be deleted: a file in a worktree is kept from the
-worktree's own root, as it is in the main checkout.
+worktree's own root, as it is in the main checkout, and so is one in a tail
+captured after its worktree was removed.
 
 **Without the mod.** Codex and other MCP clients get the six tools and no mod. Their
 agent keeps the journal by hand: open a task, record as it goes, close it with an
@@ -327,7 +328,9 @@ stays readable.
   copied to `<file>.bak-<YYYYMMDDHHMMSS>` first, and other entries stay.
 - **Old data.** New entries go to `<data dir>/v2/`. The old files in `<data dir>`
   are read, never written. `task_search` with `archive=true` and `task-journal search
-  --archive` search them, and `task_pack` reads an old task id from them.
+  --archive` search them, the old logs of the project's worktrees first; with no
+  hit there, every old log, and such a hit says it may be another project's.
+  `task_pack` reads an old task id from them.
 - **Packing the old data.** `task-journal archive` packs the old files into
   `<data dir>/archive-<date>.tar.gz` and checks the archive against the files. It
   deletes nothing. After you close the Claude Code and Codex sessions that still run
