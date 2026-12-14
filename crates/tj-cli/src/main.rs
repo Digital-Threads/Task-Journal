@@ -1887,7 +1887,14 @@ fn real_main() -> Result<()> {
                 } else {
                     let cwd = std::env::current_dir()?;
                     let hashes = tj_core::project_hash::legacy_hashes(&cwd)?;
-                    tj_core::legacy::search_own_first(hashes, &query, limit)?
+                    let (hits, is_own) = tj_core::legacy::search_own_first(hashes, &query, limit)?;
+                    if !is_own && !hits.is_empty() {
+                        eprintln!(
+                            "no hit in this project's old logs; these come from other old logs: \
+                             a worktree removed before 1.0, or another project"
+                        );
+                    }
+                    hits
                 };
                 for hit in hits {
                     let text = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -226,7 +226,8 @@ pub struct TaskSearchParams {
     pub event_type: Option<String>,
     /// Search the journal kept by versions before 1.0 (read-only): the old
     /// logs of the project and of its git worktrees; with no hit there, every
-    /// old log (a worktree removed before 1.0 kept one too).
+    /// old log (a worktree removed before 1.0 kept one too), each such hit
+    /// with a `source` saying it may be another project's.
     pub archive: Option<bool>,
     /// A file path, a commit, a PR or a tracker id: lists the decisions and
     /// rejections about it, newest first, each hit's `kind` the entry's type
@@ -259,6 +260,10 @@ pub struct TaskSearchHit {
     /// `about` task hits only: the id of the line the task is in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    /// Archive hits from outside the project's own old logs only: where the
+    /// hit may come from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
@@ -271,28 +276,36 @@ fn task_search_hit(r: &rusqlite::Row) -> rusqlite::Result<TaskSearchHit> {
         kind: None,
         text: None,
         line: None,
+        source: None,
     })
 }
 
 /// One line of the old journal in the shape of a search hit: `title` is the
 /// task's title (the start of the text when the old logs lack its open line),
 /// `status` is `archive`, `last_event_at` the entry's time.
-fn archive_search_hit(hit: tj_core::legacy::LegacyHit) -> TaskSearchHit {
-    let one_line = hit.text.split_whitespace().collect::<Vec<_>>().join(" ");
+/// An old entry as a search hit. `is_own`: found in the project's own old
+/// logs; a hit from every old log says it may be another project's.
+fn archive_search_hit(hit: tj_core::legacy::LegacyHit, is_own: bool) -> TaskSearchHit {
+    let one_line = |text: &str| -> String {
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        words.chars().take(ARCHIVE_TITLE_CHARS).collect()
+    };
 
     TaskSearchHit {
         task_id: hit.task_id,
-        title: hit
-            .title
-            .unwrap_or_else(|| one_line.chars().take(ARCHIVE_TITLE_CHARS).collect()),
+        title: one_line(hit.title.as_deref().unwrap_or(&hit.text)),
         status: "archive".into(),
         last_event_at: hit.timestamp,
         goal: None,
         kind: Some(hit.kind),
         text: Some(hit.text),
         line: None,
+        source: (!is_own).then(|| ARCHIVE_ELSEWHERE.to_string()),
     }
 }
+
+/// What a hit from outside the project's own old logs says.
+const ARCHIVE_ELSEWHERE: &str = "an old log no checkout of this project names: a worktree removed before 1.0, or another project";
 
 /// A decision found by `about`, in the shape of a search hit: its task,
 /// its time as `last_event_at`, its type as `kind`, and as `text` the entry
@@ -307,6 +320,7 @@ fn about_search_hit(found: &tj_core::decisions::Found) -> TaskSearchHit {
         kind: Some(found.kind.clone()),
         text: Some(tj_core::decisions::render(found)),
         line: None,
+        source: None,
     }
 }
 
@@ -321,6 +335,7 @@ fn task_about_hit(hit: &tj_core::decisions::TaskHit) -> TaskSearchHit {
         kind: Some("task".into()),
         text: None,
         line: hit.line.as_ref().map(|(id, _)| id.clone()),
+        source: None,
     }
 }
 
@@ -625,9 +640,12 @@ impl TaskJournalServer {
                     }
                     // Before 1.0 each worktree of a repository had a log of its own.
                     let hashes = tj_core::project_hash::legacy_hashes(&dir)?;
-                    let hits = tj_core::legacy::search_own_first(hashes, &raw_query, 50)?;
+                    let (hits, is_own) = tj_core::legacy::search_own_first(hashes, &raw_query, 50)?;
 
-                    return Ok(hits.into_iter().map(archive_search_hit).collect());
+                    return Ok(hits
+                        .into_iter()
+                        .map(|hit| archive_search_hit(hit, is_own))
+                        .collect());
                 }
                 // No journal, no tasks — and no empty state DB left behind to
                 // show up in project lists later.
@@ -2160,7 +2178,7 @@ mod tests {
                 "tj-old1",
                 "2026-01-01T10:00:00Z",
                 "open",
-                "Фабрика шаблонов",
+                "Фабрика\n  шаблонов",
             ),
             old_line(
                 "tj-old1",
@@ -2186,8 +2204,9 @@ mod tests {
         assert_eq!(res.results, ["tj-old1"]);
         let hit = serde_json::to_value(&res.tasks[0]).unwrap();
         assert_eq!(hit["status"], "archive");
+        assert!(hit.get("source").is_none(), "{hit}");
         assert_eq!(hit["kind"], "open");
-        assert_eq!(hit["text"], "Фабрика шаблонов");
+        assert_eq!(hit["text"], "Фабрика\n  шаблонов");
         assert_eq!(hit["last_event_at"], "2026-01-01T10:00:00Z");
 
         // Without `archive` the old journal is not searched, and an ordinary
@@ -2216,6 +2235,12 @@ mod tests {
         std::fs::write(events.join("0123456789abcdef.jsonl"), gone.join("\n")).unwrap();
         let removed = search("cache the renders", Some(true)).await.unwrap().0;
         assert_eq!(removed.results, ["tj-gone"]);
+        // Such a hit may be another project's, and says so.
+        let hit = serde_json::to_value(&removed.tasks[0]).unwrap();
+        assert!(
+            hit["source"].as_str().unwrap().contains("another project"),
+            "{hit}"
+        );
     }
 
     #[tokio::test]

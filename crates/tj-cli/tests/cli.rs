@@ -3973,7 +3973,14 @@ fn an_old_worktree_journal_is_read_from_the_main_checkout() {
     tj().args(["search", "--archive", "lace"])
         .assert()
         .success()
-        .stdout(contains("tj-oldlace").and(contains("tj-elsewhere").not()));
+        .stdout(contains("tj-oldlace").and(contains("tj-elsewhere").not()))
+        .stderr("");
+    // With no hit in its own old logs, every old log, and it says whose they may be.
+    tj().args(["search", "--archive", "another"])
+        .assert()
+        .success()
+        .stdout(contains("tj-elsewhere"))
+        .stderr(contains("other old logs").and(contains("another project")));
     tj().args(["search", "--archive", "--all-projects", "lace"])
         .assert()
         .success()

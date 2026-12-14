@@ -180,18 +180,19 @@ pub fn search(logs: Logs, query: &str, limit: usize) -> anyhow::Result<Vec<Legac
 /// [`search`] in the logs of `hashes`, and when they hold no hit, in every
 /// old log: before 1.0 each git worktree kept a log of its own, and the hash
 /// of one removed since is named by no checkout now (task ids are unique
-/// across projects).
+/// across projects). The flag is false for hits from every old log: an old
+/// log names no project, so such a hit may be another project's.
 pub fn search_own_first(
     hashes: Vec<String>,
     query: &str,
     limit: usize,
-) -> anyhow::Result<Vec<LegacyHit>> {
+) -> anyhow::Result<(Vec<LegacyHit>, bool)> {
     let own = search(Logs::Of(hashes), query, limit)?;
     if !own.is_empty() {
-        return Ok(own);
+        return Ok((own, true));
     }
 
-    search(Logs::All, query, limit)
+    Ok((search(Logs::All, query, limit)?, false))
 }
 
 fn search_in(
