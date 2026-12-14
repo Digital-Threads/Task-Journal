@@ -294,11 +294,15 @@ struct Planner<'a> {
 
 /// The task a group writes to, its line, and the opens of whichever is new.
 /// `on_line`: the group names a line itself, so every entry is a line entry.
+/// `is_new`: the task is new; `new_line`: the normalized title of the line
+/// this group opens.
 struct Target {
     task_id: String,
     line_id: Option<String>,
     opens: Vec<Event>,
     on_line: bool,
+    is_new: bool,
+    new_line: Option<String>,
 }
 
 impl Planner<'_> {
@@ -342,6 +346,23 @@ impl Planner<'_> {
                 .and_then(|c| self.close(c, &target.task_id));
             (checkpoint, close)
         };
+
+        // A new task of which nothing is kept would be a title alone, so
+        // neither it nor the new line it named is opened.
+        let is_empty = line_entries.is_empty()
+            && task_entries.is_empty()
+            && checkpoint.is_none()
+            && close.is_none();
+        if target.is_new && is_empty {
+            if let TaskRef::New { title, .. } = &group.task {
+                self.discard(title, "a new task with nothing kept is not opened".into());
+            }
+            if let Some(key) = &target.new_line {
+                self.new_lines.remove(key);
+            }
+
+            return Ok(());
+        }
 
         let mut events = target.opens;
         events.extend(line_entries);
@@ -410,6 +431,8 @@ impl Planner<'_> {
                     line_id,
                     opens,
                     on_line,
+                    is_new: false,
+                    new_line: None,
                 }))
             }
             TaskRef::New {
@@ -419,6 +442,7 @@ impl Planner<'_> {
                 topic,
             } => {
                 let mut opens = Vec::new();
+                let mut new_line = None;
                 let line_id = match line {
                     None => None,
                     Some(LineRef::Existing { id }) => {
@@ -442,7 +466,8 @@ impl Planner<'_> {
                             let open = self.open(TaskKind::Line, title, goal.as_deref(), None);
                             let id = open.task_id.clone();
                             opens.push(open);
-                            self.new_lines.insert(key, id.clone());
+                            self.new_lines.insert(key.clone(), id.clone());
+                            new_line = Some(key);
 
                             Some(id)
                         }
@@ -463,6 +488,8 @@ impl Planner<'_> {
                     line_id,
                     opens,
                     on_line: false,
+                    is_new: true,
+                    new_line,
                 }))
             }
         }
@@ -1117,10 +1144,10 @@ mod tests {
             json!({"tasks": [
                 {"task": {"new": {"title": "Fix refresh", "goal": null,
                                   "line": {"new": {"title": "Auth", "goal": "Login works"}}}},
-                 "entries": [], "checkpoint": null, "close": null},
+                 "entries": [finding("The token expires early")], "checkpoint": null, "close": null},
                 {"task": {"new": {"title": "Fix logout", "goal": null,
                                   "line": {"new": {"title": " auth ", "goal": "Other goal"}}}},
-                 "entries": [], "checkpoint": null, "close": null}
+                 "entries": [finding("Logout keeps the cookie")], "checkpoint": null, "close": null}
             ]}),
         );
 
@@ -1140,6 +1167,41 @@ mod tests {
         for task in tasks {
             assert_eq!(task.meta["parent_id"], lines[0].task_id.as_str());
         }
+    }
+
+    #[test]
+    fn a_new_task_with_nothing_kept_is_not_opened_nor_its_new_line() {
+        let (_dir, conn) = conn();
+        let plan = run(
+            &conn,
+            json!({"tasks": [
+                {"task": {"new": {"title": "Fix refresh", "goal": null,
+                                  "line": {"new": {"title": "Auth", "goal": null}}}},
+                 "entries": [{"type": "decision", "text": "Use SQLite", "decided_by": "user"}],
+                 "checkpoint": null, "close": null},
+                {"task": {"new": {"title": "Fix logout", "goal": null,
+                                  "line": {"new": {"title": "Auth", "goal": null}}}},
+                 "entries": [finding("Logout keeps the cookie")], "checkpoint": null, "close": null}
+            ]}),
+        );
+
+        // Nothing of the first task is kept: neither it nor its new line is
+        // opened; the second task opens the line itself.
+        assert_eq!(
+            types(&plan),
+            [EventType::Open, EventType::Open, EventType::Finding]
+        );
+        let (line, task) = (&plan.events[0], &plan.events[1]);
+        assert_eq!(line.meta["kind"], "line");
+        assert_eq!(task.meta["title"], "Fix logout");
+        assert_eq!(task.meta["parent_id"], line.task_id.as_str());
+        let dropped: Vec<&str> = plan.dropped.iter().map(|d| d.text.as_str()).collect();
+        assert_eq!(dropped, ["Use SQLite", "Fix refresh"]);
+        assert!(
+            plan.dropped[1].reason.contains("not opened"),
+            "{:?}",
+            plan.dropped
+        );
     }
 
     #[test]
