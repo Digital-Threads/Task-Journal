@@ -430,6 +430,8 @@ const CHECK_FAILED = [
   /\bBUILD FAIL(?:URE|ED)\b/,
   /^FAILURES!/m,
   /^npm ERR!/m,
+  // Node's own test runner gives the count after the word: `ℹ fail 1`, and `# fail 1` in TAP.
+  /^[ℹ#] fail [1-9]/m,
 ]
 
 // What a test run or build that passed prints: a piped check is known to
@@ -441,6 +443,7 @@ const CHECK_PASSED = [
   /^ok\s/m,
   /^PASS\b/m,
   /\bBUILD SUCCESS(?:FUL)?\b/,
+  /^[ℹ#] pass \d+/m,
 ]
 
 interface Part {
