@@ -1,6 +1,6 @@
 [package]
 name = "task-journal-cli"
-description = "task-journal: CLI for append-only AI-coding task reasoning chains. Records hypotheses, decisions, rejections, evidence and renders compact resume packs."
+description = "task-journal: CLI for append-only AI-coding task reasoning chains. Records decisions with their reasons, rejections, findings and evidence, and renders a compact brief to resume a task."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

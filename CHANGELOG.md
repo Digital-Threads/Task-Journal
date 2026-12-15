@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lines, and a check that failed and later passed starts a capture. A failed run
   prints its failures after the totals, so a `| tail` may cut them off; then it
   counts as neither, as before.
+- **The crate descriptions on crates.io are up to date:** the CLI's no longer
+  mentions hypotheses, and the MCP server's names all six tools.
 
 ## [1.0.0] - 2026-12-14
 
