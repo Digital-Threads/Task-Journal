@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Task Journal — a project's decisions and their reasons, recorded by itself",
-    "version": "1.0.0"
+    "version": "1.0.1"
   },
   "plugins": [
     {
       "name": "task-journal",
       "source": "./plugin",
       "description": "Records a project's decisions and their reasons by itself, so any agent can continue the work and anyone can find where a decision came from.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": {
         "name": "Digital-Threads"
       },

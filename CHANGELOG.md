@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
 ### Fixed
 - **A piped run of Node's own test runner counts as a check.** The mod now reads
   its totals, `ℹ fail 1` and `ℹ pass 4` (`# fail 1` and `# pass 4` in TAP), so a

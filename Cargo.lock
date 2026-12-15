@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "task-journal-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "task-journal-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "task-journal-mcp"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "anyhow",
  "clap",
