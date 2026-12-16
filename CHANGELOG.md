@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **An entry with a PR number written as a number is kept.** When the mod's
+  analysis gave a pull request as a whole number, `504` and not `"504"`, the whole
+  entry was dropped as "a field has the wrong type". The number is now kept as its
+  text, `"504"`, and the entry is written.
+
 ## [1.0.1] - 2026-12-15
 
 ### Fixed
