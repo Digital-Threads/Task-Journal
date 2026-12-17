@@ -86,7 +86,8 @@ pub struct Entry {
     pub files: Vec<String>,
     #[serde(default, deserialize_with = "nullable")]
     pub commits: Vec<String>,
-    #[serde(default, deserialize_with = "nullable")]
+    /// A PR given as a number is kept as its text.
+    #[serde(default, deserialize_with = "pr_refs")]
     pub prs: Vec<String>,
     pub supersedes: Option<String>,
     /// The user's own words, on a call the user made.
@@ -208,6 +209,29 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// `prs`, where a model may write a PR number as a number, not as text.
+fn pr_refs<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Pr {
+        Text(String),
+        Number(u64),
+    }
+
+    let prs: Vec<Pr> = nullable(deserializer)?;
+
+    Ok(prs
+        .into_iter()
+        .map(|pr| match pr {
+            Pr::Text(text) => text,
+            Pr::Number(number) => number.to_string(),
+        })
+        .collect())
 }
 
 /// Where the analysis came from; it rides on every event as `meta.source`.
@@ -1050,6 +1074,22 @@ mod tests {
             event(&plan, "The hosts file maps the API").refs.files,
             ["/etc/hosts", "src/a.rs"]
         );
+    }
+
+    #[test]
+    fn a_pr_number_given_as_a_number_is_kept_as_text() {
+        let (_dir, conn) = conn();
+        open(&conn, "tj-t", json!({"title": "Release"}));
+        let mut merged = finding("PR 504 is merged");
+        merged["prs"] = json!([504, "#71"]);
+
+        let plan = run(
+            &conn,
+            json!({"tasks": [{"task": {"id": "tj-t"}, "entries": [merged]}]}),
+        );
+
+        assert!(plan.dropped.is_empty(), "{:?}", plan.dropped);
+        assert_eq!(event(&plan, "PR 504 is merged").refs.prs, ["504", "#71"]);
     }
 
     #[test]
