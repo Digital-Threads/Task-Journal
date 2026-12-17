@@ -789,6 +789,12 @@ describe('a reply with no capture', () => {
     expect(noCapture('the capture', 'x'.repeat(300))).toBe('the capture failed (the reply held no capture JSON): "…"')
     expect(noCapture('the tail capture', '  ')).toBe('the tail capture failed (the reply was empty)')
   })
+
+  test('a reply that ran into its token limit says so', () => {
+    expect(noCapture('the tail capture', '{"tasks": [{"task":', 16384)).toBe(
+      'the tail capture failed (the reply ran into its 16384-token limit): "{"tasks": [{"task":"',
+    )
+  })
 })
 
 describe('the task a task_create made', () => {

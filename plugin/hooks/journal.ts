@@ -104,8 +104,11 @@ const DROPPED_CHARS = 100
 // model wrote instead.
 const REPLY_CHARS = 200
 
-/** Why a reply held no capture, with the reply's start on one line; `what` names the capture. */
-export function noCapture(what: string, reply: string): string {
+/**
+ * Why a reply held no capture, with the reply's start on one line; `what` names
+ * the capture, `cutAt` the token limit the reply ran into, if it did.
+ */
+export function noCapture(what: string, reply: string, cutAt?: number): string {
   const text = reply.replace(/\s+/g, ' ').trim()
   if (text === '') return `${what} failed (the reply was empty)`
 
@@ -114,7 +117,9 @@ export function noCapture(what: string, reply: string): string {
   const cut = text.slice(0, REPLY_CHARS - 1)
   const start = text.length > REPLY_CHARS ? `${cut.slice(0, Math.max(cut.lastIndexOf(' '), 0)).trimEnd()}…` : text
 
-  return `${what} failed (the reply held no capture JSON): "${start}"`
+  const why = cutAt === undefined ? 'the reply held no capture JSON' : `the reply ran into its ${cutAt}-token limit`
+
+  return `${what} failed (${why}): "${start}"`
 }
 
 /** One log line per entry a capture dropped; `what` names the capture. */

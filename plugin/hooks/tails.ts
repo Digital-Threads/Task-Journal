@@ -26,8 +26,18 @@ const KEY = 'task-journal.tails'
 // commits and pull requests the mod saw went with that session.
 const NO_FACTS = { files: [], commits: [], prs: [] }
 
-// How long the model has to read a tail's excerpt and answer.
-const COMPLETE_TIMEOUT_MS = 120_000
+// How long the model has to read a tail's excerpt and answer: a provider ends
+// a reply that comes back whole at ten minutes.
+const COMPLETE_TIMEOUT_MS = 600_000
+
+// The longest reply for a tail. A tail can hold a whole session, and its
+// capture names every task in it.
+const TAIL_MAX_TOKENS = 16_384
+
+// A model that thinks either way spends the reply's tokens on thinking at its
+// own level, and a tail's JSON was cut before it closed. The level is the
+// call's own: a tail is read from its excerpt, not over the session's cache.
+const TAIL_EFFORT = 'low'
 
 // A compare-and-set that keeps losing means something else writes the list
 // without pause: give up and let the next moment try again.
@@ -138,7 +148,8 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
       {
         model: await $.session.model(),
         prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from, anchor: null, facts: NO_FACTS })}`,
-        maxTokens: 4096,
+        maxTokens: TAIL_MAX_TOKENS,
+        effort: TAIL_EFFORT,
       },
       { signal: stop.signal },
     )
@@ -154,7 +165,8 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    await cli.noteFailed(segment, noCapture('the tail capture', reply.text), cwd)
+    const cutAt = reply.usage.output_tokens >= TAIL_MAX_TOKENS ? TAIL_MAX_TOKENS : undefined
+    await cli.noteFailed(segment, noCapture('the tail capture', reply.text, cutAt), cwd)
 
     return 'failed'
   }

@@ -1658,8 +1658,7 @@ describe("a session's tail", () => {
       ['task-journal', 'excerpt', '--transcript', TRANSCRIPT, '--from', ''],
     ])
     expect(seen.asked).toHaveLength(1)
-    expect(seen.asked[0]).toMatchObject({ model: 'sonnet', maxTokens: 4096 })
-    expect(seen.asked[0]).not.toHaveProperty('effort')
+    expect(seen.asked[0]).toMatchObject({ model: 'sonnet', maxTokens: 16384, effort: 'low' })
     expect(String(seen.asked[0]?.prompt)).toContain('<conversation>\n' + TAIL_EXCERPT.text + '\n</conversation>')
     expect(String(seen.asked[0]?.prompt)).toContain('Task Journal capture.')
     expect(captures(seen)).toEqual([
@@ -1798,7 +1797,27 @@ describe("a session's tail", () => {
     expect(seen.cwds[seen.argv.findIndex((a) => a.includes('--failed'))]).toBe(TAIL.cwd)
   })
 
-  test('the model has two minutes for a tail', async ($, on) => {
+  test('a tail reply that ran into its token limit says so and keeps the tail', async ($, on) => {
+    const cut = '{"tasks": [{"task": {"new": {"title": "Release"'
+    const seen = attach(on, {
+      active: () => TASK,
+      tails: [TAIL],
+      reply: async () => ({ isAnswered: true, text: cut, usage: { output_tokens: 16384 } }),
+    })
+
+    await $.session.start(START)
+    await seen.clock.settle()
+
+    const why = `the tail capture failed (the reply ran into its 16384-token limit): "${cut}"`
+    expect(captures(seen)).toHaveLength(0)
+    expect(storedTails(seen)).toEqual([{ ...TAIL, tries: 1 }])
+    expect(seen.logged).toEqual([why])
+    expect(failures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-0', '--from', TAIL.from, '--to', TAIL_EXCERPT.to, '--failed', why],
+    ])
+  })
+
+  test('the model has ten minutes for a tail', async ($, on) => {
     const seen = attach(on, {
       active: () => TASK,
       tails: [TAIL],
@@ -1807,7 +1826,7 @@ describe("a session's tail", () => {
     await $.session.start(START)
     await seen.clock.settle()
 
-    await seen.clock.advance(119_999)
+    await seen.clock.advance(599_999)
     expect(storedTails(seen)).toEqual([])
 
     await seen.clock.advance(1)

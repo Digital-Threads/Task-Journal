@@ -12,6 +12,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   analysis gave a pull request as a whole number, `504` and not `"504"`, the whole
   entry was dropped as "a field has the wrong type". The number is now kept as its
   text, `"504"`, and the entry is written.
+- **A session's tail is captured again.** A session that ended before the mod read
+  it is captured later from its transcript. That capture asked the model at its own
+  effort level for a reply of at most 4096 tokens: a model that thinks either way
+  spent them on thinking, the JSON was cut before it closed, and after three tries
+  the tail was dropped. The tail's capture now asks at low effort, for up to 16384
+  tokens within ten minutes, and a reply that still runs into the limit says so in
+  `task-journal captures`.
 
 ## [1.0.1] - 2026-12-15
 
