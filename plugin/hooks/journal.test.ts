@@ -772,11 +772,18 @@ describe('tails', () => {
   })
 
   test('the excerpt is its text and the time of the last reply taken', () => {
-    expect(parseExcerpt('{"text":"user: hi","to":"2026-12-12T10:20:00.000Z"}')).toEqual({ text: 'user: hi', to: '2026-12-12T10:20:00.000Z' })
-    expect(parseExcerpt('{"text":"","to":null}')).toEqual({ text: '', to: null })
+    expect(parseExcerpt('{"text":"user: hi","to":"2026-12-12T10:20:00.000Z"}')).toEqual({ text: 'user: hi', to: '2026-12-12T10:20:00.000Z', compacted: null })
+    expect(parseExcerpt('{"text":"","to":null}')).toEqual({ text: '', to: null, compacted: null })
     expect(parseExcerpt('{"text":1,"to":null}')).toBe(null)
     expect(parseExcerpt('{"text":"x"}')).toBe(null)
     expect(parseExcerpt('not json')).toBe(null)
+  })
+
+  test('the excerpt names the last compaction it read past, if one', () => {
+    const at = '2026-12-12T10:10:00.000Z'
+    expect(parseExcerpt(`{"text":"","to":null,"compacted":"${at}"}`)).toEqual({ text: '', to: null, compacted: at })
+    expect(parseExcerpt('{"text":"","to":null,"compacted":null}')).toEqual({ text: '', to: null, compacted: null })
+    expect(parseExcerpt('{"text":"","to":null,"compacted":5}')).toBe(null)
   })
 })
 

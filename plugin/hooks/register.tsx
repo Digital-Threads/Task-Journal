@@ -44,6 +44,7 @@ import {
   parseCandidates,
   parseCapture,
   parseCaptured,
+  parseExcerpt,
   droppedLines,
   noCapture,
   parsePick,
@@ -63,7 +64,7 @@ import {
   type JournalState,
   type Rule,
 } from './journal'
-import { keep, startTails, type Cli } from './tails'
+import { cutAt, keep, readExcerpt, startTails, type Cli } from './tails'
 
 // After a failed read (not a missing or old CLI), wait this long before
 // trying again, so a broken journal costs one spawn a minute, not one a request.
@@ -159,6 +160,18 @@ const mod = {
   hasRulesFailed: false,
   // The rule ids each subagent got (the main thread's are in SessionMemory).
   shownByAgent: new Map<string, Set<string>>(),
+  // Whether the mod's prompt.compose hook ran in this process, and whether a
+  // turn of the main thread was answered: an answered turn with no compose
+  // means a plugin seated ahead of the mod (an organization's security
+  // default) holds the system prompt, and the rules go with a prompt instead.
+  hasComposed: false,
+  hasAnswered: false,
+  // The session the rules went with a prompt to, since the last compaction.
+  rulesFor: '',
+  // The last compaction a capture read past in the transcript, where the
+  // plugin ahead of the mod holds the compaction too: its brief and rules go
+  // again once, though a failed capture reads past it again.
+  compactedAt: '',
 }
 
 // The session's memory in `$.state`, kept with the conversation. A session
@@ -517,11 +530,40 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   // A mark inside a turn (a compaction's): the rest of that turn opens the
   // next segment, and no message marks where.
   const isMidTurn = mod.isTurnRunning
-  const to = new Date(await $.clock.now()).toISOString()
+  let to = new Date(await $.clock.now()).toISOString()
   const moments = mod.moments
   const session = await $.session.id()
   const memory = await recall($)
   const from = memory.capturedTo ?? new Date((await $.session.usage()).startedAt).toISOString()
+
+  // Where a plugin ahead of the mod holds the system prompt, it may hold the
+  // compaction too, and a fork after one the mod did not see reads only its
+  // summary. The segment is read from the transcript then, which keeps every
+  // word, up to where it ends.
+  let excerpt: { text: string; to: string | null; compacted: string | null } | null = null
+  if (isPromptHeld()) {
+    const { transcriptPath } = await $.session.info()
+    const cut = await cli($, ['excerpt', '--transcript', transcriptPath, '--from', from])
+    logFailure($, 'reading the transcript', cut)
+    if (cut.kind !== 'ok') return 'failed'
+
+    excerpt = parseExcerpt(cut.stdout)
+    if (excerpt === null) {
+      $.ui.log('the capture failed (the excerpt came in another shape)')
+
+      return 'failed'
+    }
+
+    // The summary replaced what the model read, the brief and the rules with it.
+    if (excerpt.compacted !== null && excerpt.compacted !== mod.compactedAt) {
+      mod.compactedAt = excerpt.compacted
+      mod.rulesFor = ''
+      await remember($, () => ({ briefDue: true, seen: {}, shown: [] }))
+    }
+
+    if (excerpt.text.trim() === '' || excerpt.to === null) return 'none'
+    to = excerpt.to
+  }
   const cwd = await workdir($)
   const repo = await repoOf($, cwd)
   const signs = { prompt: null, cwd, branch: repo.branch, files: [...mod.files] }
@@ -554,8 +596,10 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
   const bases = roots.length > 0 ? roots : repo.root === null ? [] : [repo.root]
   const files = signs.files.map((file) => fromRoots(bases, file) ?? file)
   const facts = { files, commits, prs }
-  const prompt = capturePrompt({ candidates, lastAnswer: mod.lastAnswer, from: memory.capturedTo, anchor: memory.anchor, facts })
-  const reply = await $.model.fork({ prompt }, { signal })
+  const lastAnswer = excerpt === null ? mod.lastAnswer : ''
+  const anchor = excerpt === null ? memory.anchor : null
+  const prompt = capturePrompt({ candidates, lastAnswer, from: memory.capturedTo, anchor, facts })
+  const reply = excerpt === null ? await $.model.fork({ prompt }, { signal }) : await readExcerpt($, excerpt.text, prompt, signal)
   if (signal.reason === SESSION_ENDED) return 'none'
   if (!reply.isAnswered) {
     // Nothing to fork before the first turn and right after a /clear: there
@@ -569,7 +613,7 @@ async function capture($: EngineInterface, signal: AbortSignal): Promise<Outcome
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    await noteFailed($, segment, noCapture('the capture', reply.text))
+    await noteFailed($, segment, noCapture('the capture', reply.text, excerpt === null ? undefined : cutAt(reply)))
 
     return 'failed'
   }
@@ -699,6 +743,13 @@ async function captureFirst($: EngineInterface, budgetMs: number): Promise<void>
   await within($, startCapture($).done, Math.max(0, left))
 }
 
+// Whether a plugin seated ahead of the mod (an organization's security
+// default) holds the system prompt: a turn of the main thread was answered,
+// and the mod's prompt.compose hook never ran in this process.
+function isPromptHeld(): boolean {
+  return mod.hasAnswered && !mod.hasComposed
+}
+
 export const register: Register = (on, options) => {
   // `userConfig.capture`; a change to it reloads the module.
   const isCaptureOn = options.capture !== false
@@ -771,6 +822,8 @@ export const register: Register = (on, options) => {
     mod.pausedUntil = 0
     mod.isTurnRunning = false
     mod.nextAnchor = undefined
+    mod.rulesFor = ''
+    mod.compactedAt = ''
 
     return next(e)
   })
@@ -795,6 +848,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.compose', async ($, e, next) => {
+    mod.hasComposed = true
     const composed = await next(e)
 
     // The section does not depend on the state; this only brings the band up
@@ -867,7 +921,15 @@ export const register: Register = (on, options) => {
       }))
     }
 
-    return next(text === null ? e : { ...e, context: [...(e.context ?? []), briefContext(text)] })
+    // Where the system prompt is held, its rules go with a prompt, once a
+    // session and again after a compaction.
+    const session = await $.session.id()
+    const rules = isPromptHeld() && mod.rulesFor !== session ? [sectionText(session)] : []
+    if (rules.length > 0) mod.rulesFor = session
+
+    const added = [...rules, ...(text === null ? [] : [briefContext(text)])]
+
+    return next(added.length === 0 ? e : { ...e, context: [...(e.context ?? []), ...added] })
   })
 
   on('tool.call', async ($, e, next) => {
@@ -964,8 +1026,11 @@ export const register: Register = (on, options) => {
   // after a failed capture none is due until CAPTURE_EVERY more prompts came
   // (a compaction does not wait: it is the last chance to read the conversation).
   on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) mod.isTurnRunning = false
-    if (!isCaptureOn || e.agentId !== undefined || e.reason !== 'answer') return next(e)
+    if (e.agentId !== undefined) return next(e)
+
+    mod.isTurnRunning = false
+    if (e.reason === 'answer') mod.hasAnswered = true
+    if (!isCaptureOn || e.reason !== 'answer') return next(e)
 
     mod.lastAnswer = e.answer
     const memory = await recall($)

@@ -836,10 +836,11 @@ enum Commands {
         json: bool,
     },
     /// Print the conversation's words from a transcript after a time, as one
-    /// line of JSON `{"text","to"}`: `user: …` / `assistant: …` replies, the
-    /// tail when there is more than `--max-chars`. `to` is the time of the last
-    /// reply taken (null when none). Read by the Claude Code mod to capture
-    /// the tail of a session that ended before it was analysed.
+    /// line of JSON `{"text","to","compacted"}`: `user: …` / `assistant: …`
+    /// replies, the tail when there is more than `--max-chars`. `to` is the
+    /// time of the last reply taken (null when none), `compacted` the time of
+    /// the last compaction after `--from` (null when none). Read by the Claude
+    /// Code mod to capture a session from its transcript.
     Excerpt {
         /// Path of the session's transcript file.
         #[arg(long)]
@@ -1540,7 +1541,7 @@ fn real_main() -> Result<()> {
 
             println!(
                 "{}",
-                serde_json::json!({ "text": excerpt.text, "to": excerpt.to })
+                serde_json::json!({ "text": excerpt.text, "to": excerpt.to, "compacted": excerpt.compacted })
             );
         }
         Commands::Close {

@@ -930,8 +930,12 @@ export function isTail(value: unknown): value is Tail {
 
 export const isStale = (tail: Tail, now: number): boolean => now - tail.at > TAIL_MAX_AGE_MS
 
-/** The `task-journal excerpt` output, or null when it is not `{"text", "to"}`. */
-export function parseExcerpt(stdout: string): { text: string; to: string | null } | null {
+/**
+ * The `task-journal excerpt` output, or null when it is not `{"text", "to"}`.
+ * `compacted`, the last compaction it read past, is null from a CLI that does
+ * not name one.
+ */
+export function parseExcerpt(stdout: string): { text: string; to: string | null; compacted: string | null } | null {
   let raw: unknown
   try {
     raw = JSON.parse(stdout)
@@ -942,6 +946,8 @@ export function parseExcerpt(stdout: string): { text: string; to: string | null 
   if (typeof raw !== 'object' || raw === null) return null
   const v = raw as Record<string, unknown>
   if (typeof v.text !== 'string' || (v.to !== null && typeof v.to !== 'string')) return null
+  const compacted = v.compacted ?? null
+  if (compacted !== null && typeof compacted !== 'string') return null
 
-  return { text: v.text, to: v.to }
+  return { text: v.text, to: v.to, compacted }
 }
