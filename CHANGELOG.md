@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **An entry with a PR number written as a number is kept.** When the mod's
+  analysis gave a pull request as a whole number, `504` and not `"504"`, the whole
+  entry was dropped as "a field has the wrong type". The number is now kept as its
+  text, `"504"`, and the entry is written.
 - **A session's tail is captured again.** A session that ended before the mod read
   it is captured later from its transcript. That capture asked the model at its own
   effort level for a reply of at most 4096 tokens: a model that thinks either way
