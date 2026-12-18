@@ -200,7 +200,7 @@ type Beneath = {
   // What `$.store` holds under the tails' key when the session starts.
   tails?: Tail[]
   // What `task-journal excerpt` prints; `TAIL_EXCERPT` when not given.
-  excerpt?: { text: string; to: string | null }
+  excerpt?: { text: string; to: string | null; compacted?: string | null }
   // The files and directories the disk lacks (a test may add to the list later).
   missing?: string[]
   // The `task-journal` program is not on the machine.
@@ -374,8 +374,16 @@ function attach(on: On, beneath: Beneath = {}) {
   return seen
 }
 
-// A prompt sent to an idle session: it enters, then the engine starts its turn.
+// A prompt sent to an idle session: it enters, then the engine starts its turn
+// and composes the system prompt for its request.
 async function submit($: Engine, text = 'Fix the refresh bug', origin: { kind: string } = { kind: 'composer' }) {
+  await submitHeld($, text, origin)
+  await $.prompt.compose(COMPOSE)
+}
+
+// The same where a plugin seated ahead of the mod (an organization's security
+// default) holds the system prompt: the mod's prompt.compose hook never runs.
+async function submitHeld($: Engine, text = 'Fix the refresh bug', origin: { kind: string } = { kind: 'composer' }) {
   await $.prompt.submit({ text, wait: false, origin } as never)
   await $.turn.start({ text, turnId: 'turn-1' } as never)
 }
@@ -2114,5 +2122,102 @@ describe('line rules at the moment of work', () => {
     expect((await read($)).context).toBeUndefined()
     expect(rulesCalls(seen)).toHaveLength(1)
     expect(seen.logged).toEqual(['reading the line rules failed (Error: database is locked)'])
+  })
+})
+
+describe('a session where an organization holds the system prompt and the compaction', () => {
+  // The mod's section of the system prompt, word for word.
+  const RULES = [
+    "Task Journal records this project's decisions by itself: do not write to it while you work.",
+    'When the user asks why something is the way it is, where a decision came from, or what happened before, read it with task_pack or task_search.',
+    'Write only when the user asks you to. Pass session_id="session-1" to task_create, event_add and task_close.',
+  ].join('\n')
+
+  // The user's own prompts where the mod's prompt.compose hook never runs.
+  async function promptsHeld($: Engine, count = 3) {
+    for (let i = 1; i <= count; i++) await submitHeld($, `Request ${i}`)
+  }
+
+  test('the rules go with the prompt after the first answered turn, once', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+
+    await submitHeld($, 'Fix the refresh bug')
+    await endTurn($)
+    await submitHeld($, 'And the logout')
+    await endTurn($)
+    await submitHeld($, 'Thanks')
+
+    expect(contextOf(seen, 0)).toEqual(briefFor('tj-abc'))
+    expect(contextOf(seen, 1)).toEqual([RULES])
+    expect(contextOf(seen, 2)).toBe(undefined)
+  })
+
+  test('with the system prompt in reach no rules go with a prompt', async ($, on) => {
+    const seen = attach(on, { active: () => TASK })
+    await $.session.start(START)
+
+    await submit($, 'Fix the refresh bug')
+    await endTurn($)
+    await submit($, 'And the logout')
+
+    expect(contextOf(seen, 1)).toBe(undefined)
+  })
+
+  test('the capture reads the transcript, not a fork', async ($, on) => {
+    const seen = attach(on, { active: () => TASK, reply: '{"tasks": [{"task": {"id": "tj-abc"}}]}' })
+    await $.session.start(START)
+    await submitHeld($, 'Fix the refresh bug')
+    await endTurn($)
+    await promptsHeld($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.forks).toHaveLength(0)
+    expect(excerpts(seen)).toEqual([['task-journal', 'excerpt', '--transcript', TRANSCRIPT, '--from', STARTED]])
+    expect(String(seen.asked.at(-1)?.prompt)).toContain('<conversation>\n' + TAIL_EXCERPT.text + '\n</conversation>')
+    expect(seen.asked.at(-1)).toMatchObject({ maxTokens: 16384, effort: 'low' })
+    expect(captures(seen)).toEqual([
+      ['task-journal', 'capture', '--session', 'session-1', '--transcript', TRANSCRIPT, '--from', STARTED, '--to', TAIL_EXCERPT.to],
+    ])
+    expect(seen.memory?.capturedTo).toBe(TAIL_EXCERPT.to)
+  })
+
+  test('a compaction the transcript shows brings the brief and the rules again, once', async ($, on) => {
+    const compacted = '2026-12-12T10:10:00.000Z'
+    const seen = attach(on, { active: () => TASK, reply: '{"tasks": []}', excerpt: { ...TAIL_EXCERPT, compacted } })
+    await $.session.start(START)
+    await submitHeld($, 'Fix the refresh bug')
+    await endTurn($)
+    await promptsHeld($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    await submitHeld($, 'Go on')
+    expect(contextOf(seen, 4)).toEqual([RULES, ...briefFor('tj-abc')])
+
+    // The next capture reads past the same compaction: nothing goes again.
+    await endTurn($)
+    await promptsHeld($)
+    await endTurn($)
+    await seen.clock.settle()
+    await submitHeld($, 'And then')
+
+    expect(excerpts(seen)).toHaveLength(2)
+    expect(contextOf(seen, 8)).toBe(undefined)
+  })
+
+  test('a reply to the transcript that ran into its token limit says so', async ($, on) => {
+    const cut = '{"tasks": [{"task": {"new": {"title": "Release"'
+    const seen = attach(on, { active: () => TASK, reply: async () => ({ isAnswered: true, text: cut, usage: { output_tokens: 16384 } }) })
+    await $.session.start(START)
+    await submitHeld($, 'Fix the refresh bug')
+    await endTurn($)
+    await promptsHeld($)
+    await endTurn($)
+    await seen.clock.settle()
+
+    expect(seen.logged).toEqual([`the capture failed (the reply ran into its 16384-token limit): "${cut}"`])
+    expect(captures(seen)).toHaveLength(0)
   })
 })

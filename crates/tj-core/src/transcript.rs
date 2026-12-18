@@ -18,6 +18,9 @@ pub struct Excerpt {
     pub text: String,
     /// Timestamp of the last reply taken, verbatim; `None` when none was.
     pub to: Option<String>,
+    /// Timestamp of the last compaction after `from`, verbatim; `None` when
+    /// the conversation was not compacted since.
+    pub compacted: Option<String>,
 }
 
 /// The conversation's words after `from` (an RFC 3339 time; empty means from
@@ -38,12 +41,17 @@ pub fn excerpt(path: &Path, from: &str, max_chars: usize) -> anyhow::Result<Exce
 
     let mut tail: VecDeque<Reply> = VecDeque::new();
     let mut total = 0usize;
+    let mut compacted = None;
 
     // `split` over bytes: a line that is not UTF-8 is skipped, not fatal.
     for raw in BufReader::new(file).split(b'\n') {
         let Ok(value) = serde_json::from_slice::<Value>(&raw?) else {
             continue;
         };
+        if let Some(at) = compaction_of(&value, from) {
+            compacted = Some(at);
+            continue;
+        }
         let Some(reply) = reply_of(&value, from) else {
             continue;
         };
@@ -66,7 +74,11 @@ pub fn excerpt(path: &Path, from: &str, max_chars: usize) -> anyhow::Result<Exce
         .collect::<Vec<_>>()
         .join("\n\n");
 
-    Ok(Excerpt { text, to })
+    Ok(Excerpt {
+        text,
+        to,
+        compacted,
+    })
 }
 
 /// A blank line between replies.
@@ -109,6 +121,24 @@ fn tail_chars(text: &str, n: usize) -> String {
     let skip = text.chars().count().saturating_sub(n);
 
     text.chars().skip(skip).collect()
+}
+
+/// The timestamp of a compaction's boundary line after `from`.
+fn compaction_of(line: &Value, from: Option<DateTime<FixedOffset>>) -> Option<String> {
+    if line.get("type")?.as_str()? != "system"
+        || line.get("subtype")?.as_str()? != "compact_boundary"
+        || line.get("isSidechain").and_then(Value::as_bool) == Some(true)
+    {
+        return None;
+    }
+
+    let timestamp = line.get("timestamp")?.as_str()?;
+    let at = DateTime::parse_from_rfc3339(timestamp).ok()?;
+    if from.is_some_and(|mark| at <= mark) {
+        return None;
+    }
+
+    Some(timestamp.to_string())
 }
 
 /// The reply a transcript line holds, if it is a real one after `from`.
@@ -255,6 +285,46 @@ mod tests {
             "user: use sqlite for the index\n\nassistant: Done, sqlite it is."
         );
         assert_eq!(got.to.as_deref(), Some("2026-12-12T10:01:30.500Z"));
+    }
+
+    /// A compaction's boundary, as Claude Code writes it to the transcript.
+    fn boundary(ts: &str) -> String {
+        json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "timestamp": ts,
+            "isSidechain": false,
+            "content": "Conversation compacted",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn excerpt_reports_the_last_compaction_after_from() {
+        let f = write(&[
+            boundary("2026-12-12T09:00:00.000Z"),
+            human("2026-12-12T10:01:00.000Z", "use sqlite for the index"),
+            boundary("2026-12-12T10:02:00.000Z"),
+            assistant("2026-12-12T10:03:00.000Z", "Done, sqlite it is."),
+            boundary("2026-12-12T10:04:00.000Z"),
+        ]);
+
+        let got = excerpt(f.path(), "2026-12-12T10:00:00Z", 60_000).unwrap();
+
+        assert_eq!(got.compacted.as_deref(), Some("2026-12-12T10:04:00.000Z"));
+        assert_eq!(got.to.as_deref(), Some("2026-12-12T10:03:00.000Z"));
+    }
+
+    #[test]
+    fn excerpt_with_no_compaction_after_from_reports_none() {
+        let f = write(&[
+            boundary("2026-12-12T09:00:00.000Z"),
+            human("2026-12-12T10:01:00.000Z", "use sqlite for the index"),
+        ]);
+
+        let got = excerpt(f.path(), "2026-12-12T10:00:00Z", 60_000).unwrap();
+
+        assert_eq!(got.compacted, None);
     }
 
     #[test]
@@ -458,7 +528,8 @@ mod tests {
             got,
             Excerpt {
                 text: String::new(),
-                to: None
+                to: None,
+                compacted: None
             }
         );
     }
@@ -532,7 +603,8 @@ mod tests {
             got,
             Excerpt {
                 text: String::new(),
-                to: None
+                to: None,
+                compacted: None
             }
         );
     }

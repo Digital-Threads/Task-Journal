@@ -3695,6 +3695,7 @@ fn excerpt_prints_one_line_of_json() {
         "user: keep the index in sqlite\n\nassistant: Решено: sqlite."
     );
     assert_eq!(v["to"], "2026-12-12T10:02:00.000Z");
+    assert_eq!(v["compacted"], serde_json::Value::Null);
 
     // --max-chars cuts from the front, on a reply boundary.
     let out = Command::cargo_bin("task-journal")

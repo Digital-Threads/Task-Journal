@@ -3,7 +3,7 @@
 // keeps the tail in `$.store` and captures it later from the transcript with
 // `$.model.complete`, in the background, one tail at a time.
 
-import type { EngineInterface } from 'claude-code'
+import type { EngineInterface, ModelCompleteResult } from 'claude-code'
 
 import type { Tail } from '../types'
 import {
@@ -26,18 +26,18 @@ const KEY = 'task-journal.tails'
 // commits and pull requests the mod saw went with that session.
 const NO_FACTS = { files: [], commits: [], prs: [] }
 
-// How long the model has to read a tail's excerpt and answer: a provider ends
-// a reply that comes back whole at ten minutes.
+// How long the model has to read an excerpt and answer: a provider ends a
+// reply that comes back whole at ten minutes.
 const COMPLETE_TIMEOUT_MS = 600_000
 
-// The longest reply for a tail. A tail can hold a whole session, and its
+// The longest reply to an excerpt. A tail can hold a whole session, and its
 // capture names every task in it.
-const TAIL_MAX_TOKENS = 16_384
+const EXCERPT_MAX_TOKENS = 16_384
 
 // A model that thinks either way spends the reply's tokens on thinking at its
 // own level, and a tail's JSON was cut before it closed. The level is the
-// call's own: a tail is read from its excerpt, not over the session's cache.
-const TAIL_EFFORT = 'low'
+// call's own: an excerpt is read on its own, not over the session's cache.
+const EXCERPT_EFFORT = 'low'
 
 // A compare-and-set that keeps losing means something else writes the list
 // without pause: give up and let the next moment try again.
@@ -98,6 +98,37 @@ async function claim($: EngineInterface, project: string, session: string): Prom
   return taken
 }
 
+/**
+ * The model's reading of an excerpt of a transcript, `prompt` after it: one
+ * completion at the session's model, which `signal` stops too.
+ */
+export async function readExcerpt($: EngineInterface, text: string, prompt: string, signal?: AbortSignal): Promise<ModelCompleteResult> {
+  const stop = new AbortController()
+  const timer = $.clock.after(COMPLETE_TIMEOUT_MS, () => stop.abort())
+  const abort = () => stop.abort()
+  signal?.addEventListener('abort', abort)
+
+  try {
+    return await $.model.complete(
+      {
+        model: await $.session.model(),
+        prompt: `<conversation>\n${text}\n</conversation>\n\n${prompt}`,
+        maxTokens: EXCERPT_MAX_TOKENS,
+        effort: EXCERPT_EFFORT,
+      },
+      { signal: stop.signal },
+    )
+  } finally {
+    timer.cancel()
+    signal?.removeEventListener('abort', abort)
+  }
+}
+
+/** The token limit an answered reply to an excerpt ran into, if it did. */
+export function cutAt(reply: { usage: { output_tokens: number } }): number | undefined {
+  return reply.usage.output_tokens >= EXCERPT_MAX_TOKENS ? EXCERPT_MAX_TOKENS : undefined
+}
+
 // One tail: the excerpt of the transcript, the model's reading of it through
 // `$.model.complete` and the write through `task-journal capture`, all in the
 // directory the session ran in, or in the current session's once that one is
@@ -140,23 +171,8 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
     return 'failed'
   }
 
-  const stop = new AbortController()
-  const timer = $.clock.after(COMPLETE_TIMEOUT_MS, () => stop.abort())
-  let reply
-  try {
-    reply = await $.model.complete(
-      {
-        model: await $.session.model(),
-        prompt: `<conversation>\n${excerpt.text}\n</conversation>\n\n${capturePrompt({ candidates, lastAnswer: '', from: tail.from, anchor: null, facts: NO_FACTS })}`,
-        maxTokens: TAIL_MAX_TOKENS,
-        effort: TAIL_EFFORT,
-      },
-      { signal: stop.signal },
-    )
-  } finally {
-    timer.cancel()
-  }
-
+  const prompt = capturePrompt({ candidates, lastAnswer: '', from: tail.from, anchor: null, facts: NO_FACTS })
+  const reply = await readExcerpt($, excerpt.text, prompt)
   if (!reply.isAnswered) {
     await cli.noteFailed(segment, `the tail capture got no reply (${reply.reason})`, cwd)
 
@@ -165,8 +181,7 @@ async function captureTail($: EngineInterface, cli: Cli, tail: Tail): Promise<Ou
 
   const input = parseCapture(reply.text)
   if (input === null) {
-    const cutAt = reply.usage.output_tokens >= TAIL_MAX_TOKENS ? TAIL_MAX_TOKENS : undefined
-    await cli.noteFailed(segment, noCapture('the tail capture', reply.text, cutAt), cwd)
+    await cli.noteFailed(segment, noCapture('the tail capture', reply.text, cutAt(reply)), cwd)
 
     return 'failed'
   }

@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tail was dropped. The tail's capture now asks at low effort, for up to 16384
   tokens within ten minutes, and a reply that still runs into the limit says so in
   `task-journal captures`.
+- **The mod works where an organization's plugin holds the system prompt and the
+  compaction.** A plugin seated ahead of the mod, such as an organization's security
+  default, can skip the mod's `prompt.compose` and `session.compact` hooks. The
+  model then never read the journal's rules and wrote to it by hand, and a
+  compaction replaced the conversation before the mod captured it. Now, once a turn
+  was answered and the mod's `prompt.compose` hook never ran, the rules go with the
+  next prompt, once a session and again after a compaction, and each capture reads
+  its segment from the transcript, which keeps what a compaction summarised.
+  `task-journal excerpt` names the last compaction it read past (`compacted`), and
+  the brief and the rules go again after it.
 
 ## [1.0.1] - 2026-12-15
 
