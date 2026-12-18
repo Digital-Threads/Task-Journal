@@ -1,6 +1,6 @@
 {
   "name": "task-journal",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Records a project's decisions and their reasons by itself, so any agent can continue the work and anyone can find where a decision came from.",
   "author": {
     "name": "Mher Shahinyan",
